@@ -8192,7 +8192,7 @@ document.addEventListener("DOMContentLoaded", function () {
     if (list) list.innerHTML = "";
     if (isPublicStaticHost()) {
       if (hint) hint.hidden = false;
-      setKoreaderStatus(window.t("koreaderPublicLimit"));
+      setKoreaderStatus("");
     } else if (hint) {
       hint.hidden = true;
     }
