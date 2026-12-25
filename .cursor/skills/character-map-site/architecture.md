@@ -84,6 +84,8 @@ Sans ce différé, le premier clic du double-clic détruit le noyau avant le han
 - `GET /ged` → JSON des chemins relatifs sous `public/ged` (et fallback chemin alternatif si configuré).
 - Fichiers servis en static ; sur GitHub Pages, pas d’API `/ged` → catalogue seul.
 - Les chemins catalogue restent logiques (`/ged/...`) ; `resolveAppUrl` les résout via `document.baseURI` pour GitHub Pages (sous-dossier `/…/public/`).
+- Import KOReader : `?source=koreader`. Le sélecteur de dossier (`webkitdirectory`) charge le `.ged` et le `.xray.json` du même nom. En local, `GET /api/koreader/status|files|file` liste et lit les `.ged` / `.xray.json` de la tablette via ADB. GitHub Pages ne peut pas appeler cette API.
+- Sidecar `*.xray.json` (`format: xray-character-map-sidecar`) : fusion des champs riches sur les nœuds + frise de chapitre (`books[].chapters[].narrative`).
 
 ## i18n
 

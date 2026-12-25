@@ -61,3 +61,16 @@ Have fun!
 
 1. Execute `node server.js` on the root folder
 1. Go to [http://localhost:3000/](http://localhost:3000/)
+
+## Load a KOReader / X-Ray export
+
+On the public site, open [https://juansero29.github.io/gedcom_character_map_graphs/public/index.html?source=koreader](https://juansero29.github.io/gedcom_character_map_graphs/public/index.html?source=koreader) and choose the KOReader series folder. The page finds the `.ged` export and loads the matching `.xray.json` sidecar when it sits in the same folder.
+
+GitHub Pages cannot list the tablet by itself. If the Mac is connected to the Boox over ADB, the local helper can also list those files:
+
+1. Connect the tablet over ADB (`adb devices` should list it).
+2. Run `node server.js`.
+3. Open [http://localhost:3000/?source=koreader](http://localhost:3000/?source=koreader).
+4. Pick a `.ged` found under KOReader. If a matching `.xray.json` sidecar sits next to it, the site loads both.
+
+The `.ged` carries people, relations, notes, quotes, events, birth/death. The sidecar adds chapter friezes and fills any rich fields missing from the GEDCOM (opinions, traits, decisive actions, dated chronology).

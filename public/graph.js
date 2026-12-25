@@ -511,6 +511,14 @@ function goToNarrativeMoment(index, { clearFocus = true } = {}) {
 
 function formatNarrativeClock(date, narrative) {
   if (!date) return "";
+  if (narrative?.syntheticClock) {
+    return (
+      narrative.spanLabel ||
+      narrative.location ||
+      narrative.date_label ||
+      ""
+    );
+  }
   const lang = window.getLang ? window.getLang() : "en";
   const precision = narrative?.precision || "day";
   const opts =
@@ -4869,7 +4877,9 @@ function localizeNoteLine(note) {
   return String(note)
     .replace(/\bPhysical traits:/gi, "Traits physiques :")
     .replace(/\bMental traits:/gi, "Traits mentaux :")
-    .replace(/\bPolitical views:/gi, "Opinions politiques :")
+    .replace(/\bPolitical views:/gi, "Opinions :")
+    .replace(/\bPolitical opinions:/gi, "Opinions :")
+    .replace(/\bOpinions politiques\s*:/gi, "Opinions :")
     .replace(/\bMain decisive actions:/gi, "Actions décisives principales :")
     .replace(/\bRole:/gi, "Rôle :")
     .replace(/\bN\/A\b/g, "Non précisé");
@@ -6080,7 +6090,7 @@ function renderNotesBody(notes, t) {
   }
 
   const labelRe =
-    /^(Traits physiques|Traits mentaux|Rôle|Opinions politiques|Actions décisives principales)\s*:\s*(.*)$/i;
+    /^(Traits physiques|Traits mentaux|Rôle|Opinions politiques|Opinions|Actions décisives principales)\s*:\s*(.*)$/i;
   const blocks = [];
 
   notes.forEach((raw) => {
@@ -6094,13 +6104,14 @@ function renderNotesBody(notes, t) {
 
     lines.forEach((line) => {
       // One CONT line can hold several "Label : value" segments
-      const parts = line.split(/(?=(?:Traits physiques|Traits mentaux|Rôle|Opinions politiques|Actions décisives principales)\s*:)/i);
+      const parts = line.split(/(?=(?:Traits physiques|Traits mentaux|Rôle|Opinions politiques|Opinions|Actions décisives principales)\s*:)/i);
       parts.forEach((part) => {
         const trimmed = part.trim();
         if (!trimmed) return;
         const m = trimmed.match(labelRe);
         if (m) {
-          attrs.push({ label: m[1], value: m[2].trim() });
+          const label = /^Opinions politiques$/i.test(m[1]) ? "Opinions" : m[1];
+          attrs.push({ label, value: m[2].trim() });
         } else if (!attrs.length) {
           lead.push(trimmed);
         } else {
@@ -6889,39 +6900,533 @@ function formatName(name) {
   return name.trim();
 }
 
+function wantsKoreaderImport() {
+  const params = new URLSearchParams(window.location.search);
+  const source = String(params.get("source") || "").toLowerCase();
+  return source === "koreader" || params.get("koreader") === "1";
+}
+
+function isPublicStaticHost() {
+  const host = window.location.hostname;
+  return (
+    window.location.protocol === "https:" &&
+    host !== "localhost" &&
+    host !== "127.0.0.1"
+  );
+}
+
+function bareGedcomId(id) {
+  return String(id || "")
+    .replace(/@/g, "")
+    .trim();
+}
+
+function noteHasLabel(notes, label) {
+  const needle = String(label || "")
+    .trim()
+    .toLowerCase();
+  if (!needle) return false;
+  return (notes || []).some((n) =>
+    String(n || "")
+      .toLowerCase()
+      .includes(needle)
+  );
+}
+
+function appendNoteLine(node, line) {
+  if (!line) return;
+  if (!Array.isArray(node.notes)) node.notes = [];
+  node.notes.push(line);
+}
+
+function sidecarPersonForNode(sidecar, node) {
+  const people = sidecar?.people || {};
+  const bare = bareGedcomId(node.id);
+  if (people[bare]) return people[bare];
+  if (people[node.id]) return people[node.id];
+  const want = String(node.name || "")
+    .trim()
+    .toLowerCase();
+  return (
+    Object.values(people).find(
+      (p) => String(p?.name || "").trim().toLowerCase() === want
+    ) || null
+  );
+}
+
+function applySidecarToParsed(parsed, sidecar) {
+  if (!parsed?.nodes || !sidecar || sidecar.format !== "xray-character-map-sidecar") {
+    return parsed;
+  }
+  parsed.nodes.forEach((node) => {
+    const extra = sidecarPersonForNode(sidecar, node);
+    if (!extra) return;
+    if (!node.occupation && (extra.occupation || extra.role)) {
+      node.occupation = extra.occupation || extra.role;
+    }
+    if ((!node.birth || (!node.birth.date && !node.birth.place)) && (extra.birth_date || extra.birth_place)) {
+      node.birth = {
+        date: extra.birth_date || node.birth?.date || null,
+        place: extra.birth_place || node.birth?.place || null,
+      };
+    } else if (node.birth) {
+      if (!node.birth.date && extra.birth_date) node.birth.date = extra.birth_date;
+      if (!node.birth.place && extra.birth_place) node.birth.place = extra.birth_place;
+    }
+    if (extra.death_date || extra.death_place) {
+      node.death = node.death || { date: null, place: null, status: true };
+      node.death.status = true;
+      if (!node.death.date && extra.death_date) node.death.date = extra.death_date;
+      if (!node.death.place && extra.death_place) node.death.place = extra.death_place;
+    }
+    const opinions = extra.opinions || extra.political_opinions;
+    if (extra.physical_traits && !noteHasLabel(node.notes, "Traits physiques")) {
+      appendNoteLine(node, `Traits physiques : ${extra.physical_traits}`);
+    }
+    if (extra.mental_traits && !noteHasLabel(node.notes, "Traits mentaux")) {
+      appendNoteLine(node, `Traits mentaux : ${extra.mental_traits}`);
+    }
+    if (extra.role && !noteHasLabel(node.notes, "Rôle")) {
+      appendNoteLine(node, `Rôle : ${extra.role}`);
+    }
+    if (opinions && !noteHasLabel(node.notes, "Opinions")) {
+      appendNoteLine(node, `Opinions : ${opinions}`);
+    }
+    if (extra.decisive_actions && !noteHasLabel(node.notes, "Actions décisives")) {
+      appendNoteLine(node, `Actions décisives principales : ${extra.decisive_actions}`);
+    }
+    if (extra.first_mention) {
+      if (!Array.isArray(node.firstMentions)) node.firstMentions = [];
+      if (!node.firstMentions.includes(extra.first_mention)) {
+        node.firstMentions.push(extra.first_mention);
+      }
+    }
+    (extra.quotes || []).forEach((q) => {
+      const text = typeof q === "string" ? q : q?.text;
+      if (!text) return;
+      if (!Array.isArray(node.quotes)) node.quotes = [];
+      if (!node.quotes.includes(text)) node.quotes.push(text);
+    });
+    if ((!node.events || !node.events.length) && Array.isArray(extra.events)) {
+      node.events = extra.events.map((ev) => ({
+        value: ev.value || "",
+        type: ev.type || null,
+        date: ev.date || null,
+        place: ev.place || null,
+        notes: ev.note ? [ev.note] : ev.notes || [],
+      }));
+    }
+    if (Array.isArray(node.notes)) {
+      const seen = new Set();
+      node.notes = node.notes.filter((line) => {
+        const key = String(line || "").trim();
+        if (!key || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    }
+  });
+  return parsed;
+}
+
+function parseLooseNarrativeDate(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return null;
+  const iso = raw.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::(\d{2}))?)?/);
+  if (iso) {
+    const hh = iso[4] || "12";
+    const mm = iso[5] || "00";
+    const ss = iso[6] || "00";
+    const d = new Date(`${iso[1]}-${iso[2]}-${iso[3]}T${hh}:${mm}:${ss}`);
+    return Number.isNaN(+d) ? null : d;
+  }
+  const yearMatch = raw.match(/\b(1[0-9]{3}|20[0-9]{2})\b/);
+  if (!yearMatch) return null;
+  const months = {
+    janvier: 0, january: 0, jan: 0,
+    fevrier: 1, février: 1, february: 1, feb: 1,
+    mars: 2, march: 2, mar: 2,
+    avril: 3, april: 3, apr: 3,
+    mai: 4, may: 4,
+    juin: 5, june: 5, jun: 5,
+    juillet: 6, july: 6, jul: 6,
+    aout: 7, août: 7, august: 7, aug: 7,
+    septembre: 8, september: 8, sep: 8,
+    octobre: 9, october: 9, oct: 9,
+    novembre: 10, november: 10, nov: 10,
+    decembre: 11, décembre: 11, december: 11, dec: 11,
+  };
+  const lower = raw.toLowerCase();
+  let month = 0;
+  let precision = "year";
+  Object.keys(months).forEach((name) => {
+    if (lower.includes(name)) {
+      month = months[name];
+      precision = "month";
+    }
+  });
+  const dayMatch = raw.match(/\b([0-2]?\d|3[01])\b/);
+  const day = precision === "month" && dayMatch ? Number(dayMatch[1]) : 15;
+  if (dayMatch && precision === "month") precision = "day";
+  const d = new Date(Number(yearMatch[1]), month, day, 12, 0, 0);
+  d._precision = precision;
+  return Number.isNaN(+d) ? null : d;
+}
+
+function toIsoLocal(date) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
+    date.getHours()
+  )}:${pad(date.getMinutes())}:00`;
+}
+
+function foldPersonName(value) {
+  return String(value || "")
+    .normalize("NFD")
+    .replace(/\p{M}/gu, "")
+    .replace(/[''`´’]/g, "'")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function resolveNarrativeCharacterId(raw, nodes) {
+  const normalized = normalizeNarrativeCharacterId(raw);
+  if (normalized.startsWith("@")) return normalized;
+  const want = foldPersonName(raw);
+  if (!want) return "";
+  const hit = (nodes || []).find((n) => {
+    if (foldPersonName(n.name) === want) return true;
+    return (n.nicknames || []).some((nick) => foldPersonName(nick) === want);
+  });
+  return hit ? hit.id : raw;
+}
+
+function normalizeSidecarNarrative(narrative, nodes, chapterIndex) {
+  if (!narrative) return null;
+  const momentDates = (narrative.moments || [])
+    .map((moment) => parseLooseNarrativeDate(moment.at))
+    .filter(Boolean);
+  const startDate =
+    parseLooseNarrativeDate(narrative.start) ||
+    parseLooseNarrativeDate(narrative.date) ||
+    parseLooseNarrativeDate(narrative.date_label) ||
+    parseLooseNarrativeDate(narrative.spanLabel) ||
+    momentDates[0] ||
+    null;
+  const endDate =
+    parseLooseNarrativeDate(narrative.end) ||
+    momentDates[momentDates.length - 1] ||
+    startDate;
+  const syntheticClock = !startDate;
+  const base =
+    startDate ||
+    new Date(Date.UTC(2000, 0, Math.min(Math.max(Number(chapterIndex) || 1, 1), 28), 8, 0, 0));
+  const finish = endDate && +endDate > +base ? endDate : new Date(+base + 8 * 3600 * 1000);
+  let moments = Array.isArray(narrative.moments) ? narrative.moments.slice() : [];
+  if (!moments.length && (narrative.event || narrative.note || narrative.summary)) {
+    moments = [
+      {
+        at: toIsoLocal(base),
+        label: narrative.chapter_title || narrative.title || "",
+        summary: narrative.event || narrative.note || narrative.summary,
+        characters: [],
+      },
+    ];
+  }
+  const spanMs = Math.max(+finish - +base, moments.length * 30 * 60 * 1000, 1);
+  const normalizedMoments = moments.map((moment, index) => {
+    const parsedAt = parseLooseNarrativeDate(moment.at);
+    const atDate =
+      parsedAt || new Date(+base + Math.round((spanMs * index) / Math.max(moments.length, 1)));
+    return {
+      ...moment,
+      at: toIsoLocal(atDate),
+      characters: (moment.characters || []).map((c) => resolveNarrativeCharacterId(c, nodes)),
+    };
+  });
+  const precision =
+    startDate?._precision ||
+    (String(narrative.start || narrative.date || "").length <= 7 ? "month" : "day");
+  return {
+    start: toIsoLocal(base),
+    end: toIsoLocal(finish),
+    spanLabel:
+      narrative.spanLabel ||
+      narrative.date_label ||
+      narrative.date ||
+      narrative.chapter_title ||
+      narrative.title ||
+      "",
+    location: narrative.location || narrative.place || "",
+    note: narrative.note || "",
+    sourceQuote: narrative.sourceQuote || narrative.source_quote || "",
+    precision: narrative.precision || precision,
+    syntheticClock,
+    moments: normalizedMoments,
+  };
+}
+
+function sidecarChapterEntries(sidecar) {
+  const entries = [];
+  (sidecar?.books || []).forEach((book) => {
+    (book.chapters || []).forEach((ch) => {
+      entries.push({
+        bookIndex: book.index,
+        chapterIndex: ch.chapter_index,
+        title: ch.title || "",
+        narrative: ch.narrative || null,
+      });
+    });
+  });
+  entries.sort((a, b) => {
+    if ((a.bookIndex || 0) !== (b.bookIndex || 0)) return (a.bookIndex || 0) - (b.bookIndex || 0);
+    return (a.chapterIndex || 0) - (b.chapterIndex || 0);
+  });
+  return entries;
+}
+
+function pickSidecarChapter(sidecar, preferredChapter) {
+  const entries = sidecarChapterEntries(sidecar);
+  if (!entries.length) return null;
+  const want = Number(preferredChapter || sidecar.chapter_index);
+  return entries.find((e) => Number(e.chapterIndex) === want) || entries[entries.length - 1];
+}
+
+function findCatalogNarrativeByFilename(fileName) {
+  const base = String(fileName || "")
+    .split("/")
+    .pop()
+    .toLowerCase();
+  if (!base) return null;
+  const books = window.__catalogBooks || [];
+  for (const book of books) {
+    for (const ch of book.chapters || []) {
+      const chBase = String(ch.file || "")
+        .split("/")
+        .pop()
+        .toLowerCase();
+      if (chBase && chBase === base) return ch.narrative || null;
+    }
+  }
+  return null;
+}
+
 document.addEventListener("DOMContentLoaded", function () {
   document
     .getElementById("gedcomFile")
     .addEventListener("change", handleFile, false);
+  document
+    .getElementById("xraySidecarFile")
+    ?.addEventListener("change", handleSidecarFile, false);
+  document
+    .getElementById("koreaderFolder")
+    ?.addEventListener("change", handleKoreaderFolder, false);
+
+  let lastImportedGedText = null;
+  let lastImportedGedName = null;
+  let pendingSidecar = null;
+  let activeSidecar = null;
+
+  function applyParsedGraph(parsedData) {
+    window.allNodes = parsedData.nodes.map((n) => ({ ...n }));
+    window.allLinks = parsedData.links.map((l) => ({
+      source: l.source,
+      target: l.target,
+      relation: l.relation,
+      type: l.type,
+      notes: l.notes,
+      citations: l.citations,
+    }));
+    rebuildCurrentGraph();
+    enrichLinkTooltips();
+  }
+
+  function applyImportedGedcom(gedcomData, meta = {}) {
+    lastImportedGedText = gedcomData;
+    lastImportedGedName = meta.fileName || lastImportedGedName;
+    const parsedData = parseGedcom(gedcomData);
+    const sidecar = meta.sidecar || pendingSidecar || null;
+    if (sidecar) applySidecarToParsed(parsedData, sidecar);
+    activeSidecar = sidecar;
+    applyParsedGraph(parsedData);
+
+    const chapter = sidecar
+      ? pickSidecarChapter(sidecar, meta.chapterIndex)
+      : null;
+    const narrative = chapter
+      ? normalizeSidecarNarrative(
+          { ...(chapter.narrative || {}), chapter_title: chapter.title },
+          window.allNodes,
+          chapter.chapterIndex
+        )
+      : meta.narrative ||
+        findCatalogNarrativeByFilename(meta.fileName) ||
+        null;
+
+    setGraphChrome({
+      bookTitle: meta.bookTitle || sidecar?.series_name || window.t("customFile"),
+      chapterLabel: meta.chapterLabel || meta.fileName || window.t("uploadedGed"),
+      chapterTitle:
+        meta.chapterTitle ||
+        chapter?.title ||
+        window.t("uploadedGed"),
+      file: null,
+    });
+    setChapterNarrative(narrative);
+    renderKoreaderChapterSelect(sidecar, chapter);
+    setLibraryCollapsed(true);
+  }
 
   function handleFile(event) {
     const file = event.target.files[0];
     if (!file) return;
     const reader = new FileReader();
     reader.onload = function (e) {
-      const gedcomData = e.target.result;
-      const parsedData = parseGedcom(gedcomData);
-
-      window.allNodes = parsedData.nodes.map((n) => ({ ...n }));
-      window.allLinks = parsedData.links.map((l) => ({
-        source: l.source,
-        target: l.target,
-        relation: l.relation,
-        type: l.type,
-        notes: l.notes,
-        citations: l.citations,
-      }));
-
-      rebuildCurrentGraph();
-      enrichLinkTooltips();
-      setGraphChrome({
+      applyImportedGedcom(e.target.result, {
+        fileName: file.name,
         bookTitle: window.t("customFile"),
-        chapterLabel: file.name,
         chapterTitle: window.t("uploadedGed"),
-        file: null,
       });
     };
     reader.readAsText(file);
+  }
+
+  function handleSidecarFile(event) {
+    const file = event.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = function (e) {
+      try {
+        pendingSidecar = JSON.parse(e.target.result);
+      } catch (error) {
+        setKoreaderStatus(error.message, true);
+        return;
+      }
+      if (lastImportedGedText) {
+        applyImportedGedcom(lastImportedGedText, {
+          fileName: lastImportedGedName,
+          sidecar: pendingSidecar,
+        });
+        setKoreaderStatus(
+          window.t("koreaderLoadedSidecar", {
+            file: lastImportedGedName || file.name,
+          })
+        );
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  function readFileText(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(reader.error || new Error("read failed"));
+      reader.readAsText(file);
+    });
+  }
+
+  function fileBaseName(file) {
+    const path = file.webkitRelativePath || file.name || "";
+    return path.split("/").pop();
+  }
+
+  function sidecarNameForGed(gedName) {
+    return String(gedName || "").replace(/\.ged$/i, ".xray.json");
+  }
+
+  function collectKoreaderFolderExports(fileList) {
+    const files = Array.from(fileList || []);
+    const sidecars = new Map();
+    files.forEach((file) => {
+      const name = fileBaseName(file);
+      if (/\.xray\.json$/i.test(name)) sidecars.set(name.toLowerCase(), file);
+    });
+    return files
+      .filter((file) => /\.ged$/i.test(fileBaseName(file)))
+      .map((file) => {
+        const name = fileBaseName(file);
+        const sidecar = sidecars.get(sidecarNameForGed(name).toLowerCase()) || null;
+        return {
+          name,
+          path: file.webkitRelativePath || name,
+          file,
+          sidecarFile: sidecar,
+        };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+  }
+
+  async function loadKoreaderFolderExport(entry) {
+    const gedcomData = await readFileText(entry.file);
+    let sidecar = null;
+    if (entry.sidecarFile) {
+      sidecar = JSON.parse(await readFileText(entry.sidecarFile));
+    }
+    pendingSidecar = sidecar;
+    applyImportedGedcom(gedcomData, {
+      fileName: entry.name,
+      sidecar,
+      bookTitle: sidecar?.series_name || window.t("customFile"),
+      chapterLabel: entry.name,
+    });
+    setKoreaderStatus(
+      sidecar
+        ? window.t("koreaderLoadedSidecar", { file: entry.name })
+        : window.t("koreaderLoaded", { file: entry.name })
+    );
+  }
+
+  function renderKoreaderFolderExports(entries) {
+    const list = document.getElementById("koreaderFileList");
+    if (!list) return;
+    list.innerHTML = entries
+      .map((entry, index) => {
+        const sidecarLabel = entry.sidecarFile
+          ? window.t("koreaderSidecarYes")
+          : window.t("koreaderSidecarNo");
+        return `<button type="button" class="koreader-file" data-folder-index="${index}">
+            <strong>${escapeHtml(entry.name)}</strong>
+            <span>${escapeHtml(entry.path)} · ${escapeHtml(sidecarLabel)}</span>
+          </button>`;
+      })
+      .join("");
+    list.querySelectorAll("[data-folder-index]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const entry = entries[Number(btn.dataset.folderIndex)];
+        if (!entry) return;
+        list.querySelectorAll(".koreader-file").forEach((el) => {
+          el.classList.toggle("is-active", el === btn);
+        });
+        try {
+          await loadKoreaderFolderExport(entry);
+        } catch (error) {
+          setKoreaderStatus(error.message, true);
+        }
+      });
+    });
+  }
+
+  async function handleKoreaderFolder(event) {
+    const entries = collectKoreaderFolderExports(event.target.files);
+    event.target.value = "";
+    setKoreaderPanelOpen(true);
+    if (!entries.length) {
+      setKoreaderStatus(window.t("koreaderFolderEmpty"), true);
+      const list = document.getElementById("koreaderFileList");
+      if (list) list.innerHTML = "";
+      return;
+    }
+    setKoreaderStatus(window.t("koreaderFolderFound", { n: entries.length }));
+    renderKoreaderFolderExports(entries);
+    if (entries.length === 1) {
+      try {
+        await loadKoreaderFolderExport(entries[0]);
+      } catch (error) {
+        setKoreaderStatus(error.message, true);
+      }
+    }
   }
 
   window.searchGraph = function () {
@@ -7188,6 +7693,11 @@ document.addEventListener("DOMContentLoaded", function () {
         chapterTitle: meta.chapterTitle,
         file,
       });
+      pendingSidecar = null;
+      activeSidecar = null;
+      lastImportedGedText = gedcomData;
+      lastImportedGedName = file;
+      renderKoreaderChapterSelect(null, null);
       setChapterNarrative(
         meta.narrative || findChapterNarrative(file)
       );
@@ -7274,6 +7784,7 @@ document.addEventListener("DOMContentLoaded", function () {
     const search = document.getElementById("librarySearch");
     if (search?.value) filterLibrary(search.value);
     if (window.__nowPlaying) setGraphChrome(window.__nowPlaying);
+    if (typeof refreshKoreaderPanelI18n === "function") refreshKoreaderPanelI18n();
     if (currentNarrative) {
       updateNarrativePanelUI();
       refreshNodeAgeLabels();
@@ -7584,6 +8095,213 @@ document.addEventListener("DOMContentLoaded", function () {
     }, 180);
   });
 
+  function setKoreaderStatus(message, isError = false) {
+    const el = document.getElementById("koreaderStatus");
+    if (!el) return;
+    if (!message) {
+      el.hidden = true;
+      el.textContent = "";
+      el.classList.remove("is-error");
+      return;
+    }
+    el.hidden = false;
+    el.textContent = message;
+    el.classList.toggle("is-error", Boolean(isError));
+  }
+
+  function setKoreaderPanelOpen(open) {
+    const panel = document.getElementById("koreaderPanel");
+    if (!panel) return;
+    panel.hidden = !open;
+    if (open) setLibraryCollapsed(false);
+  }
+
+  function renderKoreaderChapterSelect(sidecar, selected) {
+    const wrap = document.getElementById("koreaderChapterWrap");
+    const select = document.getElementById("koreaderChapterSelect");
+    if (!wrap || !select) return;
+    const entries = sidecarChapterEntries(sidecar);
+    if (!entries.length) {
+      wrap.hidden = true;
+      select.innerHTML = "";
+      return;
+    }
+    wrap.hidden = false;
+    select.innerHTML = entries
+      .map((entry) => {
+        const label = entry.title
+          ? `${entry.chapterIndex || "?"} · ${entry.title}`
+          : window.t("chapterN", { n: entry.chapterIndex || "?" });
+        const value = `${entry.bookIndex || 0}:${entry.chapterIndex || 0}`;
+        return `<option value="${escapeHtml(value)}">${escapeHtml(label)}</option>`;
+      })
+      .join("");
+    if (selected) {
+      select.value = `${selected.bookIndex || 0}:${selected.chapterIndex || 0}`;
+    }
+    select.onchange = () => {
+      const [bookIndex, chapterIndex] = String(select.value || "")
+        .split(":")
+        .map((n) => Number(n));
+      const entry = sidecarChapterEntries(activeSidecar).find(
+        (e) =>
+          Number(e.bookIndex || 0) === bookIndex &&
+          Number(e.chapterIndex || 0) === chapterIndex
+      );
+      if (!entry) return;
+      setChapterNarrative(
+        normalizeSidecarNarrative(
+          { ...(entry.narrative || {}), chapter_title: entry.title },
+          window.allNodes,
+          entry.chapterIndex
+        )
+      );
+      if (window.__nowPlaying) {
+        setGraphChrome({
+          ...window.__nowPlaying,
+          chapterTitle: entry.title || window.__nowPlaying.chapterTitle,
+        });
+      }
+    };
+  }
+
+  function refreshKoreaderPanelI18n() {
+    const panel = document.getElementById("koreaderPanel");
+    if (!panel || panel.hidden) return;
+    const hint = document.getElementById("koreaderPublicHint");
+    if (hint && !hint.hidden) {
+      const span = hint.querySelector("[data-i18n='koreaderPublicLimit']");
+      if (span) span.textContent = window.t("koreaderPublicLimit");
+    }
+  }
+
+  async function probeKoreaderHelper() {
+    try {
+      const res = await fetch("/api/koreader/status", { cache: "no-store" });
+      if (!res.ok) return null;
+      const data = await res.json();
+      return data?.helper ? data : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function refreshKoreaderFiles() {
+    const list = document.getElementById("koreaderFileList");
+    const hint = document.getElementById("koreaderPublicHint");
+    if (list) list.innerHTML = "";
+    if (isPublicStaticHost()) {
+      if (hint) hint.hidden = false;
+      setKoreaderStatus(window.t("koreaderPublicLimit"));
+    } else if (hint) {
+      hint.hidden = true;
+    }
+
+    const status = await probeKoreaderHelper();
+    if (!status) {
+      if (!isPublicStaticHost()) {
+        setKoreaderStatus(window.t("koreaderHelperMissing"), true);
+      }
+      return;
+    }
+    if (!status.adb) {
+      setKoreaderStatus(window.t("koreaderNoDevice"), true);
+      return;
+    }
+    try {
+      const res = await fetch("/api/koreader/files", { cache: "no-store" });
+      const data = await res.json();
+      const files = data.files || [];
+      if (!files.length) {
+        setKoreaderStatus(window.t("koreaderNoFiles"), true);
+        return;
+      }
+      setKoreaderStatus(
+        `${data.device?.serial || status.device?.serial || "ADB"} · ${files.length}`
+      );
+      if (!list) return;
+      list.innerHTML = files
+        .map((file) => {
+          const sidecarLabel = file.sidecar
+            ? window.t("koreaderSidecarYes")
+            : window.t("koreaderSidecarNo");
+          const kind =
+            file.exportKind === "xray-export"
+              ? window.t("koreaderExportBadge")
+              : file.path;
+          return `<button type="button" class="koreader-file" data-ged="${escapeHtml(
+            file.path
+          )}" data-sidecar="${escapeHtml(file.sidecar || "")}">
+            <strong>${escapeHtml(file.name)}</strong>
+            <span>${escapeHtml(kind)} · ${escapeHtml(sidecarLabel)}</span>
+          </button>`;
+        })
+        .join("");
+    } catch (error) {
+      setKoreaderStatus(error.message, true);
+    }
+  }
+
+  async function loadKoreaderTabletFile(gedPath, sidecarPath) {
+    setKoreaderStatus(window.t("koreaderLoad") + "…");
+    const gedRes = await fetch(
+      `/api/koreader/file?path=${encodeURIComponent(gedPath)}`
+    );
+    if (!gedRes.ok) throw new Error(`HTTP ${gedRes.status}`);
+    const gedcomData = await gedRes.text();
+    let sidecar = null;
+    if (sidecarPath) {
+      const sideRes = await fetch(
+        `/api/koreader/file?path=${encodeURIComponent(sidecarPath)}`
+      );
+      if (sideRes.ok) sidecar = await sideRes.json();
+    }
+    pendingSidecar = sidecar;
+    applyImportedGedcom(gedcomData, {
+      fileName: gedPath.split("/").pop(),
+      sidecar,
+      bookTitle: sidecar?.series_name || "KOReader",
+      chapterLabel: gedPath.split("/").pop(),
+    });
+    setKoreaderStatus(
+      sidecar
+        ? window.t("koreaderLoadedSidecar", { file: gedPath.split("/").pop() })
+        : window.t("koreaderLoaded", { file: gedPath.split("/").pop() })
+    );
+  }
+
+  function initKoreaderImport() {
+    const openBtn = document.getElementById("koreaderOpenBtn");
+    const refreshBtn = document.getElementById("koreaderRefresh");
+    const list = document.getElementById("koreaderFileList");
+    openBtn?.addEventListener("click", () => {
+      const panel = document.getElementById("koreaderPanel");
+      const open = panel?.hidden !== false;
+      setKoreaderPanelOpen(open);
+      if (open) refreshKoreaderFiles();
+      const url = new URL(window.location.href);
+      url.searchParams.set("source", "koreader");
+      window.history.replaceState({}, "", url);
+    });
+    refreshBtn?.addEventListener("click", () => refreshKoreaderFiles());
+    list?.addEventListener("click", async (event) => {
+      const btn = event.target.closest(".koreader-file");
+      if (!btn) return;
+      list.querySelectorAll(".koreader-file").forEach((el) => {
+        el.classList.toggle("is-active", el === btn);
+      });
+      try {
+        await loadKoreaderTabletFile(btn.dataset.ged, btn.dataset.sidecar);
+      } catch (error) {
+        setKoreaderStatus(error.message, true);
+      }
+    });
+    if (wantsKoreaderImport()) {
+      setKoreaderPanelOpen(true);
+      refreshKoreaderFiles();
+    }
+  }
+
   window.setLang(window.getLang());
   window.applyStaticI18n();
   setLayoutMode(getLayoutMode());
@@ -7596,9 +8314,11 @@ document.addEventListener("DOMContentLoaded", function () {
   }
   bindFocusChip();
   initLibrary();
+  initKoreaderImport();
 
   window.loadFile = loadFile;
   window.closeModal = closeModal;
+  window.applyImportedGedcom = applyImportedGedcom;
 });
 
 // Add these lines at the end of graph.js

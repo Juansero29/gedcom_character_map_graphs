@@ -18,6 +18,7 @@ Tu es le **développeur produit** de ce dépôt : architecture, graphe D3, UX. L
 - **Front** : `public/index.html` + `graph.js` + `styles.css` + `i18n.js` (EN/FR/ES).
 - **Données** : `public/ged/**/*.ged`, `catalog.json`, éventuellement `.book`.
 - Lancer : `node server.js` → http://localhost:3000/
+- Import KOReader : `...?source=koreader`. Sur GitHub Pages, choisir le dossier KOReader de la série (`.ged` + `.xray.json`). En local, http://localhost:3000/?source=koreader peut aussi lister la tablette via ADB.
 - Après modif de `graph.js` : **incrémenter** le cache-bust `graph.js?v=…` dans `index.html` (sinon le navigateur sert l’ancien JS).
 
 ## Carte des fichiers

@@ -72,7 +72,77 @@
         ></div>
 
         <footer class="library-footer">
-          <label for="gedcomFile" class="btn btn-primary">
+          <button type="button" id="koreaderOpenBtn" class="btn btn-primary">
+            <i class="fa-solid fa-tablet-screen-button" aria-hidden="true"></i>
+            <span data-i18n="koreaderOpen">Load from KOReader</span>
+          </button>
+          <section
+            id="koreaderPanel"
+            class="koreader-panel"
+            hidden
+            aria-labelledby="koreaderPanelTitle"
+          >
+            <h2 id="koreaderPanelTitle" data-i18n="koreaderTitle">
+              Load from KOReader
+            </h2>
+            <p class="koreader-lead" data-i18n="koreaderLead">
+              Choose the KOReader series folder. The site will find the .ged
+              export and its .xray.json sidecar.
+            </p>
+            <p id="koreaderStatus" class="koreader-status" hidden></p>
+            <p id="koreaderPublicHint" class="koreader-hint" hidden>
+              <span data-i18n="koreaderPublicLimit"></span>
+              <a
+                id="koreaderLocalLink"
+                class="koreader-local-link"
+                href="http://localhost:3000/?source=koreader"
+                data-i18n="koreaderLocalLink"
+                >Open the local KOReader import page</a
+              >
+            </p>
+            <div id="koreaderFileList" class="koreader-file-list"></div>
+            <label class="koreader-chapter-wrap" id="koreaderChapterWrap" hidden>
+              <span data-i18n="koreaderChapter">Chapter frieze</span>
+              <select id="koreaderChapterSelect"></select>
+            </label>
+            <button
+              type="button"
+              id="koreaderRefresh"
+              class="btn btn-ghost"
+              data-i18n="koreaderRefresh"
+            >
+              Refresh tablet files
+            </button>
+            <label for="koreaderFolder" class="btn btn-primary">
+              <i class="fa-solid fa-folder-open"></i>
+              <span data-i18n="koreaderPickFolder"
+                >Choose the KOReader series folder</span
+              >
+            </label>
+            <input
+              type="file"
+              id="koreaderFolder"
+              webkitdirectory
+              directory
+              multiple
+            />
+            <label for="gedcomFile" class="btn btn-ghost">
+              <i class="fa-solid fa-upload"></i>
+              <span data-i18n="koreaderPickGed">Choose a .ged file</span>
+            </label>
+            <label for="xraySidecarFile" class="btn btn-ghost">
+              <i class="fa-solid fa-file-code"></i>
+              <span data-i18n="koreaderPickSidecar"
+                >Choose the .xray.json sidecar (optional)</span
+              >
+            </label>
+            <input
+              type="file"
+              id="xraySidecarFile"
+              accept=".json,.xray.json,application/json"
+            />
+          </section>
+          <label for="gedcomFile" class="btn btn-ghost">
             <i class="fa-solid fa-upload"></i>
             <span data-i18n="openCustom">Open custom .GED</span>
           </label>
@@ -698,7 +768,7 @@
     </div>
 
     <script src="https://d3js.org/d3.v6.min.js"></script>
-    <script src="i18n.js?v=20260809c"></script>
-    <script src="graph.js?v=20260809e"></script>
+    <script src="i18n.js?v=20261225b"></script>
+    <script src="graph.js?v=20261225d"></script>
   </body>
 </html>

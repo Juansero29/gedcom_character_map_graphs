@@ -59,7 +59,7 @@ Une **décision** ou un **ordre** (« seront brûlés ce soir ») peut être nar
 
 ### Langue (*Les Rois maudits* / prompt FR)
 NOTE, QUOT, EVEN, RELA, labels portrait **100 % français** :
-`Traits physiques :` / `Traits mentaux :` / `Rôle :` / `Opinions politiques :` / `Actions décisives principales :` / `Non précisé`.
+`Traits physiques :` / `Traits mentaux :` / `Rôle :` / `Opinions :` / `Actions décisives principales :` / `Non précisé`. Ancien libellé `Opinions politiques :` reste lu comme `Opinions :`.
 
 ### FAM vs ASSO (exclusif)
 - `FAM`/`FAMS`/`FAMC` = sang ou mariage seulement.

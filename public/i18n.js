@@ -163,6 +163,33 @@ window.I18N = {
       prologueAndChapter1: "Prologue & chapter 1",
       customFile: "Custom file",
       uploadedGed: "Uploaded .GED",
+      koreaderOpen: "Load from KOReader",
+      koreaderTitle: "Load from KOReader",
+      koreaderLead:
+        "Choose the KOReader series folder. The site will find the .ged export and its .xray.json sidecar.",
+      koreaderPublicLimit:
+        "On GitHub Pages, choose the KOReader series folder, or pick the .ged and sidecar by hand. Automatic tablet listing needs the local helper on the Mac.",
+      koreaderLocalLink: "Open the local KOReader import page",
+      koreaderHelperMissing:
+        "Local helper not reached. Run `node server.js` on the Mac with the tablet connected over ADB.",
+      koreaderNoDevice:
+        "Helper is running, but no ADB tablet was found. Connect the Boox and retry.",
+      koreaderNoFiles:
+        "No .ged files found in KOReader. Export the series graph from X-Ray, then refresh.",
+      koreaderRefresh: "Refresh tablet files",
+      koreaderSidecarYes: "sidecar found",
+      koreaderSidecarNo: "no sidecar",
+      koreaderLoad: "Load",
+      koreaderPickFolder: "Choose the KOReader series folder",
+      koreaderFolderEmpty:
+        "No .ged file found in that folder. Choose the KOReader series folder that contains the export.",
+      koreaderFolderFound: "{n} .ged file(s) found in the folder",
+      koreaderPickGed: "Choose a .ged file",
+      koreaderPickSidecar: "Choose the .xray.json sidecar (optional)",
+      koreaderLoaded: "Loaded {file}",
+      koreaderLoadedSidecar: "Loaded {file} with sidecar",
+      koreaderChapter: "Chapter frieze",
+      koreaderExportBadge: "X-Ray export",
       graph: "Graph",
       noBooks: "No books found under /ged.",
       noLibraryData:
@@ -430,6 +457,33 @@ window.I18N = {
       prologueAndChapter1: "Prologue & chapitre 1",
       customFile: "Fichier personnalisé",
       uploadedGed: ".GED importé",
+      koreaderOpen: "Charger depuis KOReader",
+      koreaderTitle: "Charger depuis KOReader",
+      koreaderLead:
+        "Choisissez le dossier KOReader de la série. Le site trouvera l’export .ged et son fichier compagnon .xray.json.",
+      koreaderPublicLimit:
+        "Sur GitHub Pages, choisissez le dossier KOReader de la série, ou sélectionnez le .ged et le fichier compagnon à la main. La liste automatique de la tablette demande l’assistant local sur le Mac.",
+      koreaderLocalLink: "Ouvrir la page locale d’import KOReader",
+      koreaderHelperMissing:
+        "Assistant local introuvable. Lancez `node server.js` sur le Mac avec la tablette branchée en ADB.",
+      koreaderNoDevice:
+        "L’assistant tourne, mais aucune tablette ADB n’a été trouvée. Branchez la Boox puis réessayez.",
+      koreaderNoFiles:
+        "Aucun fichier .ged trouvé dans KOReader. Exportez le graphe de série depuis X-Ray, puis actualisez.",
+      koreaderRefresh: "Actualiser les fichiers de la tablette",
+      koreaderSidecarYes: "fichier compagnon trouvé",
+      koreaderSidecarNo: "pas de fichier compagnon",
+      koreaderLoad: "Charger",
+      koreaderPickFolder: "Choisir le dossier KOReader de la série",
+      koreaderFolderEmpty:
+        "Aucun fichier .ged dans ce dossier. Choisissez le dossier KOReader de la série qui contient l’export.",
+      koreaderFolderFound: "{n} fichier(s) .ged trouvé(s) dans le dossier",
+      koreaderPickGed: "Choisir un fichier .ged",
+      koreaderPickSidecar: "Choisir le fichier .xray.json (optionnel)",
+      koreaderLoaded: "Chargé : {file}",
+      koreaderLoadedSidecar: "Chargé : {file} avec fichier compagnon",
+      koreaderChapter: "Frise du chapitre",
+      koreaderExportBadge: "Export X-Ray",
       graph: "Graphe",
       noBooks: "Aucun livre trouvé sous /ged.",
       noLibraryData:
@@ -701,6 +755,33 @@ window.I18N = {
       prologueAndChapter1: "Prólogo y capítulo 1",
       customFile: "Archivo personalizado",
       uploadedGed: ".GED cargado",
+      koreaderOpen: "Cargar desde KOReader",
+      koreaderTitle: "Cargar desde KOReader",
+      koreaderLead:
+        "Elige la carpeta KOReader de la serie. El sitio encontrará el .ged exportado y su sidecar .xray.json.",
+      koreaderPublicLimit:
+        "En GitHub Pages, elige la carpeta KOReader de la serie, o selecciona el .ged y el sidecar a mano. El listado automático de la tableta necesita el asistente local en el Mac.",
+      koreaderLocalLink: "Abrir la página local de importación KOReader",
+      koreaderHelperMissing:
+        "No se encontró el asistente local. Ejecuta `node server.js` en el Mac con la tableta conectada por ADB.",
+      koreaderNoDevice:
+        "El asistente está en marcha, pero no hay tableta ADB. Conecta la Boox e inténtalo de nuevo.",
+      koreaderNoFiles:
+        "No hay archivos .ged en KOReader. Exporta el grafo de la serie desde X-Ray y actualiza.",
+      koreaderRefresh: "Actualizar archivos de la tableta",
+      koreaderSidecarYes: "sidecar encontrado",
+      koreaderSidecarNo: "sin sidecar",
+      koreaderLoad: "Cargar",
+      koreaderPickFolder: "Elegir la carpeta KOReader de la serie",
+      koreaderFolderEmpty:
+        "No hay ningún .ged en esa carpeta. Elige la carpeta KOReader de la serie que contiene la exportación.",
+      koreaderFolderFound: "{n} archivo(s) .ged encontrado(s) en la carpeta",
+      koreaderPickGed: "Elegir un archivo .ged",
+      koreaderPickSidecar: "Elegir el sidecar .xray.json (opcional)",
+      koreaderLoaded: "Cargado: {file}",
+      koreaderLoadedSidecar: "Cargado: {file} con sidecar",
+      koreaderChapter: "Friso del capítulo",
+      koreaderExportBadge: "Exportación X-Ray",
       graph: "Grafo",
       noBooks: "No se encontraron libros en /ged.",
       noLibraryData:

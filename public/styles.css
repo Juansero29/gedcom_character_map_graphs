@@ -535,8 +535,103 @@ body.library-drawer-open {
   background: var(--accent-soft);
 }
 
-#gedcomFile {
+#gedcomFile,
+#xraySidecarFile,
+#koreaderFolder {
   display: none;
+}
+
+.koreader-panel {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--panel) 80%, white);
+}
+
+.koreader-panel[hidden] {
+  display: none;
+}
+
+.koreader-panel h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.05rem;
+}
+
+.koreader-lead,
+.koreader-hint,
+.koreader-status {
+  margin: 0;
+  color: var(--slate);
+  font-size: 0.82rem;
+  line-height: 1.4;
+}
+
+.koreader-status.is-error {
+  color: var(--danger);
+}
+
+.koreader-local-link {
+  display: inline-block;
+  margin-top: 6px;
+  color: var(--accent);
+  font-weight: 700;
+  text-decoration: underline;
+}
+
+.koreader-file-list {
+  display: grid;
+  gap: 6px;
+  max-height: 220px;
+  overflow: auto;
+}
+
+.koreader-file {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  text-align: left;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 8px 10px;
+  background: white;
+  cursor: pointer;
+}
+
+.koreader-file:hover,
+.koreader-file.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.koreader-file strong {
+  font-size: 0.86rem;
+}
+
+.koreader-file span {
+  color: var(--slate);
+  font-size: 0.75rem;
+}
+
+.koreader-chapter-wrap {
+  display: grid;
+  gap: 4px;
+  font-size: 0.8rem;
+  color: var(--ink-soft);
+}
+
+.koreader-chapter-wrap[hidden] {
+  display: none;
+}
+
+.koreader-chapter-wrap select {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px;
+  background: white;
 }
 
 /* —— Main stage —— */
