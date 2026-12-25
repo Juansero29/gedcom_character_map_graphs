@@ -1200,6 +1200,43 @@ function findChapterNarrative(filePath) {
   return null;
 }
 
+/** Kinship ASSO: RELA is the role of the link holder (source). */
+function kinshipRole(relation) {
+  const raw = String(relation || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim()
+    .toLowerCase();
+  if (raw === "uncle" || raw === "oncle" || raw === "aunt" || raw === "tante") {
+    return "uncle";
+  }
+  if (raw === "nephew" || raw === "neveu" || raw === "niece") return "nephew";
+  if (
+    raw === "grandparent" ||
+    raw === "grandfather" ||
+    raw === "grandmother" ||
+    raw === "grand-pere" ||
+    raw === "grand-mere" ||
+    raw === "grandpere" ||
+    raw === "grandmere"
+  ) {
+    return "grandparent";
+  }
+  if (
+    raw === "grandchild" ||
+    raw === "grandson" ||
+    raw === "granddaughter" ||
+    raw === "petit-fils" ||
+    raw === "petite-fille" ||
+    raw === "petit fils" ||
+    raw === "petite fille"
+  ) {
+    return "grandchild";
+  }
+  if (raw === "cousin" || raw === "cousine") return "cousin";
+  return null;
+}
+
 function inferBirthYears(nodes, links) {
   const years = new Map();
   nodes.forEach((n) => {
@@ -1208,6 +1245,9 @@ function inferBirthYears(nodes, links) {
   });
 
   const familyLinks = links.filter((l) => l.type === "family");
+  const kinshipLinks = links.filter(
+    (l) => l.type === "association" && kinshipRole(l.relation)
+  );
   for (let pass = 0; pass < 8; pass++) {
     let changed = false;
     familyLinks.forEach((l) => {
@@ -1239,6 +1279,37 @@ function inferBirthYears(nodes, links) {
           years.set(sid, ty - 2);
           changed = true;
         }
+      }
+    });
+    kinshipLinks.forEach((l) => {
+      const sid = typeof l.source === "object" ? l.source.id : l.source;
+      const tid = typeof l.target === "object" ? l.target.id : l.target;
+      const role = kinshipRole(l.relation);
+      const sy = years.get(sid);
+      const ty = years.get(tid);
+      if (role === "cousin") {
+        if (sy != null && ty == null) {
+          years.set(tid, sy);
+          changed = true;
+        } else if (ty != null && sy == null) {
+          years.set(sid, ty);
+          changed = true;
+        }
+        return;
+      }
+      const holderOlder =
+        role === "uncle" || role === "grandparent";
+      const delta = role === "grandparent" || role === "grandchild" ? 50 : 25;
+      const olderId = holderOlder ? sid : tid;
+      const youngerId = holderOlder ? tid : sid;
+      const olderYear = years.get(olderId);
+      const youngerYear = years.get(youngerId);
+      if (olderYear != null && youngerYear == null) {
+        years.set(youngerId, olderYear + delta);
+        changed = true;
+      } else if (youngerYear != null && olderYear == null) {
+        years.set(olderId, youngerYear - delta);
+        changed = true;
       }
     });
     if (!changed) break;
@@ -2366,15 +2437,61 @@ function assignGenerations(nodes, links) {
   unionMap(spousesOf);
   unionMap(siblingsOf);
 
+  // Kinship ASSO are generation constraints, not spouse/sibling unions.
+  // Unioning cousins would pull an uncle into his nephew's band.
+  const kinship = [];
+  links.forEach((l) => {
+    if (l.type !== "association") return;
+    const role = kinshipRole(l.relation);
+    if (!role) return;
+    const sid = typeof l.source === "object" ? l.source.id : l.source;
+    const tid = typeof l.target === "object" ? l.target.id : l.target;
+    if (!idSet.has(sid) || !idSet.has(tid) || sid === tid) return;
+    kinship.push({ from: sid, to: tid, role });
+  });
+
   const componentParents = new Map();
-  parentsOf.forEach((parents, childId) => {
+  const addComponentParent = (childId, parentId, delta) => {
     const childRoot = find(childId);
-    parents.forEach((parentId) => {
-      const parentRoot = find(parentId);
-      if (parentRoot === childRoot) return;
-      if (!componentParents.has(childRoot)) componentParents.set(childRoot, new Set());
-      componentParents.get(childRoot).add(parentRoot);
-    });
+    const parentRoot = find(parentId);
+    if (!childRoot || !parentRoot || parentRoot === childRoot) return;
+    if (!componentParents.has(childRoot)) componentParents.set(childRoot, new Map());
+    const prev = componentParents.get(childRoot).get(parentRoot) ?? 0;
+    componentParents.get(childRoot).set(parentRoot, Math.max(prev, delta));
+  };
+  parentsOf.forEach((parents, childId) => {
+    parents.forEach((parentId) => addComponentParent(childId, parentId, 1));
+  });
+
+  const componentDescendsFrom = (childRoot, ancestorRoot, seen = new Set()) => {
+    if (!childRoot || !ancestorRoot || seen.has(childRoot)) return false;
+    seen.add(childRoot);
+    const parents = componentParents.get(childRoot);
+    if (!parents) return false;
+    for (const parentRoot of parents.keys()) {
+      if (
+        parentRoot === ancestorRoot ||
+        componentDescendsFrom(parentRoot, ancestorRoot, seen)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Uncle / grandparent ASSO place blood relatives on distinct bands
+  // even when the FAM parent link is missing. Skip edges that close a cycle.
+  kinship.forEach(({ from, to, role }) => {
+    if (role === "cousin") return;
+    const holderOlder = role === "uncle" || role === "grandparent";
+    const olderId = holderOlder ? from : to;
+    const youngerId = holderOlder ? to : from;
+    const delta = role === "grandparent" || role === "grandchild" ? 2 : 1;
+    const olderRoot = find(olderId);
+    const youngerRoot = find(youngerId);
+    if (olderRoot === youngerRoot) return;
+    if (componentDescendsFrom(olderRoot, youngerRoot)) return;
+    addComponentParent(youngerId, olderId, delta);
   });
 
   const componentGen = new Map();
@@ -2383,11 +2500,16 @@ function assignGenerations(nodes, links) {
   let changed = true;
   let guard = 0;
   const maxIter = Math.max(8, roots.size + 2);
+  const maxGen = Math.max(1, roots.size);
   while (changed && guard++ < maxIter) {
     changed = false;
     componentParents.forEach((parents, childRoot) => {
-      const next = Math.max(...[...parents].map((p) => componentGen.get(p) ?? 0)) + 1;
-      if (next > (componentGen.get(childRoot) ?? 0) && next <= roots.size) {
+      const next = Math.max(
+        ...[...parents.entries()].map(
+          ([p, delta]) => (componentGen.get(p) ?? 0) + delta
+        )
+      );
+      if (next > (componentGen.get(childRoot) ?? 0) && next <= maxGen) {
         componentGen.set(childRoot, next);
         changed = true;
       }
@@ -2398,6 +2520,35 @@ function assignGenerations(nodes, links) {
     n.generation = componentGen.get(find(n.id)) ?? 0;
   });
   return nodes;
+}
+
+/**
+ * Generations and birth years must come from the full snapshot.
+ * Chapter / volume filters drop parent links; recomputing on the
+ * visible subset collapses everyone onto one band.
+ */
+function stampLayoutAnchors(nodes, links) {
+  if (!nodes?.length) return nodes;
+  inferBirthYears(nodes, links || []);
+  assignGenerations(nodes, links || []);
+  const knownBirths = nodes.some((n) => parseBirthYear(n.birth?.date) != null);
+  if (!knownBirths) {
+    nodes.forEach((n) => {
+      n.birthYear = 1200 + (n.generation ?? 0) * 25;
+      n.birthYearInferred = true;
+    });
+  }
+  return nodes;
+}
+
+function layoutAnchorsReady(nodes) {
+  return (
+    Array.isArray(nodes) &&
+    nodes.length > 0 &&
+    nodes.every(
+      (n) => Number.isFinite(n.generation) && Number.isFinite(n.birthYear)
+    )
+  );
 }
 
 /** Spread nodes across layout width within the same vertical band key. */
@@ -2445,13 +2596,18 @@ function familyTreeComponents(nodes, links) {
   };
   const idSet = new Set(ids);
   links.forEach((l) => {
-    if (l.type !== "family") return;
-    // Parent / Spouse / Sibling — keep blood siblings in the same tree component
-    // (e.g. Marigny brothers with a CHIL-only FAM and no parents on record).
     const sid = typeof l.source === "object" ? l.source.id : l.source;
     const tid = typeof l.target === "object" ? l.target.id : l.target;
     if (!idSet.has(sid) || !idSet.has(tid)) return;
-    union(sid, tid);
+    if (l.type === "family") {
+      // Parent / Spouse / Sibling — keep blood siblings in the same tree component
+      // (e.g. Marigny brothers with a CHIL-only FAM and no parents on record).
+      union(sid, tid);
+      return;
+    }
+    if (l.type === "association" && kinshipRole(l.relation)) {
+      union(sid, tid);
+    }
   });
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const groups = new Map();
@@ -3474,10 +3630,13 @@ function createGraph(data) {
 
   allNodes = data.nodes;
   allLinks = data.links;
-  inferBirthYears(data.nodes, data.links);
-  // Generations drive horizontal family packing in both layered modes
-  if (isLayeredLayout(layoutMode)) {
-    assignGenerations(data.nodes, data.links);
+  // Keep full-snapshot generations/years when the visible set was already stamped.
+  if (!layoutAnchorsReady(data.nodes)) {
+    inferBirthYears(data.nodes, data.links);
+    // Generations drive horizontal family packing in both layered modes
+    if (isLayeredLayout(layoutMode)) {
+      assignGenerations(data.nodes, data.links);
+    }
   }
 
   const years = data.nodes.map((n) => n.birthYear).filter((y) => y != null);
@@ -8043,6 +8202,7 @@ document.addEventListener("DOMContentLoaded", function () {
     lastHorizonChapter = Number(chapterIndex || 0);
     applyPlacesForReadingScope(lastHorizonBook, lastHorizonChapter);
     if (!importedFullNodes || !importedFullLinks) return;
+    stampLayoutAnchors(importedFullNodes, importedFullLinks);
     const scope = readingScopeValue(graphFilters.scope);
     const ctx = {
       book_index: lastHorizonBook,
@@ -8094,6 +8254,7 @@ document.addEventListener("DOMContentLoaded", function () {
   function applyParsedGraph(parsedData) {
     importedFullNodes = parsedData.nodes.map((n) => ({ ...n }));
     importedFullLinks = cloneGraphLinks(parsedData.links);
+    stampLayoutAnchors(importedFullNodes, importedFullLinks);
     window.allNodes = importedFullNodes.map((n) => ({ ...n }));
     window.allLinks = cloneGraphLinks(importedFullLinks);
     rebuildCurrentGraph();
@@ -8314,42 +8475,44 @@ document.addEventListener("DOMContentLoaded", function () {
     if (!state) {
       el.classList.add("is-hidden");
       el.textContent = "";
+      applyPlaceChromeMode();
       return;
     }
     if (state.series_slug || state.book_index || state.chapter_index) {
       window.__liveState = state;
     }
     el.classList.remove("is-hidden");
-    if (typeof syncLiveCompanionOffset === "function") syncLiveCompanionOffset();
+    let html = "";
     if (!state.book_index && !state.chapter_index && !state.updated_at) {
-      el.innerHTML = `<strong>${escapeHtml(window.t("liveCompanion"))}</strong>
-        <span>${escapeHtml(state.series_name || window.t("liveWaiting"))}</span>`;
-      return;
-    }
-    const position = window.t("livePosition", {
-      series: state.series_name || state.series_slug || "",
-      book: state.book_index || "?",
-      chapter: state.chapter_index || "?",
-      page: state.page || "?",
-    });
-    const syncIso = latestLiveSyncIso(state);
-    const syncLabel = syncIso
-      ? window.t("liveLastSync", { when: formatLiveSyncTime(syncIso) })
-      : "";
-    const canJump = Boolean(state.book_index || state.chapter_index);
-    const onLive = canJump && isViewingLiveChapter(state);
-    el.innerHTML = `<strong>${escapeHtml(window.t("liveCompanion"))}</strong>
-      <span>${escapeHtml(position)}</span>
+      html = `<span class="live-companion-dot" aria-hidden="true"></span>
+        <span class="live-companion-status">${escapeHtml(
+          state.series_name || window.t("liveWaiting")
+        )}</span>`;
+    } else {
+      const pageLabel = window.t("livePageShort", { page: state.page || "?" });
+      const syncIso = latestLiveSyncIso(state);
+      const syncLabel = syncIso
+        ? window.t("liveLastSync", { when: formatLiveSyncTime(syncIso) })
+        : "";
+      const canJump = Boolean(state.book_index || state.chapter_index);
+      const onLive = canJump && isViewingLiveChapter(state);
+      html = `<span class="live-companion-dot" aria-hidden="true"></span>
+      <span class="live-companion-status">${escapeHtml(pageLabel)}</span>
       ${syncLabel ? `<span class="live-companion-meta">${escapeHtml(syncLabel)}</span>` : ""}
       ${
-        canJump
-          ? `<button type="button" class="btn btn-primary live-go-chapter" id="liveGoChapter"${
-              onLive ? " disabled" : ""
-            }>${escapeHtml(
-              onLive ? window.t("liveOnLiveChapter") : window.t("liveGoToChapter")
+        canJump && !onLive
+          ? `<button type="button" class="btn btn-primary live-go-chapter" id="liveGoChapter">${escapeHtml(
+              window.t("liveGoToChapter")
             )}</button>`
           : ""
       }`;
+    }
+    if (el.dataset.liveHtml !== html) {
+      el.dataset.liveHtml = html;
+      el.innerHTML = html;
+    }
+    applyPlaceChromeMode();
+    refreshPlaceMinLabel();
   }
 
   function handleFile(event) {
@@ -9247,11 +9410,11 @@ document.addEventListener("DOMContentLoaded", function () {
     const entry = chapterSequence[chapterCursor] || null;
     const now = window.__nowPlaying;
     if (!now && !entry) {
-      bar.classList.add("is-hidden");
       document.body.classList.remove("has-place");
+      applyPlaceChromeMode();
+      refreshPlaceMinLabel();
       return;
     }
-    bar.classList.remove("is-hidden");
     document.body.classList.add("has-place");
     const series =
       entry?.seriesTitle ||
@@ -9325,18 +9488,63 @@ document.addEventListener("DOMContentLoaded", function () {
     const next = document.getElementById("placeNextChapter");
     if (prev) prev.disabled = chapterCursor <= 0;
     if (next) next.disabled = chapterCursor < 0 || chapterCursor >= chapterSequence.length - 1;
-    syncLiveCompanionOffset();
+    applyPlaceChromeMode();
+    refreshPlaceMinLabel();
   }
 
-  function syncLiveCompanionOffset() {
-    const bar = document.getElementById("placeBar");
+  const PLACE_CHROME_KEY = "cm_place_chrome";
+
+  function getPlaceChromeMode() {
+    const stored = localStorage.getItem(PLACE_CHROME_KEY);
+    return stored === "min" || stored === "closed" ? stored : "open";
+  }
+
+  function placeChromeHasContent() {
     const live = document.getElementById("liveCompanion");
-    if (!live) return;
-    if (!bar || bar.classList.contains("is-hidden")) {
-      live.style.top = "";
-      return;
+    return (
+      document.body.classList.contains("has-place") ||
+      Boolean(live && !live.classList.contains("is-hidden"))
+    );
+  }
+
+  function applyPlaceChromeMode() {
+    const bar = document.getElementById("placeBar");
+    const toggle = document.getElementById("placeChromeToggle");
+    const minimize = document.getElementById("placeBarMinimize");
+    if (!bar) return;
+    const mode = getPlaceChromeMode();
+    const hasContent = placeChromeHasContent();
+    bar.classList.toggle("is-minimized", mode === "min");
+    bar.classList.toggle("is-hidden", !hasContent || mode === "closed");
+    if (toggle) toggle.classList.toggle("is-hidden", !hasContent || mode === "open");
+    if (minimize) {
+      const expand = mode === "min";
+      const key = expand ? "placeChromeExpand" : "placeChromeMinimize";
+      minimize.setAttribute("aria-label", window.t(key));
+      minimize.setAttribute("title", window.t(key));
+      const icon = minimize.querySelector("i");
+      if (icon) icon.className = expand ? "fa-solid fa-plus" : "fa-solid fa-minus";
     }
-    live.style.top = `${Math.round(bar.getBoundingClientRect().bottom + 8)}px`;
+  }
+
+  function setPlaceChromeMode(mode) {
+    const next = mode === "min" || mode === "closed" ? mode : "open";
+    localStorage.setItem(PLACE_CHROME_KEY, next);
+    applyPlaceChromeMode();
+  }
+
+  function refreshPlaceMinLabel() {
+    const label = document.getElementById("placeBarMinLabel");
+    if (!label) return;
+    const entry = chapterSequence[chapterCursor] || null;
+    const live = window.__liveState;
+    const parts = [];
+    if (entry?.bookIndex) parts.push(window.t("placeTomeOnly", { n: entry.bookIndex }));
+    if (entry?.chapterIndex) {
+      parts.push(window.t("placeChapterOnly", { n: entry.chapterIndex }));
+    }
+    if (live?.page) parts.push(window.t("livePageShort", { page: live.page }));
+    label.textContent = parts.join(" · ") || window.t("liveCompanion");
   }
 
   function refreshChapterNav() {
@@ -9442,7 +9650,7 @@ document.addEventListener("DOMContentLoaded", function () {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       const isMobile = window.innerWidth <= 900;
-      if (typeof syncLiveCompanionOffset === "function") syncLiveCompanionOffset();
+      if (typeof applyPlaceChromeMode === "function") applyPlaceChromeMode();
     if (isMobile !== wasMobileLibrary) {
         wasMobileLibrary = isMobile;
         // Crossing breakpoint: keep drawer closed on phone, restore desktop column logic
@@ -9686,6 +9894,16 @@ document.addEventListener("DOMContentLoaded", function () {
       if (!btn || btn.disabled) return;
       goToLiveChapter();
     });
+    document.getElementById("placeBarMinimize")?.addEventListener("click", () => {
+      setPlaceChromeMode(getPlaceChromeMode() === "min" ? "open" : "min");
+    });
+    document.getElementById("placeBarClose")?.addEventListener("click", () => {
+      setPlaceChromeMode("closed");
+    });
+    document.getElementById("placeChromeToggle")?.addEventListener("click", () => {
+      setPlaceChromeMode("open");
+    });
+    applyPlaceChromeMode();
     if (isKoreaderMode()) {
       applyKoreaderModeChrome();
       setKoreaderPanelOpen(true);

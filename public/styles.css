@@ -730,12 +730,12 @@ html[data-theme="dark"] .sheet-avatar {
   position: absolute;
   top: 14px;
   left: 14px;
-  right: 148px;
+  right: 196px;
   z-index: 17;
   display: flex;
   align-items: center;
   gap: 8px;
-  max-width: min(640px, calc(100% - 170px));
+  max-width: min(640px, calc(100% - 218px));
   padding: 8px 10px;
   border-radius: 16px;
   background: color-mix(in srgb, var(--panel) 94%, var(--lift));
@@ -750,6 +750,92 @@ html[data-theme="dark"] .sheet-avatar {
 .place-bar-main {
   flex: 1;
   min-width: 0;
+}
+
+.place-bar-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.place-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.place-bar-icon,
+.place-chrome-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-raised);
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+.place-bar-icon:hover,
+.place-chrome-toggle:hover {
+  color: var(--accent-hover);
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
+}
+
+.place-chrome-toggle {
+  width: 38px;
+  height: 38px;
+  background: var(--surface-glass);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 8px 24px rgba(20, 25, 31, 0.08);
+}
+
+.place-chrome-toggle.is-hidden {
+  display: none;
+}
+
+.place-bar-min-label {
+  display: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+  font-size: 0.82rem;
+  font-weight: 650;
+}
+
+.place-bar.is-minimized {
+  align-items: center;
+  padding: 6px 8px;
+}
+
+.place-bar.is-minimized .place-kicker,
+.place-bar.is-minimized .place-selects,
+.place-bar.is-minimized .place-chapter-title,
+.place-bar.is-minimized .live-companion {
+  display: none;
+}
+
+.place-bar.is-minimized .place-bar-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.place-bar.is-minimized .place-bar-min-label {
+  display: block;
+  flex: 1;
+  min-width: 0;
+  order: 1;
+}
+
+.place-bar.is-minimized .place-bar-head {
+  order: 2;
+  align-items: center;
 }
 
 .place-kicker {
@@ -811,21 +897,11 @@ html[data-theme="dark"] .sheet-avatar {
 }
 
 .place-chapter-title {
-  margin-top: 4px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--ink-soft);
-  font-size: 0.8rem;
-}
-
-body.has-place .live-companion {
-  top: 108px;
+  display: none;
 }
 
 @media (min-width: 901px) {
-  .app-shell.library-collapsed .place-bar,
-  .app-shell.library-collapsed .live-companion {
+  .app-shell.library-collapsed .place-bar {
     left: 156px;
   }
 }
@@ -835,39 +911,36 @@ body.has-place .live-companion {
 }
 
 .live-companion {
-  position: absolute;
-  top: 14px;
-  left: 14px;
-  z-index: 16;
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-  max-width: min(420px, calc(100% - 28px));
-  padding: 10px 12px;
-  border-radius: 14px;
-  background: color-mix(in srgb, var(--panel) 92%, var(--lift));
-  border: 1px solid var(--line);
-  box-shadow: var(--shadow);
-  font-size: 0.84rem;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin-top: 6px;
+  font-size: 0.78rem;
 }
 
 .live-companion.is-hidden {
   display: none;
 }
 
-.live-companion strong {
-  display: block;
-  font-family: var(--font-display);
+.live-companion-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
 }
 
+.live-companion-status,
 .live-companion-meta {
   color: var(--slate);
-  font-size: 0.78rem;
+  font-size: 0.76rem;
 }
 
 .live-go-chapter {
-  margin-top: 2px;
+  margin-left: auto;
+  padding: 5px 10px;
+  font-size: 0.74rem;
 }
 
 body.koreader-mode .library-toolbar,
@@ -2318,15 +2391,9 @@ html[data-theme="dark"] .places-map .leaflet-tile-pane {
     max-width: none;
   }
 
-  .live-companion {
-    top: calc(max(10px, env(safe-area-inset-top, 0px)) + 50px);
-    left: max(10px, env(safe-area-inset-left, 0px));
-    right: max(10px, env(safe-area-inset-right, 0px));
-    max-width: none;
-  }
-
-  body.has-place .live-companion {
-    top: calc(max(10px, env(safe-area-inset-top, 0px)) + 168px);
+  .place-chrome-toggle {
+    width: 34px;
+    height: 34px;
   }
 
   .narrative-panel {
@@ -3467,6 +3534,7 @@ body.is-resizing-cols {
   .stage-topbar {
     top: max(10px, env(safe-area-inset-top, 0px));
     right: max(10px, env(safe-area-inset-right, 0px));
+    gap: 8px;
   }
 
   .filters-toggle {

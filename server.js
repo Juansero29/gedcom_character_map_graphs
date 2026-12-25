@@ -7,7 +7,7 @@ const { promisify } = require("util");
 
 const execFileAsync = promisify(execFile);
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT || 3000) || 3000;
 
 const TABLET_ROOTS = [
   "/sdcard/koreader/",

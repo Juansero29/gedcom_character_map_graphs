@@ -32,7 +32,7 @@ ASSO : `relation` = `RELA` du porteur ; UI = « A est RELA de B » (`formatAssoc
 ## createGraph
 
 1. Filtre liens invalides ; déduplique familles en mode layered (`genealogy` / `chrono`).
-2. Layered (`genealogy` / `chrono`) : `assignGenerations` + `layoutGenealogyPositions` (composantes famille espacées, unités conjoints, fratries sous parents). Y = génération (`genealogy`) ou année de naissance (`chrono`). `assignGenerations` ignore les liens parent qui ferment un cycle. Sans aucune date de naissance, `chrono` place les bandes d’après la génération plutôt que l’année unique 1300. `force` : libre. Largeur pastille via canvas `measureText` (évite chevauchements labels).
+2. Layered (`genealogy` / `chrono`) : `stampLayoutAnchors` calcule générations et années sur le graphe **complet**, avant le filtre de portée (chapitre / tome) ou les autres filtres d’affichage. `createGraph` réutilise ces ancres au lieu de recalculer sur le sous-ensemble visible. `assignGenerations` + `layoutGenealogyPositions` (composantes famille espacées, unités conjoints, fratries sous parents). Les ASSO de parenté (`Uncle`, `Cousin`, `Grandparent`, …) décalent aussi la génération et regroupent l’arbre. Y = génération (`genealogy`) ou année de naissance (`chrono`). `assignGenerations` ignore les liens parent qui ferment un cycle. Sans aucune date de naissance, `chrono` place les bandes d’après la génération plutôt que l’année unique 1300. `force` : libre. Largeur pastille via canvas `measureText` (évite chevauchements labels).
 3. `layoutWidth` élargi en layered ; `treeGap` large entre familles.
 4. Forces layered : X→`targetX` fort, Y verrouillé, spouse-only (ASSO ne tirent pas).
 5. Paths layered : Spouse barre ; Parent coude orthogonal ; Sibling arc **toujours visible** (comme le reste du sang). `familyTreeComponents` et packing incluent Parent / Spouse / **Sibling** (fratries CHIL-only + `clusterUnitsBySibling`). ASSO dans le DOM mais masqués si filtre `blood` (défaut) sauf focus nœud / filtre `all`|`other`. Au focus : packing conservé + lanes ASSO + pastille focus (pas de fiche, pas d’auto-zoom). Fan radial seulement en layout libre. `restoreFocusNeighborSpread` au clear.
@@ -78,6 +78,7 @@ Sans ce différé, le premier clic du double-clic détruit le noyau avant le han
 - `#narrativePanel` : frise bas du graphe (événements + casting + slider) ; hidden sans `narrative`. `moments[].characters` = ids `@I…@` à highlight.
 - `#graphLegend` : bas-droite.
 - `#nowPlaying` : bas-gauche (livre / chapitre).
+- `#placeBar` : pastille unique tome/chapitre + suivi live KOReader. `#placeBarMinimize` réduit, `#placeBarClose` ferme, `#placeChromeToggle` à côté des filtres rouvre. État dans `cm_place_chrome` (`open` / `min` / `closed`).
 
 ## Serveur
 
