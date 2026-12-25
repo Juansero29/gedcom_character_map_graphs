@@ -87,35 +87,23 @@ function syncFullscreenButton() {
 }
 
 /**
- * Browsers only allow fullscreen from a user gesture, so a saved preference is
- * re-applied on the first tap after the page loads.
+ * On-demand only: entering fullscreen takes over the whole display, which
+ * kicks Android/Boox split-screen out, so it is never re-applied automatically.
  */
 function initFullscreenToggle() {
+  localStorage.removeItem("cm_fullscreen");
   const fieldset = document.getElementById("fullscreenFieldset");
   const btn = document.getElementById("fullscreenToggle");
   if (!fieldset || !btn || !isFullscreenSupported()) return;
   fieldset.hidden = false;
 
   btn.addEventListener("click", () => {
-    if (fullscreenElement()) {
-      localStorage.setItem("cm_fullscreen", "0");
-      exitFullscreen();
-    } else {
-      localStorage.setItem("cm_fullscreen", "1");
-      enterFullscreen();
-    }
+    if (fullscreenElement()) exitFullscreen();
+    else enterFullscreen();
   });
 
   document.addEventListener("fullscreenchange", syncFullscreenButton);
   document.addEventListener("webkitfullscreenchange", syncFullscreenButton);
-
-  if (localStorage.getItem("cm_fullscreen") === "1") {
-    const reapply = (event) => {
-      if (event.target instanceof Element && event.target.closest("#fullscreenToggle")) return;
-      if (!fullscreenElement()) enterFullscreen();
-    };
-    document.addEventListener("pointerup", reapply, { once: true, capture: true });
-  }
 
   syncFullscreenButton();
 }
@@ -7598,9 +7586,23 @@ function wantsKoreaderImport() {
   return source === "koreader" || params.get("koreader") === "1";
 }
 
+/**
+ * The token from the URL is remembered so the installed app, whose start URL
+ * cannot carry the secret, still opens in live mode.
+ */
+function companionToken() {
+  const fromUrl = String(new URLSearchParams(window.location.search).get("token") || "").trim();
+  try {
+    if (fromUrl) localStorage.setItem("cm_companion_token", fromUrl);
+    return fromUrl || localStorage.getItem("cm_companion_token") || "";
+  } catch (e) {
+    return fromUrl;
+  }
+}
+
 function wantsLiveCompanion() {
   const params = new URLSearchParams(window.location.search);
-  return Boolean(params.get("token")) && params.get("live") === "1";
+  return Boolean(companionToken()) && params.get("live") === "1";
 }
 
 function isKoreaderMode() {
@@ -10006,7 +10008,7 @@ document.addEventListener("DOMContentLoaded", function () {
   let livePositionStamp = "";
   async function startLiveCompanion() {
     const params = new URLSearchParams(window.location.search);
-    const token = params.get("token");
+    const token = companionToken();
     if (!token || params.get("live") !== "1") return;
     setLiveCompanionBanner({ series_name: window.t("liveWaiting") });
     const tick = async () => {
