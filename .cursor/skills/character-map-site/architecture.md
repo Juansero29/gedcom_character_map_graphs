@@ -32,7 +32,7 @@ ASSO : `relation` = `RELA` du porteur ; UI = « A est RELA de B » (`formatAssoc
 ## createGraph
 
 1. Filtre liens invalides ; déduplique familles en mode layered (`genealogy` / `chrono`).
-2. Layered (`genealogy` / `chrono`) : `assignGenerations` + `layoutGenealogyPositions` (composantes famille espacées, unités conjoints, fratries sous parents). Y = génération (`genealogy`) ou année de naissance (`chrono`). `force` : libre. Largeur pastille via canvas `measureText` (évite chevauchements labels).
+2. Layered (`genealogy` / `chrono`) : `assignGenerations` + `layoutGenealogyPositions` (composantes famille espacées, unités conjoints, fratries sous parents). Y = génération (`genealogy`) ou année de naissance (`chrono`). `assignGenerations` ignore les liens parent qui ferment un cycle. Sans aucune date de naissance, `chrono` place les bandes d’après la génération plutôt que l’année unique 1300. `force` : libre. Largeur pastille via canvas `measureText` (évite chevauchements labels).
 3. `layoutWidth` élargi en layered ; `treeGap` large entre familles.
 4. Forces layered : X→`targetX` fort, Y verrouillé, spouse-only (ASSO ne tirent pas).
 5. Paths layered : Spouse barre ; Parent coude orthogonal ; Sibling arc **toujours visible** (comme le reste du sang). `familyTreeComponents` et packing incluent Parent / Spouse / **Sibling** (fratries CHIL-only + `clusterUnitsBySibling`). ASSO dans le DOM mais masqués si filtre `blood` (défaut) sauf focus nœud / filtre `all`|`other`. Au focus : packing conservé + lanes ASSO + pastille focus (pas de fiche, pas d’auto-zoom). Fan radial seulement en layout libre. `restoreFocusNeighborSpread` au clear.

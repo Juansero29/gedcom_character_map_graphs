@@ -62,6 +62,22 @@ Have fun!
 1. Execute `node server.js` on the root folder
 1. Go to [http://localhost:3000/](http://localhost:3000/)
 
+## Live companion
+
+Host the site yourself to follow the book from a phone or computer while you read on KOReader.
+
+1. Run `node server.js`.
+2. The terminal prints a private token and a LAN URL, for example `http://192.168.1.160:3000/?token=…&live=1`.
+3. On the Boox, open **X-Ray → Paramètres → Paramètres de contenu et de récupération → Contexte de la série → Serveur du compagnon en direct**.
+4. Paste the server URL, then the token.
+5. Open the LAN URL on the phone or computer. The graph and timeline update as KOReader syncs the current position.
+
+The token is stored only in `data/companion.json` on the host. GitHub Pages cannot store that private sync.
+
+**Voir l'arbre chronologique complet** also writes a companion `.zip` (`.ged`, `.xray.json`, reading position). If the device cannot open a browser, copy that zip and load it on the site.
+
+Editing the map from the website is the next step. The live view is read-only for now.
+
 ## Load a KOReader / X-Ray export
 
 On the public site, open [https://juansero29.github.io/gedcom_character_map_graphs/public/index.html?source=koreader](https://juansero29.github.io/gedcom_character_map_graphs/public/index.html?source=koreader) and choose the KOReader series folder. The page finds the `.ged` export and loads the matching `.xray.json` sidecar when it sits in the same folder.

@@ -16,9 +16,27 @@ let nodeDragMoved = false;
 /** Deferred single-click focus — cancelled when a dblclick activates the family nucleus. */
 let nodeClickTimer = null;
 const NODE_CLICK_DELAY_MS = 280;
+function getTheme() {
+  return localStorage.getItem("cm_theme") === "dark" ? "dark" : "light";
+}
+
+function setTheme(theme) {
+  const next = theme === "dark" ? "dark" : "light";
+  localStorage.setItem("cm_theme", next);
+  document.documentElement.dataset.theme = next;
+  document.documentElement.style.colorScheme = next;
+  document.querySelectorAll("[data-theme-choice]").forEach((btn) => {
+    const active = btn.dataset.themeChoice === next;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+}
+
 let currentLayoutMode = normalizeLayoutMode(
   localStorage.getItem("cm_layout") || "genealogy"
 );
+let lastGraphLayout = currentLayoutMode === "map" ? "genealogy" : currentLayoutMode;
+let friezePreview = null;
 let currentHorizontalSpread = (() => {
   const raw = Number(localStorage.getItem("cm_h_spread"));
   return Number.isFinite(raw) ? Math.min(3.5, Math.max(1, raw)) : 2;
@@ -38,7 +56,7 @@ let currentNarrative = null;
 let currentNarrativeTime = null;
 /** Character ids highlighted for the active narrative event (`@I…@`). */
 let activeNarrativeCast = null;
-/** @type {{ query: string, sex: "all"|"M"|"F", birthAfter: number|null, birthBefore: number|null, vitality: "all"|"living"|"deceased", bookEvidence: boolean, linkKind: "all"|"blood"|"other" }} */
+/** @type {{ query: string, sex: "all"|"M"|"F", birthAfter: number|null, birthBefore: number|null, vitality: "all"|"living"|"deceased", bookEvidence: boolean, linkKind: "all"|"blood"|"other", scope: "chapter"|"volume"|"series" }} */
 let graphFilters = {
   query: "",
   sex: "all",
@@ -48,6 +66,8 @@ let graphFilters = {
   bookEvidence: false,
   // Default: blood tree only; ASSO appear via filter all/other or node focus
   linkKind: "blood",
+  // Default: only people and places that belong to the chapter being read
+  scope: "chapter",
 };
 let filtersApplyTimer = null;
 
@@ -363,7 +383,7 @@ function narrativeBounds(narrative) {
 }
 
 function sortedNarrativeMoments(narrative) {
-  return [...(narrative?.moments || [])].sort(
+  return [...sidecarList(narrative?.moments)].sort(
     (a, b) => +new Date(a.at) - +new Date(b.at)
   );
 }
@@ -488,9 +508,10 @@ function syncNarrativeCastFromTime({ force = false } = {}) {
     activeNarrativeCast = null;
     if (!isSelectionPinned() && !activeHover) clearGraphEmphasis(120);
   }
+  window.PlacesMap?.refresh();
 }
 
-function goToNarrativeMoment(index, { clearFocus = true } = {}) {
+function goToNarrativeMoment(index, { clearFocus = true, forceCast = true } = {}) {
   if (!currentNarrative) return;
   const moments = sortedNarrativeMoments(currentNarrative);
   if (!moments.length) return;
@@ -506,7 +527,7 @@ function goToNarrativeMoment(index, { clearFocus = true } = {}) {
     restoreFocusNeighborSpread({ animate: false });
   }
   setNarrativeTime(date);
-  syncNarrativeCastFromTime({ force: true });
+  syncNarrativeCastFromTime({ force: forceCast });
 }
 
 function formatNarrativeClock(date, narrative) {
@@ -594,9 +615,59 @@ function refreshNodeAgeLabels() {
   resizeNodeLabelBackground(d3.selectAll(".node-label-group"));
 }
 
+function parseMomentPageHint(moment) {
+  if (moment?.page != null && moment.page !== "" && !/page/i.test(String(moment.page))) {
+    const start = Number(moment.page);
+    const end = Number(moment.page_end || moment.page);
+    if (Number.isFinite(start)) return { start, end: Number.isFinite(end) ? Math.max(start, end) : start };
+  }
+  const raw = [moment?.page, moment?.page_hint, moment?.at, moment?.label]
+    .filter((value) => value != null && value !== "")
+    .join(" ");
+  const match = /\[?\s*PAGES?\s*(\d+)(?:\s*[-–]\s*(\d+))?\s*\]?/i.exec(raw);
+  if (!match) return null;
+  const start = Number(match[1]);
+  const end = Number(match[2] || match[1]);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+  return { start, end: Math.max(start, end) };
+}
+
+function momentIndexForReadingPage(narrative, state = {}) {
+  const moments = sortedNarrativeMoments(narrative);
+  if (!moments.length) return -1;
+  const page = Number(state.page);
+  const ranged = moments.map((moment) => parseMomentPageHint(moment));
+  if (Number.isFinite(page) && ranged.some(Boolean)) {
+    let idx = 0;
+    for (let i = 0; i < moments.length; i++) {
+      if (!ranged[i]) continue;
+      if (page >= ranged[i].start) idx = i;
+      else break;
+    }
+    return idx;
+  }
+  const start = Number(state.ch_start_page);
+  const end = Number(state.ch_end_page);
+  let pct = Number(state.chapter_pct);
+  if (
+    !Number.isFinite(pct) &&
+    Number.isFinite(page) &&
+    Number.isFinite(start) &&
+    Number.isFinite(end) &&
+    end > start
+  ) {
+    pct = (page - start) / (end - start);
+  }
+  if (!Number.isFinite(pct)) return 0;
+  pct = Math.min(1, Math.max(0, pct));
+  if (moments.length === 1) return 0;
+  return Math.min(moments.length - 1, Math.floor(pct * moments.length));
+}
+
 function setNarrativeTime(date, { updateSlider = true, syncCast = true } = {}) {
   currentNarrativeTime = date;
   window.__narrativeTime = date;
+  window.PlacesMap?.clearFocus?.();
   if (updateSlider && currentNarrative) {
     const bounds = narrativeBounds(currentNarrative);
     const slider = document.getElementById("narrativeSlider");
@@ -611,6 +682,7 @@ function setNarrativeTime(date, { updateSlider = true, syncCast = true } = {}) {
   updateNarrativePanelUI();
   refreshNodeAgeLabels();
   if (syncCast) syncNarrativeCastFromTime();
+  window.PlacesMap?.refresh();
   // Living/deceased filter depends on narrative time
   if (graphFilters.vitality !== "all" && window.allNodes?.length) {
     rebuildCurrentGraph();
@@ -667,16 +739,19 @@ function updateNarrativePanelUI() {
   if (meta) {
     const bits = [];
     if (currentNarrative.location) {
+      const location = localizeNarrativeField(currentNarrative.location);
+      const marked = t("narrativeLocation", { location: "\u0000" });
       bits.push(
-        t("narrativeLocation", {
-          location: localizeNarrativeField(currentNarrative.location),
-        })
+        escapeHtmlGlobal(marked).replace(
+          "\u0000",
+          linkNarrativePlace(location) || linkifyNarrativeText(location)
+        )
       );
     }
     if (currentNarrative.note) {
-      bits.push(localizeNarrativeField(currentNarrative.note));
+      bits.push(linkifyNarrativeText(localizeNarrativeField(currentNarrative.note)));
     }
-    meta.textContent = bits.join(" · ");
+    meta.innerHTML = bits.join(" · ");
   }
 
   const moments = sortedNarrativeMoments(currentNarrative);
@@ -697,10 +772,10 @@ function updateNarrativePanelUI() {
   if (momentEl) {
     if (moment) {
       momentEl.innerHTML = `
-        <div class="narrative-moment-label">${escapeHtmlGlobal(
+        <div class="narrative-moment-label">${linkifyNarrativeText(
           localizeNarrativeField(moment.label)
         )}</div>
-        <div class="narrative-moment-summary">${escapeHtmlGlobal(
+        <div class="narrative-moment-summary">${linkifyNarrativeText(
           localizeNarrativeField(moment.summary)
         )}</div>
       `;
@@ -720,9 +795,11 @@ function updateNarrativePanelUI() {
       castEl.innerHTML = nodes
         .map(
           (n) =>
-            `<span class="narrative-cast-chip" title="${escapeHtmlGlobal(
-              n.name || n.id
-            )}">${escapeHtmlGlobal(shortDisplayName(n))}</span>`
+            `<button type="button" class="narrative-cast-chip narrative-entity is-person" data-person-id="${escapeHtmlGlobal(
+              n.id
+            )}" title="${escapeHtmlGlobal(n.name || n.id)}">${escapeHtmlGlobal(
+              shortDisplayName(n)
+            )}</button>`
         )
         .join("");
     } else {
@@ -735,6 +812,267 @@ function updateNarrativePanelUI() {
     const at = btn.dataset.at;
     btn.classList.toggle("is-active", moment && moment.at === at);
   });
+}
+
+function narrativeRoster() {
+  return window.allNodes || allNodes || [];
+}
+
+function foldNarrativeMatch(text) {
+  return String(text || "")
+    .normalize("NFD")
+    .replace(/\p{M}/gu, "")
+    .replace(/[''`´’]/g, "'")
+    .toLowerCase();
+}
+
+function narrativeFoldMap(text) {
+  const source = String(text || "");
+  let folded = "";
+  const indexMap = [];
+  for (let i = 0; i < source.length; i++) {
+    const piece = foldNarrativeMatch(source[i]);
+    for (const ch of piece) {
+      folded += ch;
+      indexMap.push(i);
+    }
+  }
+  return { folded, indexMap };
+}
+
+function narrativeWordChar(ch) {
+  return /[\p{L}\p{N}]/u.test(ch || "");
+}
+
+function narrativePersonKeys(node, tokenCounts) {
+  const keys = new Set();
+  const add = (value) => {
+    const folded = foldNarrativeMatch(value).replace(/\s+/g, " ").trim();
+    if (folded.length >= 3) keys.add(folded);
+  };
+  add(node?.name);
+  add(shortDisplayName(node));
+  (node?.nicknames || []).forEach(add);
+  const parts = String(node?.name || "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (parts.length) {
+    const first = foldNarrativeMatch(parts[0]);
+    if (first.length >= 4 && tokenCounts.get(first) === 1) add(parts[0]);
+    const last = foldNarrativeMatch(parts[parts.length - 1]);
+    if (last.length >= 4 && tokenCounts.get(last) === 1) add(parts[parts.length - 1]);
+  }
+  const royal = String(node?.name || "").match(/^(\S+\s+[IVXLCDM]+)\b/);
+  if (royal) add(royal[1]);
+  return [...keys];
+}
+
+function narrativePlaceKeys(place) {
+  const keys = new Set();
+  const add = (value) => {
+    const folded = foldNarrativeMatch(value).replace(/\s+/g, " ").trim();
+    if (folded.length >= 4) keys.add(folded);
+  };
+  add(place?.name);
+  (place?.aliases || []).forEach(add);
+  return [...keys];
+}
+
+function narrativeLexicon() {
+  const roster = narrativeRoster();
+  const tokenCounts = new Map();
+  roster.forEach((node) => {
+    String(node?.name || "")
+      .trim()
+      .split(/\s+/)
+      .forEach((part) => {
+        const folded = foldNarrativeMatch(part);
+        if (!folded) return;
+        tokenCounts.set(folded, (tokenCounts.get(folded) || 0) + 1);
+      });
+  });
+  const entries = [];
+  roster.forEach((node) => {
+    narrativePersonKeys(node, tokenCounts).forEach((key) => {
+      entries.push({ key, kind: "person", id: node.id });
+    });
+  });
+  (window.PlacesMap?.places?.() || []).forEach((place) => {
+    narrativePlaceKeys(place).forEach((key) => {
+      entries.push({ key, kind: "place", id: place.name });
+    });
+  });
+  entries.sort((a, b) => b.key.length - a.key.length || a.kind.localeCompare(b.kind));
+  return entries;
+}
+
+function linkNarrativePlace(location) {
+  const place = window.PlacesMap?.findPlace?.(location);
+  if (!place) return "";
+  return `<button type="button" class="narrative-entity is-place" data-place="${escapeHtmlGlobal(
+    place.name
+  )}">${escapeHtmlGlobal(location)}</button>`;
+}
+
+function linkifyNarrativeText(text) {
+  const source = String(text || "");
+  if (!source) return "";
+  const { folded, indexMap } = narrativeFoldMap(source);
+  const entries = narrativeLexicon();
+  const hits = [];
+  entries.forEach((entry) => {
+    let from = 0;
+    while (from < folded.length) {
+      const at = folded.indexOf(entry.key, from);
+      if (at < 0) break;
+      const start = indexMap[at];
+      const endIndex = at + entry.key.length - 1;
+      const end = (indexMap[endIndex] ?? start) + 1;
+      const before = source[start - 1];
+      const after = source[end];
+      const overlaps = hits.some((hit) => start < hit.end && end > hit.start);
+      if (!overlaps && !narrativeWordChar(before) && !narrativeWordChar(after)) {
+        hits.push({ start, end, kind: entry.kind, id: entry.id });
+      }
+      from = at + Math.max(entry.key.length, 1);
+    }
+  });
+  hits.sort((a, b) => a.start - b.start);
+  let html = "";
+  let cursor = 0;
+  hits.forEach((hit) => {
+    html += escapeHtmlGlobal(source.slice(cursor, hit.start));
+    const label = escapeHtmlGlobal(source.slice(hit.start, hit.end));
+    if (hit.kind === "person") {
+      html += `<button type="button" class="narrative-entity is-person" data-person-id="${escapeHtmlGlobal(
+        hit.id
+      )}">${label}</button>`;
+    } else {
+      html += `<button type="button" class="narrative-entity is-place" data-place="${escapeHtmlGlobal(
+        hit.id
+      )}">${label}</button>`;
+    }
+    cursor = hit.end;
+  });
+  html += escapeHtmlGlobal(source.slice(cursor));
+  return html;
+}
+
+function friezeCanHover(event) {
+  if (event?.pointerType && event.pointerType !== "mouse") return false;
+  if (event?.type?.startsWith("mouse") && window.matchMedia?.("(pointer: coarse)")?.matches) {
+    return false;
+  }
+  return Boolean(window.matchMedia?.("(hover: hover)")?.matches);
+}
+
+function showGraphLayoutForPerson() {
+  if (getLayoutMode() !== "map") return;
+  setLayoutMode(lastGraphLayout || "genealogy");
+  rebuildCurrentGraph();
+}
+
+function clearPersonFocusForPlace() {
+  lastFocusedNode = null;
+  lastFocusedLink = null;
+  focusScope = "depth";
+  nucleusKind = "all";
+  hideCharacterSheet({ refit: false });
+  syncFocusChip();
+}
+
+function showMapForPlace(placeName) {
+  const place = window.PlacesMap?.findPlace?.(placeName);
+  if (!place) return null;
+  clearPersonFocusForPlace();
+  if (getLayoutMode() !== "map") {
+    setLayoutMode("map");
+    rebuildCurrentGraph();
+  } else {
+    window.PlacesMap?.show?.();
+  }
+  window.PlacesMap?.focusPlace?.(place);
+  return place;
+}
+
+function beginFriezePreview(kind, id) {
+  if (friezePreview && !friezePreview.pinned && friezePreview.kind === kind && friezePreview.id === id) {
+    return;
+  }
+  if (friezePreview && !friezePreview.pinned) endFriezePreview();
+  friezePreview = {
+    kind,
+    id,
+    pinned: false,
+    previousLayout: getLayoutMode(),
+    previousFocus: lastFocusedNode,
+    previousLink: lastFocusedLink,
+  };
+  if (kind === "person") {
+    const node = narrativeRoster().find((item) => item.id === id);
+    if (!node) return;
+    showGraphLayoutForPerson();
+    focusNode(node);
+    return;
+  }
+  showMapForPlace(id);
+}
+
+function endFriezePreview() {
+  const preview = friezePreview;
+  if (!preview || preview.pinned) return;
+  friezePreview = null;
+  window.PlacesMap?.clearFocus?.();
+  if (preview.previousLayout && getLayoutMode() !== preview.previousLayout) {
+    setLayoutMode(preview.previousLayout);
+    rebuildCurrentGraph();
+  }
+  if (preview.previousFocus) {
+    focusNode(preview.previousFocus);
+  } else {
+    lastFocusedNode = null;
+    lastFocusedLink = preview.previousLink || null;
+    focusScope = "depth";
+    syncFocusChip();
+    if (isNarrativeFriseOpen()) syncNarrativeCastFromTime({ force: true });
+    else clearGraphEmphasis(120);
+  }
+}
+
+function pinFriezeEntity(kind, id) {
+  beginFriezePreview(kind, id);
+  if (friezePreview) friezePreview.pinned = true;
+}
+
+function friezeEntityFromEvent(event) {
+  return event.target?.closest?.(".narrative-entity") || null;
+}
+
+function onFriezeEntityPointerOver(event) {
+  if (!friezeCanHover(event)) return;
+  const entity = friezeEntityFromEvent(event);
+  if (!entity) return;
+  if (entity.dataset.personId) beginFriezePreview("person", entity.dataset.personId);
+  else if (entity.dataset.place) beginFriezePreview("place", entity.dataset.place);
+}
+
+function onFriezeEntityPointerOut(event) {
+  if (!friezeCanHover(event)) return;
+  const entity = friezeEntityFromEvent(event);
+  if (!entity) return;
+  const next = event.relatedTarget;
+  if (next && entity.contains(next)) return;
+  endFriezePreview();
+}
+
+function onFriezeEntityClick(event) {
+  const entity = friezeEntityFromEvent(event);
+  if (!entity) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (entity.dataset.personId) pinFriezeEntity("person", entity.dataset.personId);
+  else if (entity.dataset.place) pinFriezeEntity("place", entity.dataset.place);
 }
 
 function escapeHtmlGlobal(value) {
@@ -776,6 +1114,16 @@ function bindNarrativePanel() {
       if (idx >= 0 && idx < moments.length - 1) goToNarrativeMoment(idx + 1);
     });
   }
+
+  const panel = document.getElementById("narrativePanel");
+  if (panel && !panel.dataset.entityBound) {
+    panel.dataset.entityBound = "1";
+    panel.addEventListener("pointerover", onFriezeEntityPointerOver);
+    panel.addEventListener("pointerout", onFriezeEntityPointerOut);
+    panel.addEventListener("mouseover", onFriezeEntityPointerOver);
+    panel.addEventListener("mouseout", onFriezeEntityPointerOut);
+    panel.addEventListener("click", onFriezeEntityClick);
+  }
 }
 
 function setChapterNarrative(narrative) {
@@ -804,15 +1152,26 @@ function setChapterNarrative(narrative) {
     ticks.innerHTML = moments
       .map((m, i) => {
         const label = localizeNarrativeField(m.label);
+        const at = +new Date(m.at);
+        const ratio =
+          bounds && !Number.isNaN(at)
+            ? Math.min(1, Math.max(0, (at - +bounds.start) / bounds.spanMs))
+            : moments.length <= 1
+              ? 0
+              : i / (moments.length - 1);
         return `<button type="button" class="narrative-tick" role="listitem" data-at="${escapeHtmlGlobal(
           m.at
-        )}" data-index="${i}" title="${escapeHtmlGlobal(label)}"><span>${escapeHtmlGlobal(
+        )}" data-index="${i}" title="${escapeHtmlGlobal(label)}" aria-label="${escapeHtmlGlobal(
+          label
+        )}" style="left:${(ratio * 100).toFixed(2)}%"><span>${escapeHtmlGlobal(
           label
         )}</span></button>`;
       })
       .join("");
     ticks.querySelectorAll(".narrative-tick").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
         const idx = Number(btn.dataset.index);
         if (Number.isFinite(idx)) goToNarrativeMoment(idx);
       });
@@ -821,6 +1180,7 @@ function setChapterNarrative(narrative) {
 
   setNarrativeTime(bounds.start, { syncCast: false });
   syncNarrativeCastFromTime({ force: true });
+  window.PlacesMap?.refresh();
 }
 
 function findChapterNarrative(filePath) {
@@ -885,10 +1245,17 @@ function inferBirthYears(nodes, links) {
   }
 
   const known = [...years.values()];
-  const fallback =
-    known.length > 0
-      ? known.reduce((a, b) => a + b, 0) / known.length
-      : 1300;
+  if (known.length === 0) {
+    assignGenerations(nodes, links);
+    nodes.forEach((n) => {
+      const year = 1200 + (n.generation ?? 0) * 25;
+      years.set(n.id, year);
+      n.birthYear = year;
+      n.birthYearInferred = true;
+    });
+    return years;
+  }
+  const fallback = known.reduce((a, b) => a + b, 0) / known.length;
   nodes.forEach((n) => {
     if (!years.has(n.id)) years.set(n.id, fallback);
     n.birthYear = years.get(n.id);
@@ -901,6 +1268,7 @@ function inferBirthYears(nodes, links) {
 function normalizeLayoutMode(mode) {
   if (mode === "force") return "force";
   if (mode === "genealogy") return "genealogy";
+  if (mode === "map") return "map";
   // `hierarchy` was birth-year (chronological), never true pedigree layers
   return "chrono";
 }
@@ -916,6 +1284,7 @@ function isLayeredLayout(mode = getLayoutMode()) {
 
 function setLayoutMode(mode) {
   currentLayoutMode = normalizeLayoutMode(mode);
+  if (currentLayoutMode !== "map") lastGraphLayout = currentLayoutMode;
   localStorage.setItem("cm_layout", currentLayoutMode);
   document.querySelectorAll("[data-layout]").forEach((btn) => {
     btn.classList.toggle("is-active", btn.dataset.layout === currentLayoutMode);
@@ -1331,6 +1700,8 @@ function countActiveGraphFilters() {
   if (graphFilters.bookEvidence) n += 1;
   // "blood" is the default — only all/other count as an active link filter
   if (graphFilters.linkKind !== "blood") n += 1;
+  // "chapter" is the default reading scope
+  if (graphFilters.scope !== "chapter") n += 1;
   return n;
 }
 
@@ -1347,6 +1718,7 @@ function clearGraphFiltersState() {
     vitality: "all",
     bookEvidence: false,
     linkKind: "blood",
+    scope: "chapter",
   };
   writeFiltersToDom();
   persistGraphFilters();
@@ -1384,6 +1756,10 @@ function prioritizeClickOverFilters() {
   }
   clearGraphFiltersState();
   setDepthToDirectNeighbors();
+  if (typeof window.reapplyReadingScope === "function") {
+    window.reapplyReadingScope();
+    return false;
+  }
   return true;
 }
 
@@ -1748,6 +2124,11 @@ function readFiltersFromDom() {
     "all";
   graphFilters.linkKind =
     linkKind === "all" || linkKind === "other" ? linkKind : "blood";
+  const scope =
+    document.querySelector('input[name="filterScope"]:checked')?.value ||
+    "chapter";
+  graphFilters.scope =
+    scope === "volume" || scope === "series" ? scope : "chapter";
 }
 
 function writeFiltersToDom() {
@@ -1765,6 +2146,9 @@ function writeFiltersToDom() {
   });
   document.querySelectorAll('input[name="filterLinkKind"]').forEach((el) => {
     el.checked = el.value === graphFilters.linkKind;
+  });
+  document.querySelectorAll('input[name="filterScope"]').forEach((el) => {
+    el.checked = el.value === graphFilters.scope;
   });
   const book = document.getElementById("filterBookEvidence");
   if (book) book.checked = graphFilters.bookEvidence;
@@ -1799,6 +2183,10 @@ function loadGraphFilters() {
         parsed.linkKind === "all" || parsed.linkKind === "other"
           ? parsed.linkKind
           : "blood",
+      scope:
+        parsed.scope === "volume" || parsed.scope === "series"
+          ? parsed.scope
+          : "chapter",
     };
   } catch (_) {
     /* ignore */
@@ -1814,12 +2202,20 @@ function applyGraphFilters({ debounce = false } = {}) {
   readFiltersFromDom();
   persistGraphFilters();
   syncFiltersBadge();
+  if (typeof window.reapplyReadingScope === "function") {
+    window.reapplyReadingScope();
+    return;
+  }
   if (!window.allNodes?.length) return;
   rebuildCurrentGraph();
 }
 
 function resetGraphFilters() {
   clearGraphFiltersState();
+  if (typeof window.reapplyReadingScope === "function") {
+    window.reapplyReadingScope();
+    return;
+  }
   if (!window.allNodes?.length) return;
   rebuildCurrentGraph();
 }
@@ -1836,6 +2232,11 @@ function setFiltersPopoverOpen(open) {
 }
 
 function rebuildCurrentGraph() {
+  if (getLayoutMode() === "map") {
+    window.PlacesMap?.show();
+    return;
+  }
+  window.PlacesMap?.hide();
   if (!window.allNodes?.length) return;
   const focusedId = lastFocusedNode?.id || null;
   const focusedLink = lastFocusedLink
@@ -1906,14 +2307,15 @@ function assignGenerations(nodes, links) {
     map.get(b).push(a);
   }
 
+  const rawParents = new Map();
   links.forEach((l) => {
     if (l.type !== "family") return;
     const sid = typeof l.source === "object" ? l.source.id : l.source;
     const tid = typeof l.target === "object" ? l.target.id : l.target;
     if (!idSet.has(sid) || !idSet.has(tid)) return;
     if (l.relation === "Parent") {
-      if (!parentsOf.has(tid)) parentsOf.set(tid, []);
-      parentsOf.get(tid).push(sid);
+      if (!rawParents.has(tid)) rawParents.set(tid, []);
+      rawParents.get(tid).push(sid);
     } else if (l.relation === "Spouse") {
       addUndirected(spousesOf, sid, tid);
     } else if (l.relation === "Sibling") {
@@ -1921,52 +2323,79 @@ function assignGenerations(nodes, links) {
     }
   });
 
-  const gen = new Map();
-  nodes.forEach((n) => gen.set(n.id, 0));
+  const descendsFrom = (personId, ancestorId, seen = new Set()) => {
+    if (!personId || !ancestorId || seen.has(personId)) return false;
+    seen.add(personId);
+    const parents = rawParents.get(personId) || [];
+    for (const parentId of parents) {
+      if (parentId === ancestorId || descendsFrom(parentId, ancestorId, seen)) {
+        return true;
+      }
+    }
+    return false;
+  };
 
+  rawParents.forEach((parents, childId) => {
+    const kept = parents.filter((parentId) => !descendsFrom(parentId, childId));
+    if (kept.length) parentsOf.set(childId, kept);
+  });
+
+  const parent = new Map();
+  nodes.forEach((n) => parent.set(n.id, n.id));
+  const find = (id) => {
+    let root = id;
+    while (parent.get(root) !== root) root = parent.get(root);
+    let cur = id;
+    while (cur !== root) {
+      const next = parent.get(cur);
+      parent.set(cur, root);
+      cur = next;
+    }
+    return root;
+  };
+  const union = (a, b) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent.set(ra, rb);
+  };
+  const unionMap = (map) => {
+    map.forEach((peers, id) => {
+      peers.forEach((peer) => union(id, peer));
+    });
+  };
+  unionMap(spousesOf);
+  unionMap(siblingsOf);
+
+  const componentParents = new Map();
+  parentsOf.forEach((parents, childId) => {
+    const childRoot = find(childId);
+    parents.forEach((parentId) => {
+      const parentRoot = find(parentId);
+      if (parentRoot === childRoot) return;
+      if (!componentParents.has(childRoot)) componentParents.set(childRoot, new Set());
+      componentParents.get(childRoot).add(parentRoot);
+    });
+  });
+
+  const componentGen = new Map();
+  const roots = new Set(nodes.map((n) => find(n.id)));
+  roots.forEach((id) => componentGen.set(id, 0));
   let changed = true;
   let guard = 0;
-  const maxIter = Math.max(8, nodes.length * 3);
+  const maxIter = Math.max(8, roots.size + 2);
   while (changed && guard++ < maxIter) {
     changed = false;
-    nodes.forEach((n) => {
-      const parents = parentsOf.get(n.id);
-      if (parents?.length) {
-        const next = Math.max(...parents.map((p) => gen.get(p) ?? 0)) + 1;
-        if (next > (gen.get(n.id) ?? 0)) {
-          gen.set(n.id, next);
-          changed = true;
-        }
+    componentParents.forEach((parents, childRoot) => {
+      const next = Math.max(...[...parents].map((p) => componentGen.get(p) ?? 0)) + 1;
+      if (next > (componentGen.get(childRoot) ?? 0) && next <= roots.size) {
+        componentGen.set(childRoot, next);
+        changed = true;
       }
     });
-    const equalize = (map) => {
-      nodes.forEach((n) => {
-        const peers = map.get(n.id);
-        if (!peers?.length) return;
-        let m = gen.get(n.id) ?? 0;
-        peers.forEach((p) => {
-          m = Math.max(m, gen.get(p) ?? 0);
-        });
-        if (m > (gen.get(n.id) ?? 0)) {
-          gen.set(n.id, m);
-          changed = true;
-        }
-        peers.forEach((p) => {
-          if (m > (gen.get(p) ?? 0)) {
-            gen.set(p, m);
-            changed = true;
-          }
-        });
-      });
-    };
-    equalize(spousesOf);
-    equalize(siblingsOf);
   }
 
-  const vals = [...gen.values()];
-  const minG = vals.length ? Math.min(...vals) : 0;
   nodes.forEach((n) => {
-    n.generation = (gen.get(n.id) ?? 0) - minG;
+    n.generation = componentGen.get(find(n.id)) ?? 0;
   });
   return nodes;
 }
@@ -2557,8 +2986,6 @@ const linkTooltip = d3
   .append("div")
   .attr("class", "link-tooltip")
   .style("position", "absolute")
-  .style("background", "white")
-  .style("border", "1px solid #ccc")
   .style("padding", "10px")
   .style("pointer-events", "none")
   .style("display", "none")
@@ -3015,7 +3442,7 @@ function getGraphSize() {
 }
 
 function createGraph(data) {
-  const svg = d3.select("#graphContainer svg");
+  const svg = d3.select("#graphContainer > svg");
   const { width, height } = getGraphSize();
   const layoutMode = getLayoutMode();
 
@@ -3514,7 +3941,7 @@ function createGraph(data) {
     .append("circle")
     .attr("r", isLayeredLayout(layoutMode) ? 11 : 9)
     .attr("fill", (d) => (d.sex === "M" ? "#2563eb" : "#db2777"))
-    .attr("stroke", "#fff")
+    .attr("stroke", "var(--node-stroke)")
     .attr("stroke-width", isLayeredLayout(layoutMode) ? 2.4 : 2);
 
   node
@@ -3538,8 +3965,6 @@ function createGraph(data) {
     .append("div")
     .attr("class", "tooltip")
     .style("position", "absolute")
-    .style("background", "white")
-    .style("border", "1px solid #ccc")
     .style("padding", "10px")
     .style("display", "none");
 
@@ -3938,6 +4363,7 @@ function emphasizeNodePair(aId, bId, { duration = 80, raise = false } = {}) {
   emphasizeGraph({
     nodeIds: new Set([aId, bId]),
     linkKeep: keep,
+    egoId: bId,
     raiseId: bId,
     duration,
     raise,
@@ -4031,6 +4457,7 @@ function emphasizeHoverStar(
   emphasizeGraph({
     nodeIds: hoverStarNodeIds(nodeId),
     linkKeep: keep,
+    egoId: nodeId,
     raiseId,
     duration,
     raise,
@@ -4230,6 +4657,7 @@ function emphasizeNodePath(pathIds, { raiseId = null, duration = 80, raise = tru
   emphasizeGraph({
     nodeIds,
     linkKeep: keep,
+    egoId: raiseId || path[path.length - 1],
     raiseId: raiseId || path[path.length - 1],
     duration,
     raise,
@@ -4335,6 +4763,7 @@ function syncHitPointerEvents(keepLink, locked, revealKeptLinks = false) {
 function emphasizeGraph({
   nodeIds = null,
   linkKeep = null,
+  egoId = null,
   raiseId = null,
   duration = 140,
   raise = true,
@@ -4359,15 +4788,26 @@ function emphasizeGraph({
   };
   const linkHot = (l) => keepLink(l) && linkVisible(l);
   const instantLinks = pairHighlight || snapLinks || locked;
+  const selectedId = egoId || null;
+  // Three levels while a character is hovered or focused:
+  // the selected person, people linked to them, and everyone else.
+  const nodeOpacity = (d) => {
+    if (!locked) return 1;
+    if (!keepNode(d.id)) return 0.16;
+    if (selectedId && d.id !== selectedId) return 0.72;
+    return 1;
+  };
 
   d3.selectAll(".node, .node-label-root")
     .classed("is-emphasized", (d) => keepNode(d.id))
+    .classed("is-ego", (d) => Boolean(selectedId) && d.id === selectedId)
+    .classed("is-related", (d) => locked && keepNode(d.id) && d.id !== selectedId)
     .classed("is-dimmed", (d) => locked && !keepNode(d.id))
     .classed("is-locked-out", (d) => isSelectionPinned() && !keepNode(d.id))
     .interrupt()
     .transition()
     .duration(duration)
-    .style("opacity", (d) => (keepNode(d.id) ? 1 : 0.12));
+    .style("opacity", nodeOpacity);
 
   const linkSel = d3
     .selectAll(".link")
@@ -4464,6 +4904,7 @@ function emphasizeNeighborhood(
   emphasizeGraph({
     nodeIds: ids,
     linkKeep: makeFocusLinkKeep(nodeId, depth),
+    egoId: nodeId,
     raiseId,
     duration,
     raise,
@@ -4481,6 +4922,7 @@ function emphasizeFamilyNucleus(
   emphasizeGraph({
     nodeIds: ids,
     linkKeep: makeNucleusLinkKeep(ids, kind),
+    egoId: nodeId,
     raiseId,
     duration,
     raise,
@@ -4506,6 +4948,8 @@ function clearGraphEmphasis(duration = 160) {
   d3.selectAll(".node, .node-label-root")
     .classed("is-dimmed", false)
     .classed("is-emphasized", false)
+    .classed("is-ego", false)
+    .classed("is-related", false)
     .classed("is-locked-out", false)
     .classed("is-event-cast", false)
     .interrupt()
@@ -4556,6 +5000,7 @@ function restorePersistentEmphasis() {
     emphasizeGraph({
       nodeIds: new Set([aId, bId]),
       linkKeep: () => false,
+      egoId: bId,
       raiseId: bId,
       duration: 80,
       raise: false,
@@ -6906,6 +7351,37 @@ function wantsKoreaderImport() {
   return source === "koreader" || params.get("koreader") === "1";
 }
 
+function wantsLiveCompanion() {
+  const params = new URLSearchParams(window.location.search);
+  return Boolean(params.get("token")) && params.get("live") === "1";
+}
+
+function isKoreaderMode() {
+  return wantsKoreaderImport() || wantsLiveCompanion();
+}
+
+function formatLiveSyncTime(iso) {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const lang = typeof window.getLang === "function" ? window.getLang() : "fr";
+  const locale = lang === "fr" ? "fr-FR" : lang === "es" ? "es-ES" : "en-GB";
+  return date.toLocaleString(locale, {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function latestLiveSyncIso(state) {
+  const stamps = [state?.position_updated_at, state?.updated_at]
+    .map((value) => Date.parse(value || ""))
+    .filter((value) => Number.isFinite(value));
+  if (!stamps.length) return "";
+  return new Date(Math.max(...stamps)).toISOString();
+}
+
 function isPublicStaticHost() {
   const host = window.location.hostname;
   return (
@@ -6937,6 +7413,38 @@ function appendNoteLine(node, line) {
   if (!line) return;
   if (!Array.isArray(node.notes)) node.notes = [];
   node.notes.push(line);
+}
+
+function sidecarList(value) {
+  if (Array.isArray(value)) return value;
+  if (!value || typeof value !== "object") return [];
+  return Object.keys(value)
+    .sort((a, b) => Number(a) - Number(b) || String(a).localeCompare(String(b)))
+    .map((key) => value[key])
+    .filter((item) => item != null && item !== "");
+}
+
+function normalizeSidecarPayload(sidecar) {
+  if (!sidecar || typeof sidecar !== "object") return sidecar;
+  sidecarList(sidecar.books).forEach((book) => {
+    sidecarList(book.chapters).forEach((chapter) => {
+      if (!chapter?.narrative) return;
+      chapter.narrative.moments = sidecarList(chapter.narrative.moments).map((moment) => ({
+        ...moment,
+        characters: sidecarList(moment?.characters),
+      }));
+    });
+    book.chapters = sidecarList(book.chapters);
+  });
+  sidecar.books = sidecarList(sidecar.books);
+  sidecar.places = sidecarList(sidecar.places);
+  Object.values(sidecar.people || {}).forEach((person) => {
+    if (!person || typeof person !== "object") return;
+    person.quotes = sidecarList(person.quotes);
+    person.aliases = sidecarList(person.aliases);
+    person.events = sidecarList(person.events);
+  });
+  return sidecar;
 }
 
 function sidecarPersonForNode(sidecar, node) {
@@ -7001,14 +7509,18 @@ function applySidecarToParsed(parsed, sidecar) {
         node.firstMentions.push(extra.first_mention);
       }
     }
-    (extra.quotes || []).forEach((q) => {
+    if (extra.visible_from && typeof extra.visible_from === "object") {
+      node.visibleFrom = extra.visible_from;
+    }
+    sidecarList(extra.quotes).forEach((q) => {
       const text = typeof q === "string" ? q : q?.text;
       if (!text) return;
       if (!Array.isArray(node.quotes)) node.quotes = [];
       if (!node.quotes.includes(text)) node.quotes.push(text);
     });
-    if ((!node.events || !node.events.length) && Array.isArray(extra.events)) {
-      node.events = extra.events.map((ev) => ({
+    const extraEvents = sidecarList(extra.events);
+    if ((!node.events || !node.events.length) && extraEvents.length) {
+      node.events = extraEvents.map((ev) => ({
         value: ev.value || "",
         type: ev.type || null,
         date: ev.date || null,
@@ -7104,7 +7616,7 @@ function resolveNarrativeCharacterId(raw, nodes) {
 
 function normalizeSidecarNarrative(narrative, nodes, chapterIndex) {
   if (!narrative) return null;
-  const momentDates = (narrative.moments || [])
+  const momentDates = sidecarList(narrative.moments)
     .map((moment) => parseLooseNarrativeDate(moment.at))
     .filter(Boolean);
   const startDate =
@@ -7123,7 +7635,7 @@ function normalizeSidecarNarrative(narrative, nodes, chapterIndex) {
     startDate ||
     new Date(Date.UTC(2000, 0, Math.min(Math.max(Number(chapterIndex) || 1, 1), 28), 8, 0, 0));
   const finish = endDate && +endDate > +base ? endDate : new Date(+base + 8 * 3600 * 1000);
-  let moments = Array.isArray(narrative.moments) ? narrative.moments.slice() : [];
+  let moments = sidecarList(narrative.moments).slice();
   if (!moments.length && (narrative.event || narrative.note || narrative.summary)) {
     moments = [
       {
@@ -7139,10 +7651,13 @@ function normalizeSidecarNarrative(narrative, nodes, chapterIndex) {
     const parsedAt = parseLooseNarrativeDate(moment.at);
     const atDate =
       parsedAt || new Date(+base + Math.round((spanMs * index) / Math.max(moments.length, 1)));
+    const pageHint = parseMomentPageHint(moment);
     return {
       ...moment,
       at: toIsoLocal(atDate),
-      characters: (moment.characters || []).map((c) => resolveNarrativeCharacterId(c, nodes)),
+      page: pageHint ? pageHint.start : moment.page,
+      page_end: pageHint ? pageHint.end : moment.page_end,
+      characters: sidecarList(moment.characters).map((c) => resolveNarrativeCharacterId(c, nodes)),
     };
   });
   const precision =
@@ -7164,6 +7679,7 @@ function normalizeSidecarNarrative(narrative, nodes, chapterIndex) {
     precision: narrative.precision || precision,
     syntheticClock,
     moments: normalizedMoments,
+    travels: sidecarList(narrative.travels),
   };
 }
 
@@ -7186,11 +7702,278 @@ function sidecarChapterEntries(sidecar) {
   return entries;
 }
 
-function pickSidecarChapter(sidecar, preferredChapter) {
+function pickSidecarChapter(sidecar, preferredChapter, preferredBook) {
   const entries = sidecarChapterEntries(sidecar);
   if (!entries.length) return null;
-  const want = Number(preferredChapter || sidecar.chapter_index);
-  return entries.find((e) => Number(e.chapterIndex) === want) || entries[entries.length - 1];
+  const wantChapter = Number(preferredChapter || sidecar.chapter_index);
+  const wantBook = Number(preferredBook || sidecar.book_index || 0);
+  const exact = entries.find(
+    (e) =>
+      Number(e.chapterIndex) === wantChapter &&
+      (!wantBook || Number(e.bookIndex || 0) === wantBook)
+  );
+  if (exact) return exact;
+  if (wantBook) {
+    const sameBook = entries.filter((e) => Number(e.bookIndex || 0) === wantBook);
+    if (sameBook.length) {
+      return (
+        sameBook.find((e) => Number(e.chapterIndex) === wantChapter) ||
+        sameBook[sameBook.length - 1]
+      );
+    }
+    const previous = entries.filter((e) => Number(e.bookIndex || 0) < wantBook);
+    if (previous.length) return previous[previous.length - 1];
+  }
+  return entries[entries.length - 1];
+}
+
+function catalogChapterNumber(file, label) {
+  const upTo = String(file || "").match(/up-to-chapter-(\d+)/i);
+  if (upTo) return Number(upTo[1]);
+  if (/prologue|chapitre 1|chapter 1/i.test(String(label || ""))) return 1;
+  return 0;
+}
+
+function catalogSeriesSequence(file) {
+  const books = window.__catalogBooks || [];
+  const normalized = String(file || "");
+  const currentBook = books.find((book) =>
+    (book.chapters || []).some(
+      (ch) => String(ch.file || "").replace(/^.*\/ged\//, "/ged/") === normalized ||
+        String(ch.file || "") === normalized
+    )
+  );
+  if (!currentBook) return [];
+  const series = currentBook.series || currentBook.title;
+  const sequence = [];
+  books
+    .filter((book) => (book.series || book.title) === series)
+    .forEach((book, bookIdx) => {
+      (book.chapters || []).forEach((ch) => {
+        sequence.push({
+          kind: "catalog",
+          file: ch.file,
+          seriesTitle: series,
+          bookTitle: book.title,
+          bookIndex: bookIdx + 1,
+          chapterIndex: catalogChapterNumber(ch.file, ch.label),
+          title: ch.title || "",
+          label: ch.label || "",
+          narrative: ch.narrative || null,
+        });
+      });
+    });
+  return sequence;
+}
+
+function isSidecarGateVisible(gate, ctx) {
+  if (!gate || typeof gate !== "object") return true;
+  const gBook = Number(gate.book_index);
+  const cBook = Number(ctx?.book_index);
+  if (gBook && cBook) {
+    if (cBook < gBook) return false;
+    if (cBook > gBook) return true;
+  }
+  const gChap = Number(gate.chapter_index);
+  const cChap = Number(ctx?.chapter_index);
+  if (gChap && cChap) {
+    if (cChap < gChap) return false;
+    if (cChap > gChap) return true;
+  }
+  return true;
+}
+
+function readingScopeValue(value) {
+  return value === "volume" || value === "series" ? value : "chapter";
+}
+
+function chapterEntryInReadingScope(entry, bookIndex, chapterIndex, scope) {
+  const book = Number(entry?.bookIndex || 0);
+  const chapter = Number(entry?.chapterIndex || 0);
+  const wantBook = Number(bookIndex || 0);
+  const wantChapter = Number(chapterIndex || 0);
+  const mode = readingScopeValue(scope);
+  if (!wantBook && !wantChapter) return true;
+  if (mode === "chapter") {
+    return book === wantBook && (!wantChapter || chapter === wantChapter);
+  }
+  if (mode === "volume") {
+    return book === wantBook && (!wantChapter || chapter <= wantChapter);
+  }
+  if (wantBook && book > wantBook) return false;
+  if (wantBook && book < wantBook) return true;
+  return !wantChapter || chapter <= wantChapter;
+}
+
+function foldPlaceName(value) {
+  return String(value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function hayHasNeedle(hay, needle) {
+  if (!hay || !needle || needle.length < 4) return false;
+  return ` ${hay} `.includes(` ${needle} `);
+}
+
+function hayWithoutNeedles(hay, needles) {
+  let out = ` ${hay} `;
+  (needles || [])
+    .slice()
+    .sort((a, b) => b.length - a.length)
+    .forEach((needle) => {
+      if (!needle) return;
+      out = out.split(` ${needle} `).join(" ");
+    });
+  return out.trim();
+}
+
+function needleCoveredByLonger(hay, needle, longerNeedles) {
+  const longer = (longerNeedles || []).filter(
+    (item) => item && item !== needle && item.length > needle.length
+  );
+  if (!longer.length) return false;
+  return !hayHasNeedle(hayWithoutNeedles(hay, longer), needle);
+}
+
+function personScopeNeedles(node) {
+  const blocked = new Set(["le roi", "roi de france", "la reine"]);
+  return [node?.name, node?.nickname, ...(node?.nicknames || [])]
+    .map((name) => foldPlaceName(name))
+    .filter((name) => name.length >= 5 && !blocked.has(name));
+}
+
+function narrativeScopeTexts(narrative) {
+  if (!narrative) return [];
+  const texts = [
+    narrative.location,
+    narrative.place,
+    narrative.note,
+    narrative.event,
+    narrative.summary,
+  ];
+  sidecarList(narrative.moments).forEach((moment) => {
+    texts.push(moment?.place, moment?.location, moment?.label, moment?.summary);
+  });
+  return texts.filter(Boolean);
+}
+
+function collectScopePersonIds(sidecar, nodes, bookIndex, chapterIndex, scope) {
+  const ids = new Set();
+  const hayParts = [];
+  sidecarChapterEntries(sidecar)
+    .filter((entry) =>
+      chapterEntryInReadingScope(entry, bookIndex, chapterIndex, scope)
+    )
+    .forEach((entry) => {
+      sidecarList(entry.narrative?.moments).forEach((moment) => {
+        sidecarList(moment?.characters).forEach((raw) => {
+          const id = resolveNarrativeCharacterId(raw, nodes);
+          if (id) ids.add(id);
+        });
+      });
+      hayParts.push(...narrativeScopeTexts(entry.narrative));
+    });
+  const hay = foldPlaceName(hayParts.join(" \n "));
+  const hits = [];
+  (nodes || []).forEach((node) => {
+    personScopeNeedles(node).forEach((name) => {
+      if (hayHasNeedle(hay, name)) hits.push({ id: node.id, needle: name });
+    });
+  });
+  const longer = hits.map((hit) => hit.needle);
+  hits.forEach((hit) => {
+    if (!needleCoveredByLonger(hay, hit.needle, longer)) ids.add(hit.id);
+  });
+  return ids;
+}
+
+function nodeVisibleForReadingScope(node, ctx) {
+  const scope = readingScopeValue(graphFilters.scope);
+  if (scope === "series") return isSidecarGateVisible(node.visibleFrom, ctx);
+  if (ctx?.personIds?.has(node.id)) return true;
+  const gate = node.visibleFrom;
+  if (!gate || typeof gate !== "object") return false;
+  const book = Number(ctx?.book_index || 0);
+  const chapter = Number(ctx?.chapter_index || 0);
+  const gBook = Number(gate.book_index);
+  const gChap = Number(gate.chapter_index);
+  if (scope === "chapter") {
+    return Boolean(gBook && book && gBook === book && gChap && chapter && gChap === chapter);
+  }
+  if (!gBook || !book || gBook !== book) return false;
+  if (gChap && chapter && gChap > chapter) return false;
+  return true;
+}
+
+function placesForReadingScope(sidecar, bookIndex, chapterIndex, scope) {
+  const places = sidecarList(sidecar?.places);
+  if (!places.length) return [];
+  const mode = readingScopeValue(scope);
+  const book = Number(bookIndex || 0);
+  const chapter = Number(chapterIndex || 0);
+  if (!sidecar || (!book && !chapter)) return places;
+  const mentioned = new Set();
+  const personNeedles = [];
+  Object.values(sidecar?.people || {}).forEach((person) => {
+    [person?.name, ...sidecarList(person?.aliases)].forEach((name) => {
+      const needle = foldPlaceName(name);
+      if (needle.includes(" ") && needle.length >= 5) personNeedles.push(needle);
+    });
+  });
+  sidecarChapterEntries(sidecar)
+    .filter((entry) => chapterEntryInReadingScope(entry, book, chapter, mode))
+    .forEach((entry) => {
+      let hay = foldPlaceName(narrativeScopeTexts(entry.narrative).join(" \n "));
+      personNeedles
+        .slice()
+        .sort((a, b) => b.length - a.length)
+        .forEach((needle) => {
+          hay = ` ${hay} `.split(` ${needle} `).join(" ").trim();
+        });
+      const hits = [];
+      places.forEach((place) => {
+        const names = [place.name].concat(place.aliases || []);
+        names.forEach((name) => {
+          const needle = foldPlaceName(name);
+          if (hayHasNeedle(hay, needle)) hits.push({ place, needle });
+        });
+      });
+      const longer = hits.map((hit) => hit.needle);
+      hits.forEach((hit) => {
+        if (!needleCoveredByLonger(hay, hit.needle, longer)) {
+          mentioned.add(hit.place.name);
+        }
+      });
+    });
+  return places.filter((place) => {
+    if (mentioned.has(place.name)) return true;
+    const sourceBook = Number(place.source_book);
+    if (mode === "chapter") return false;
+    if (mode === "volume") return Boolean(sourceBook && book && sourceBook === book);
+    if (sourceBook && book && sourceBook > book) return false;
+    return true;
+  });
+}
+
+function sidecarSeriesSequence(sidecar) {
+  return sidecarChapterEntries(sidecar).map((entry) => {
+    const book = (sidecar.books || []).find(
+      (item) => Number(item.index) === Number(entry.bookIndex)
+    );
+    return {
+      kind: "sidecar",
+      seriesTitle: sidecar.series_name || "",
+      bookTitle: book?.title || "",
+      bookIndex: entry.bookIndex,
+      chapterIndex: entry.chapterIndex,
+      title: entry.title || "",
+      narrative: entry.narrative || null,
+    };
+  });
 }
 
 function findCatalogNarrativeByFilename(fileName) {
@@ -7227,10 +8010,13 @@ document.addEventListener("DOMContentLoaded", function () {
   let lastImportedGedName = null;
   let pendingSidecar = null;
   let activeSidecar = null;
+  let importedFullNodes = null;
+  let importedFullLinks = null;
+  let lastHorizonBook = 0;
+  let lastHorizonChapter = 0;
 
-  function applyParsedGraph(parsedData) {
-    window.allNodes = parsedData.nodes.map((n) => ({ ...n }));
-    window.allLinks = parsedData.links.map((l) => ({
+  function cloneGraphLinks(links) {
+    return (links || []).map((l) => ({
       source: l.source,
       target: l.target,
       relation: l.relation,
@@ -7238,6 +8024,78 @@ document.addEventListener("DOMContentLoaded", function () {
       notes: l.notes,
       citations: l.citations,
     }));
+  }
+
+  function applyPlacesForReadingScope(bookIndex, chapterIndex) {
+    const places = activeSidecar
+      ? placesForReadingScope(
+          activeSidecar,
+          bookIndex,
+          chapterIndex,
+          graphFilters.scope
+        )
+      : [];
+    window.PlacesMap?.setPlaces(places);
+  }
+
+  function applyChapterHorizon(bookIndex, chapterIndex) {
+    lastHorizonBook = Number(bookIndex || 0);
+    lastHorizonChapter = Number(chapterIndex || 0);
+    applyPlacesForReadingScope(lastHorizonBook, lastHorizonChapter);
+    if (!importedFullNodes || !importedFullLinks) return;
+    const scope = readingScopeValue(graphFilters.scope);
+    const ctx = {
+      book_index: lastHorizonBook,
+      chapter_index: lastHorizonChapter,
+    };
+    let visible;
+    if (activeSidecar && (scope === "chapter" || scope === "volume")) {
+      ctx.personIds = collectScopePersonIds(
+        activeSidecar,
+        importedFullNodes,
+        lastHorizonBook,
+        lastHorizonChapter,
+        scope
+      );
+      visible = importedFullNodes.filter((node) =>
+        nodeVisibleForReadingScope(node, ctx)
+      );
+      if (!visible.length) {
+        visible = importedFullNodes.filter((node) =>
+          isSidecarGateVisible(node.visibleFrom, ctx)
+        );
+      }
+    } else {
+      const hasGates = importedFullNodes.some((node) => node.visibleFrom);
+      visible = hasGates
+        ? importedFullNodes.filter((node) =>
+            isSidecarGateVisible(node.visibleFrom, ctx)
+          )
+        : importedFullNodes;
+    }
+    const ids = new Set(visible.map((node) => node.id));
+    window.allNodes = visible.map((n) => ({ ...n }));
+    window.allLinks = cloneGraphLinks(importedFullLinks).filter((link) => {
+      const source = typeof link.source === "object" ? link.source.id : link.source;
+      const target = typeof link.target === "object" ? link.target.id : link.target;
+      return ids.has(source) && ids.has(target);
+    });
+    rebuildCurrentGraph();
+  }
+
+  window.reapplyReadingScope = function reapplyReadingScope() {
+    if (importedFullNodes || activeSidecar) {
+      applyChapterHorizon(lastHorizonBook, lastHorizonChapter);
+      return;
+    }
+    if (window.allNodes?.length) rebuildCurrentGraph();
+  };
+
+  function applyParsedGraph(parsedData) {
+    importedFullNodes = parsedData.nodes.map((n) => ({ ...n }));
+    importedFullLinks = cloneGraphLinks(parsedData.links);
+    window.allNodes = importedFullNodes.map((n) => ({ ...n }));
+    window.allLinks = cloneGraphLinks(importedFullLinks);
     rebuildCurrentGraph();
     enrichLinkTooltips();
   }
@@ -7246,13 +8104,17 @@ document.addEventListener("DOMContentLoaded", function () {
     lastImportedGedText = gedcomData;
     lastImportedGedName = meta.fileName || lastImportedGedName;
     const parsedData = parseGedcom(gedcomData);
-    const sidecar = meta.sidecar || pendingSidecar || null;
+    const sidecar = normalizeSidecarPayload(meta.sidecar || pendingSidecar || null);
     if (sidecar) applySidecarToParsed(parsedData, sidecar);
     activeSidecar = sidecar;
+    applyPlacesForReadingScope(
+      Number(meta.bookIndex || 0),
+      Number(meta.chapterIndex || 0)
+    );
     applyParsedGraph(parsedData);
 
     const chapter = sidecar
-      ? pickSidecarChapter(sidecar, meta.chapterIndex)
+      ? pickSidecarChapter(sidecar, meta.chapterIndex, meta.bookIndex)
       : null;
     const narrative = chapter
       ? normalizeSidecarNarrative(
@@ -7261,35 +8123,257 @@ document.addEventListener("DOMContentLoaded", function () {
           chapter.chapterIndex
         )
       : meta.narrative ||
-        findCatalogNarrativeByFilename(meta.fileName) ||
+        (isKoreaderMode() ? null : findCatalogNarrativeByFilename(meta.fileName)) ||
         null;
 
     setGraphChrome({
-      bookTitle: meta.bookTitle || sidecar?.series_name || window.t("customFile"),
+      seriesTitle: sidecar?.series_name || meta.bookTitle || window.t("customFile"),
+      bookTitle:
+        (sidecar?.books || []).find(
+          (book) => Number(book.index) === Number(chapter?.bookIndex || meta.bookIndex)
+        )?.title || meta.bookTitle || sidecar?.series_name || window.t("customFile"),
       chapterLabel: meta.chapterLabel || meta.fileName || window.t("uploadedGed"),
       chapterTitle:
         meta.chapterTitle ||
         chapter?.title ||
         window.t("uploadedGed"),
       file: null,
+      bookIndex: meta.bookIndex || chapter?.bookIndex,
+      chapterIndex: meta.chapterIndex || chapter?.chapterIndex,
     });
     setChapterNarrative(narrative);
     renderKoreaderChapterSelect(sidecar, chapter);
+    setChapterSequence(
+      sidecarSeriesSequence(sidecar),
+      chapter
+        ? sidecarSeriesSequence(sidecar).findIndex(
+            (entry) =>
+              Number(entry.bookIndex || 0) === Number(chapter.bookIndex || 0) &&
+              Number(entry.chapterIndex || 0) === Number(chapter.chapterIndex || 0)
+          )
+        : -1
+    );
+    const horizonBook = Number(meta.bookIndex || chapter?.bookIndex || 0);
+    const horizonChapter = Number(meta.chapterIndex || chapter?.chapterIndex || 0);
+    if (horizonBook || horizonChapter) {
+      applyChapterHorizon(horizonBook, horizonChapter);
+    }
     setLibraryCollapsed(true);
+  }
+
+  function unzipStored(buffer) {
+    const bytes = new Uint8Array(buffer);
+    const view = new DataView(buffer);
+    const files = {};
+    let offset = 0;
+    const decoder = new TextDecoder();
+    while (offset + 30 <= bytes.length) {
+      if (
+        bytes[offset] !== 0x50 ||
+        bytes[offset + 1] !== 0x4b ||
+        bytes[offset + 2] !== 0x03 ||
+        bytes[offset + 3] !== 0x04
+      ) {
+        break;
+      }
+      const method = view.getUint16(offset + 8, true);
+      const size = view.getUint32(offset + 18, true);
+      const nameLen = view.getUint16(offset + 26, true);
+      const extraLen = view.getUint16(offset + 28, true);
+      const nameStart = offset + 30;
+      const name = decoder.decode(bytes.subarray(nameStart, nameStart + nameLen));
+      const dataStart = nameStart + nameLen + extraLen;
+      if (method !== 0) {
+        throw new Error("unsupported zip compression");
+      }
+      files[name.split("/").pop()] = decoder.decode(
+        bytes.subarray(dataStart, dataStart + size)
+      );
+      offset = dataStart + size;
+    }
+    return files;
+  }
+
+  function loadCompanionBundle(files, fallbackName) {
+    const names = Object.keys(files);
+    const gedName = names.find((name) => /\.ged$/i.test(name));
+    const sideName = names.find((name) => /\.xray\.json$/i.test(name));
+    if (!gedName) throw new Error(window.t("koreaderFolderEmpty"));
+    let manifest = {};
+    if (files["manifest.json"]) {
+      try {
+        manifest = JSON.parse(files["manifest.json"]);
+      } catch (_) {
+        manifest = {};
+      }
+    }
+    const params = new URLSearchParams(window.location.search);
+    let sidecar = null;
+    if (sideName) {
+      sidecar = normalizeSidecarPayload(JSON.parse(files[sideName]));
+      pendingSidecar = sidecar;
+    }
+    const chapterIndex = Number(
+      manifest.chapter_index || params.get("chapter") || 0
+    );
+    applyImportedGedcom(files[gedName], {
+      fileName: gedName || fallbackName,
+      sidecar,
+      bookTitle: manifest.series_name || sidecar?.series_name || window.t("customFile"),
+      chapterLabel: chapterIndex
+        ? window.t("chapterN", { n: chapterIndex })
+        : gedName,
+      chapterIndex,
+      bookIndex: Number(manifest.book_index || params.get("book") || 0) || undefined,
+    });
+    setLiveCompanionBanner(manifest);
+  }
+
+  function currentViewChapter() {
+    const entry = chapterSequence[chapterCursor];
+    if (entry) {
+      return {
+        book: Number(entry.bookIndex || 0),
+        chapter: Number(entry.chapterIndex || 0),
+      };
+    }
+    return {
+      book: Number(window.__nowPlaying?.bookIndex || 0),
+      chapter: Number(window.__nowPlaying?.chapterIndex || 0),
+    };
+  }
+
+  function isViewingLiveChapter(state) {
+    if (!state?.book_index && !state?.chapter_index) return false;
+    const view = currentViewChapter();
+    return (
+      Number(view.book || 0) === Number(state.book_index || 0) &&
+      Number(view.chapter || 0) === Number(state.chapter_index || 0)
+    );
+  }
+
+  function goToLiveChapter() {
+    const state = window.__liveState;
+    if (!state) return;
+    const bookIndex = Number(state.book_index || 0);
+    const chapterIndex = Number(state.chapter_index || 0);
+    const sequence = sidecarSeriesSequence(activeSidecar);
+    const index = sequence.findIndex(
+      (entry) =>
+        Number(entry.bookIndex || 0) === bookIndex &&
+        Number(entry.chapterIndex || 0) === chapterIndex
+    );
+    if (index >= 0) {
+      chapterCursor = index;
+      const entry = sequence[index];
+      applyChapterHorizon(entry.bookIndex, entry.chapterIndex);
+      setChapterNarrative(
+        normalizeSidecarNarrative(
+          { ...(entry.narrative || {}), chapter_title: entry.title },
+          window.allNodes,
+          entry.chapterIndex
+        )
+      );
+      if (window.__nowPlaying) {
+        setGraphChrome({
+          ...window.__nowPlaying,
+          bookTitle: entry.bookTitle || window.__nowPlaying.bookTitle,
+          chapterLabel: window.t("chapterN", { n: entry.chapterIndex || "?" }),
+          chapterTitle: entry.title || window.__nowPlaying.chapterTitle,
+          bookIndex: entry.bookIndex,
+          chapterIndex: entry.chapterIndex,
+        });
+      }
+      const select = document.getElementById("koreaderChapterSelect");
+      if (select) select.value = `${entry.bookIndex || 0}:${entry.chapterIndex || 0}`;
+      refreshChapterNav();
+    } else if (bookIndex || chapterIndex) {
+      applyChapterHorizon(bookIndex, chapterIndex);
+    }
+    applyLiveReadingPosition(state);
+    setLiveCompanionBanner(state);
+  }
+
+  let lastLiveMomentKey = "";
+  function applyLiveReadingPosition(state) {
+    if (!state || !isViewingLiveChapter(state) || !currentNarrative) return;
+    const idx = momentIndexForReadingPage(currentNarrative, state);
+    if (idx < 0) return;
+    const key = `${state.book_index || 0}:${state.chapter_index || 0}:${idx}`;
+    if (key === lastLiveMomentKey) return;
+    lastLiveMomentKey = key;
+    goToNarrativeMoment(idx, {
+      clearFocus: false,
+      forceCast: !isSelectionPinned(),
+    });
+  }
+
+  function setLiveCompanionBanner(state) {
+    const el = document.getElementById("liveCompanion");
+    if (!el) return;
+    if (!state) {
+      el.classList.add("is-hidden");
+      el.textContent = "";
+      return;
+    }
+    if (state.series_slug || state.book_index || state.chapter_index) {
+      window.__liveState = state;
+    }
+    el.classList.remove("is-hidden");
+    if (typeof syncLiveCompanionOffset === "function") syncLiveCompanionOffset();
+    if (!state.book_index && !state.chapter_index && !state.updated_at) {
+      el.innerHTML = `<strong>${escapeHtml(window.t("liveCompanion"))}</strong>
+        <span>${escapeHtml(state.series_name || window.t("liveWaiting"))}</span>`;
+      return;
+    }
+    const position = window.t("livePosition", {
+      series: state.series_name || state.series_slug || "",
+      book: state.book_index || "?",
+      chapter: state.chapter_index || "?",
+      page: state.page || "?",
+    });
+    const syncIso = latestLiveSyncIso(state);
+    const syncLabel = syncIso
+      ? window.t("liveLastSync", { when: formatLiveSyncTime(syncIso) })
+      : "";
+    const canJump = Boolean(state.book_index || state.chapter_index);
+    const onLive = canJump && isViewingLiveChapter(state);
+    el.innerHTML = `<strong>${escapeHtml(window.t("liveCompanion"))}</strong>
+      <span>${escapeHtml(position)}</span>
+      ${syncLabel ? `<span class="live-companion-meta">${escapeHtml(syncLabel)}</span>` : ""}
+      ${
+        canJump
+          ? `<button type="button" class="btn btn-primary live-go-chapter" id="liveGoChapter"${
+              onLive ? " disabled" : ""
+            }>${escapeHtml(
+              onLive ? window.t("liveOnLiveChapter") : window.t("liveGoToChapter")
+            )}</button>`
+          : ""
+      }`;
   }
 
   function handleFile(event) {
     const file = event.target.files[0];
     if (!file) return;
     const reader = new FileReader();
+    const isZip = /\.zip$/i.test(file.name);
     reader.onload = function (e) {
-      applyImportedGedcom(e.target.result, {
-        fileName: file.name,
-        bookTitle: window.t("customFile"),
-        chapterTitle: window.t("uploadedGed"),
-      });
+      try {
+        if (isZip) {
+          loadCompanionBundle(unzipStored(e.target.result), file.name);
+          return;
+        }
+        applyImportedGedcom(e.target.result, {
+          fileName: file.name,
+          bookTitle: window.t("customFile"),
+          chapterTitle: window.t("uploadedGed"),
+        });
+      } catch (error) {
+        setKoreaderStatus(error.message, true);
+      }
     };
-    reader.readAsText(file);
+    if (isZip) reader.readAsArrayBuffer(file);
+    else reader.readAsText(file);
   }
 
   function handleSidecarFile(event) {
@@ -7298,7 +8382,7 @@ document.addEventListener("DOMContentLoaded", function () {
     const reader = new FileReader();
     reader.onload = function (e) {
       try {
-        pendingSidecar = JSON.parse(e.target.result);
+        pendingSidecar = normalizeSidecarPayload(JSON.parse(e.target.result));
       } catch (error) {
         setKoreaderStatus(error.message, true);
         return;
@@ -7362,7 +8446,7 @@ document.addEventListener("DOMContentLoaded", function () {
     const gedcomData = await readFileText(entry.file);
     let sidecar = null;
     if (entry.sidecarFile) {
-      sidecar = JSON.parse(await readFileText(entry.sidecarFile));
+      sidecar = normalizeSidecarPayload(JSON.parse(await readFileText(entry.sidecarFile)));
     }
     pendingSidecar = sidecar;
     applyImportedGedcom(gedcomData, {
@@ -7446,10 +8530,10 @@ document.addEventListener("DOMContentLoaded", function () {
     el.classList.toggle("error", isError);
   }
 
-  function setGraphChrome({ bookTitle, chapterLabel, chapterTitle, file }) {
+  function setGraphChrome({ seriesTitle, bookTitle, chapterLabel, chapterTitle, file, bookIndex, chapterIndex }) {
     const empty = document.getElementById("emptyState");
     const now = document.getElementById("nowPlaying");
-    window.__nowPlaying = { bookTitle, chapterLabel, chapterTitle, file };
+    window.__nowPlaying = { seriesTitle, bookTitle, chapterLabel, chapterTitle, file, bookIndex, chapterIndex };
     if (empty) empty.classList.add("is-hidden");
     if (now) {
       now.innerHTML = `
@@ -7466,6 +8550,7 @@ document.addEventListener("DOMContentLoaded", function () {
     document.querySelectorAll(".chapter-btn").forEach((btn) => {
       btn.classList.toggle("is-active", file && btn.dataset.file === file);
     });
+    if (typeof refreshPlaceBar === "function") refreshPlaceBar();
   }
 
   function escapeHtml(value) {
@@ -7667,6 +8752,10 @@ document.addEventListener("DOMContentLoaded", function () {
   }
 
   async function loadFile(fileName, meta = {}) {
+    if (isKoreaderMode()) {
+      setLibraryStatus(window.t("koreaderLibraryHint"), true);
+      return;
+    }
     const file = normalizeFilePath(fileName);
     try {
       const response = await fetch(resolveAppUrl(file));
@@ -7687,19 +8776,43 @@ document.addEventListener("DOMContentLoaded", function () {
       }));
       rebuildCurrentGraph();
       enrichLinkTooltips();
+      const catalogBook = (window.__catalogBooks || []).find((book) =>
+        (book.chapters || []).some((ch) => normalizeFilePath(ch.file) === file)
+      );
+      const seriesTitle = catalogBook?.series || catalogBook?.title || meta.bookTitle;
+      const seriesBooks = (window.__catalogBooks || []).filter(
+        (book) => (book.series || book.title) === seriesTitle
+      );
+      const bookIndex =
+        Math.max(
+          0,
+          seriesBooks.findIndex((book) => book.id === catalogBook?.id)
+        ) + 1;
       setGraphChrome({
-        bookTitle: meta.bookTitle,
+        seriesTitle,
+        bookTitle: meta.bookTitle || catalogBook?.title,
         chapterLabel: meta.chapterLabel,
         chapterTitle: meta.chapterTitle,
         file,
+        bookIndex: bookIndex || undefined,
+        chapterIndex: catalogChapterNumber(file, meta.chapterLabel) || undefined,
       });
       pendingSidecar = null;
       activeSidecar = null;
+      importedFullNodes = null;
+      lastHorizonBook = 0;
+      lastHorizonChapter = 0;
+      importedFullLinks = null;
       lastImportedGedText = gedcomData;
       lastImportedGedName = file;
       renderKoreaderChapterSelect(null, null);
       setChapterNarrative(
         meta.narrative || findChapterNarrative(file)
+      );
+      const sequence = catalogSeriesSequence(file);
+      setChapterSequence(
+        sequence,
+        sequence.findIndex((entry) => normalizeFilePath(entry.file) === file)
       );
       // Free the graph after picking a chapter (desktop + mobile)
       setLibraryCollapsed(true);
@@ -7712,7 +8825,29 @@ document.addEventListener("DOMContentLoaded", function () {
     }
   }
 
+  function applyKoreaderModeChrome() {
+    if (!isKoreaderMode()) return;
+    document.body.classList.add("koreader-mode");
+    const emptyTitle = document.querySelector("#emptyState h2");
+    const emptyBody = document.querySelector("#emptyState p");
+    if (emptyTitle) emptyTitle.textContent = window.t("koreaderEmptyTitle");
+    if (emptyBody) emptyBody.textContent = window.t("koreaderEmptyBody");
+    const helpLibrary = document.querySelector("[data-i18n='helpLibraryBody']");
+    if (helpLibrary) helpLibrary.textContent = window.t("helpLibraryBodyKoreader");
+  }
+
   async function initLibrary() {
+    applyKoreaderModeChrome();
+    if (isKoreaderMode()) {
+      window.__catalogBooks = [];
+      window.__liveFiles = [];
+      window.__libraryBooks = [];
+      const list = document.getElementById("bookList");
+      if (list) list.innerHTML = "";
+      setLibraryStatus(window.t("koreaderLibraryHint"));
+      return;
+    }
+
     let catalogBooks = [];
     try {
       const catalogRes = await fetch("./ged/catalog.json", { cache: "no-store" });
@@ -7774,7 +8909,10 @@ document.addEventListener("DOMContentLoaded", function () {
 
   function refreshLocale() {
     window.applyStaticI18n();
-    if (window.__libraryBooks) {
+    if (isKoreaderMode()) {
+      applyKoreaderModeChrome();
+      setLibraryStatus(window.t("koreaderLibraryHint"));
+    } else if (window.__libraryBooks) {
       renderLibrary(window.__libraryBooks);
     } else if (window.__catalogBooks) {
       renderLibrary(
@@ -7784,6 +8922,8 @@ document.addEventListener("DOMContentLoaded", function () {
     const search = document.getElementById("librarySearch");
     if (search?.value) filterLibrary(search.value);
     if (window.__nowPlaying) setGraphChrome(window.__nowPlaying);
+    if (typeof refreshPlaceBar === "function") refreshPlaceBar();
+    if (window.__liveState) setLiveCompanionBanner(window.__liveState);
     if (typeof refreshKoreaderPanelI18n === "function") refreshKoreaderPanelI18n();
     if (currentNarrative) {
       updateNarrativePanelUI();
@@ -7892,6 +9032,13 @@ document.addEventListener("DOMContentLoaded", function () {
     });
   });
 
+  setTheme(getTheme());
+  document.querySelectorAll("[data-theme-choice]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setTheme(btn.dataset.themeChoice);
+    });
+  });
+
   document.querySelectorAll("[data-layout]").forEach((btn) => {
     btn.addEventListener("click", () => {
       setLayoutMode(btn.dataset.layout);
@@ -7959,6 +9106,9 @@ document.addEventListener("DOMContentLoaded", function () {
   document
     .getElementById("filterBookEvidence")
     ?.addEventListener("change", () => applyGraphFilters());
+  document.querySelectorAll('input[name="filterScope"]').forEach((el) => {
+    el.addEventListener("change", () => applyGraphFilters());
+  });
 
   document.addEventListener("click", (event) => {
     const filtersAnchor = document.querySelector(".filters-anchor");
@@ -8070,13 +9220,230 @@ document.addEventListener("DOMContentLoaded", function () {
     setNarrativeCollapsed(true);
   });
 
+  let chapterSequence = [];
+  let chapterCursor = -1;
+
+  function setChapterSequence(sequence, index) {
+    chapterSequence = Array.isArray(sequence) ? sequence : [];
+    chapterCursor = Number.isInteger(index) ? index : -1;
+    refreshChapterNav();
+  }
+
+  function tomeLabel(bookIndex, bookTitle) {
+    const n = bookIndex || "?";
+    if (bookTitle) return window.t("placeTomeOption", { n, title: bookTitle });
+    return window.t("placeTomeOnly", { n });
+  }
+
+  function chapterOptionLabel(chapterIndex, title) {
+    const n = chapterIndex || "?";
+    if (title) return window.t("placeChapterOption", { n, title });
+    return window.t("placeChapterOnly", { n });
+  }
+
+  function refreshPlaceBar() {
+    const bar = document.getElementById("placeBar");
+    if (!bar) return;
+    const entry = chapterSequence[chapterCursor] || null;
+    const now = window.__nowPlaying;
+    if (!now && !entry) {
+      bar.classList.add("is-hidden");
+      document.body.classList.remove("has-place");
+      return;
+    }
+    bar.classList.remove("is-hidden");
+    document.body.classList.add("has-place");
+    const series =
+      entry?.seriesTitle ||
+      now?.seriesTitle ||
+      now?.bookTitle ||
+      "";
+    const bookIndex = entry?.bookIndex || now?.bookIndex || "";
+    const bookTitle = entry?.bookTitle || "";
+    const chapterIndex = entry?.chapterIndex || now?.chapterIndex || "";
+    const rawTitle = entry?.title || now?.chapterTitle || "";
+    const chapterTitle =
+      rawTitle && rawTitle !== window.t("uploadedGed") ? rawTitle : "";
+    const seriesEl = document.getElementById("placeSeriesName");
+    if (seriesEl) {
+      seriesEl.textContent =
+        bookTitle && series && bookTitle !== series
+          ? `${series} · ${bookTitle}`
+          : series || bookTitle;
+    }
+    const titleEl = document.getElementById("placeChapterTitle");
+    if (titleEl) titleEl.textContent = chapterTitle;
+    const tomeSelect = document.getElementById("placeTomeSelect");
+    const chapterSelect = document.getElementById("placeChapterSelect");
+    const tomes = [];
+    chapterSequence.forEach((item) => {
+      const key = String(item.bookIndex || 0);
+      if (!tomes.some((tome) => tome.key === key)) {
+        tomes.push({
+          key,
+          bookIndex: item.bookIndex,
+          bookTitle: item.bookTitle || "",
+        });
+      }
+    });
+    if (tomeSelect) {
+      if (!tomes.length && bookIndex) {
+        tomes.push({ key: String(bookIndex), bookIndex, bookTitle });
+      }
+      tomeSelect.innerHTML = tomes
+        .map(
+          (tome) =>
+            `<option value="${escapeHtml(tome.key)}">${escapeHtml(
+              tomeLabel(tome.bookIndex, tome.bookTitle)
+            )}</option>`
+        )
+        .join("");
+      tomeSelect.value = String(bookIndex || tomes[0]?.key || "");
+      tomeSelect.disabled = tomes.length <= 1;
+    }
+    if (chapterSelect) {
+      const chapters = chapterSequence.filter(
+        (item) => String(item.bookIndex || 0) === String(bookIndex || 0)
+      );
+      const options = chapters.length
+        ? chapters
+        : chapterIndex
+          ? [{ bookIndex, chapterIndex, title: chapterTitle }]
+          : [];
+      chapterSelect.innerHTML = options
+        .map(
+          (item) =>
+            `<option value="${escapeHtml(
+              `${item.bookIndex || 0}:${item.chapterIndex || 0}`
+            )}">${escapeHtml(chapterOptionLabel(item.chapterIndex, item.title))}</option>`
+        )
+        .join("");
+      chapterSelect.value = `${bookIndex || 0}:${chapterIndex || 0}`;
+      chapterSelect.disabled = options.length <= 1;
+    }
+    const prev = document.getElementById("placePrevChapter");
+    const next = document.getElementById("placeNextChapter");
+    if (prev) prev.disabled = chapterCursor <= 0;
+    if (next) next.disabled = chapterCursor < 0 || chapterCursor >= chapterSequence.length - 1;
+    syncLiveCompanionOffset();
+  }
+
+  function syncLiveCompanionOffset() {
+    const bar = document.getElementById("placeBar");
+    const live = document.getElementById("liveCompanion");
+    if (!live) return;
+    if (!bar || bar.classList.contains("is-hidden")) {
+      live.style.top = "";
+      return;
+    }
+    live.style.top = `${Math.round(bar.getBoundingClientRect().bottom + 8)}px`;
+  }
+
+  function refreshChapterNav() {
+    const label = document.getElementById("narrativeChapterLabel");
+    const prev = document.getElementById("narrativePrevChapter");
+    const next = document.getElementById("narrativeNextChapter");
+    const entry = chapterSequence[chapterCursor];
+    if (label) {
+      label.textContent = entry
+        ? window.t("narrativeChapterOf", {
+            book: entry.bookIndex || "?",
+            chapter: entry.chapterIndex || "?",
+          })
+        : "";
+    }
+    if (prev) prev.disabled = chapterCursor <= 0;
+    if (next) next.disabled = chapterCursor < 0 || chapterCursor >= chapterSequence.length - 1;
+    refreshPlaceBar();
+  }
+
+  async function goToSequenceIndex(nextIndex) {
+    const entry = chapterSequence[nextIndex];
+    if (!entry) return;
+    if (entry.kind === "catalog" && entry.file) {
+      await loadFile(entry.file, {
+        bookTitle: entry.bookTitle,
+        chapterLabel: entry.label,
+        chapterTitle: entry.title,
+        narrative: entry.narrative,
+      });
+      return;
+    }
+    chapterCursor = nextIndex;
+    applyChapterHorizon(entry.bookIndex, entry.chapterIndex);
+    setChapterNarrative(
+      normalizeSidecarNarrative(
+        { ...(entry.narrative || {}), chapter_title: entry.title },
+        window.allNodes,
+        entry.chapterIndex
+      )
+    );
+    if (window.__nowPlaying) {
+      setGraphChrome({
+        ...window.__nowPlaying,
+        seriesTitle: entry.seriesTitle || window.__nowPlaying.seriesTitle,
+        bookTitle: entry.bookTitle || window.__nowPlaying.bookTitle,
+        chapterLabel: window.t("chapterN", { n: entry.chapterIndex || "?" }),
+        chapterTitle: entry.title || window.__nowPlaying.chapterTitle,
+        bookIndex: entry.bookIndex,
+        chapterIndex: entry.chapterIndex,
+      });
+    }
+    const select = document.getElementById("koreaderChapterSelect");
+    if (select) select.value = `${entry.bookIndex || 0}:${entry.chapterIndex || 0}`;
+    refreshChapterNav();
+    if (window.__liveState) setLiveCompanionBanner(window.__liveState);
+  }
+
+  async function goChapter(delta) {
+    await goToSequenceIndex(chapterCursor + delta);
+  }
+
+  document.getElementById("narrativePrevChapter")?.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    goChapter(-1);
+  });
+  document.getElementById("narrativeNextChapter")?.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    goChapter(1);
+  });
+  document.getElementById("placePrevChapter")?.addEventListener("click", (event) => {
+    event.preventDefault();
+    goChapter(-1);
+  });
+  document.getElementById("placeNextChapter")?.addEventListener("click", (event) => {
+    event.preventDefault();
+    goChapter(1);
+  });
+  document.getElementById("placeTomeSelect")?.addEventListener("change", (event) => {
+    const bookIndex = Number(event.target.value || 0);
+    const index = chapterSequence.findIndex(
+      (entry) => Number(entry.bookIndex || 0) === bookIndex
+    );
+    if (index >= 0) goToSequenceIndex(index);
+  });
+  document.getElementById("placeChapterSelect")?.addEventListener("change", (event) => {
+    const [bookIndex, chapterIndex] = String(event.target.value || "")
+      .split(":")
+      .map((n) => Number(n));
+    const index = chapterSequence.findIndex(
+      (entry) =>
+        Number(entry.bookIndex || 0) === bookIndex &&
+        Number(entry.chapterIndex || 0) === chapterIndex
+    );
+    if (index >= 0) goToSequenceIndex(index);
+  });
+
   let resizeTimer = null;
   let wasMobileLibrary = window.innerWidth <= 900;
   window.addEventListener("resize", () => {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       const isMobile = window.innerWidth <= 900;
-      if (isMobile !== wasMobileLibrary) {
+      if (typeof syncLiveCompanionOffset === "function") syncLiveCompanionOffset();
+    if (isMobile !== wasMobileLibrary) {
         wasMobileLibrary = isMobile;
         // Crossing breakpoint: keep drawer closed on phone, restore desktop column logic
         if (isMobile) setLibraryCollapsed(true);
@@ -8149,6 +9516,7 @@ document.addEventListener("DOMContentLoaded", function () {
           Number(e.chapterIndex || 0) === chapterIndex
       );
       if (!entry) return;
+      applyChapterHorizon(entry.bookIndex, entry.chapterIndex);
       setChapterNarrative(
         normalizeSidecarNarrative(
           { ...(entry.narrative || {}), chapter_title: entry.title },
@@ -8159,9 +9527,26 @@ document.addEventListener("DOMContentLoaded", function () {
       if (window.__nowPlaying) {
         setGraphChrome({
           ...window.__nowPlaying,
+          bookTitle:
+            (activeSidecar?.books || []).find(
+              (book) => Number(book.index) === Number(entry.bookIndex)
+            )?.title || window.__nowPlaying.bookTitle,
+          chapterLabel: window.t("chapterN", { n: entry.chapterIndex || "?" }),
           chapterTitle: entry.title || window.__nowPlaying.chapterTitle,
+          bookIndex: entry.bookIndex,
+          chapterIndex: entry.chapterIndex,
         });
       }
+      const sequence = sidecarSeriesSequence(activeSidecar);
+      setChapterSequence(
+        sequence,
+        sequence.findIndex(
+          (item) =>
+            Number(item.bookIndex || 0) === Number(entry.bookIndex || 0) &&
+            Number(item.chapterIndex || 0) === Number(entry.chapterIndex || 0)
+        )
+      );
+      if (window.__liveState) setLiveCompanionBanner(window.__liveState);
     };
   }
 
@@ -8254,7 +9639,7 @@ document.addEventListener("DOMContentLoaded", function () {
       const sideRes = await fetch(
         `/api/koreader/file?path=${encodeURIComponent(sidecarPath)}`
       );
-      if (sideRes.ok) sidecar = await sideRes.json();
+      if (sideRes.ok) sidecar = normalizeSidecarPayload(await sideRes.json());
     }
     pendingSidecar = sidecar;
     applyImportedGedcom(gedcomData, {
@@ -8296,10 +9681,93 @@ document.addEventListener("DOMContentLoaded", function () {
         setKoreaderStatus(error.message, true);
       }
     });
-    if (wantsKoreaderImport()) {
+    document.getElementById("liveCompanion")?.addEventListener("click", (event) => {
+      const btn = event.target.closest("#liveGoChapter");
+      if (!btn || btn.disabled) return;
+      goToLiveChapter();
+    });
+    if (isKoreaderMode()) {
+      applyKoreaderModeChrome();
       setKoreaderPanelOpen(true);
       refreshKoreaderFiles();
     }
+    startLiveCompanion();
+  }
+
+  let liveRevision = 0;
+  let livePositionStamp = "";
+  async function startLiveCompanion() {
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get("token");
+    if (!token || params.get("live") !== "1") return;
+    setLiveCompanionBanner({ series_name: window.t("liveWaiting") });
+    const tick = async () => {
+      try {
+        const res = await fetch(`/api/live/state?token=${encodeURIComponent(token)}`, {
+          cache: "no-store",
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const state = data.state;
+        if (!state) {
+          setLiveCompanionBanner({ series_name: window.t("liveWaiting") });
+          return;
+        }
+        window.__liveState = state;
+        setLiveCompanionBanner(state);
+        if (state.revision && state.revision !== liveRevision) {
+          liveRevision = state.revision;
+          const gedRes = await fetch(
+            `/api/live/file?token=${encodeURIComponent(token)}&series=${encodeURIComponent(
+              state.series_slug
+            )}&name=${encodeURIComponent(state.ged)}`
+          );
+          const ged = await gedRes.text();
+          let sidecar = null;
+          if (state.sidecar) {
+            const sideRes = await fetch(
+              `/api/live/file?token=${encodeURIComponent(token)}&series=${encodeURIComponent(
+                state.series_slug
+              )}&name=${encodeURIComponent(state.sidecar)}`
+            );
+            if (sideRes.ok) sidecar = normalizeSidecarPayload(await sideRes.json());
+          }
+          pendingSidecar = sidecar;
+          applyImportedGedcom(ged, {
+            fileName: state.ged,
+            sidecar,
+            bookTitle: state.series_name,
+            chapterLabel: window.t("chapterN", { n: state.chapter_index || "?" }),
+            chapterIndex: state.chapter_index,
+            bookIndex: state.book_index,
+          });
+          lastLiveMomentKey = "";
+          applyLiveReadingPosition(state);
+          setLiveCompanionBanner(state);
+        } else {
+          const stamp = [
+            state.book_index || 0,
+            state.chapter_index || 0,
+            state.page || 0,
+            state.position_updated_at || "",
+          ].join(":");
+          if (stamp !== livePositionStamp) {
+            livePositionStamp = stamp;
+            applyLiveReadingPosition(state);
+          }
+        }
+        livePositionStamp = [
+          state.book_index || 0,
+          state.chapter_index || 0,
+          state.page || 0,
+          state.position_updated_at || "",
+        ].join(":");
+      } catch (error) {
+        setLiveCompanionBanner({ series_name: error.message });
+      }
+    };
+    await tick();
+    window.setInterval(tick, 2000);
   }
 
   window.setLang(window.getLang());

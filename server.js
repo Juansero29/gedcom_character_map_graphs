@@ -19,6 +19,173 @@ const TABLET_ROOTS = [
 ];
 
 app.use(cors());
+app.use(express.json({ limit: "20mb" }));
+
+const DATA_DIR = path.join(__dirname, "data");
+const COMPANION_FILE = path.join(DATA_DIR, "companion.json");
+
+function ensureDataDir() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+function randomToken() {
+  return require("crypto").randomBytes(24).toString("hex");
+}
+
+function loadCompanionConfig() {
+  ensureDataDir();
+  if (process.env.COMPANION_TOKEN) {
+    return { token: String(process.env.COMPANION_TOKEN).trim() };
+  }
+  try {
+    const existing = JSON.parse(fs.readFileSync(COMPANION_FILE, "utf8"));
+    if (existing && existing.token) return existing;
+  } catch (_) {
+    // Create a private token the first time the server starts.
+  }
+  const created = { token: randomToken(), created_at: new Date().toISOString() };
+  fs.writeFileSync(COMPANION_FILE, JSON.stringify(created, null, 2));
+  return created;
+}
+
+const companionConfig = loadCompanionConfig();
+
+function tokenFromRequest(req) {
+  const header = String(req.headers.authorization || "");
+  const bearer = header.replace(/^Bearer\s+/i, "").trim();
+  return bearer || String(req.query.token || "").trim();
+}
+
+function tokenMatches(given) {
+  const expected = companionConfig.token || "";
+  if (!given || !expected || given.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i += 1) {
+    diff |= given.charCodeAt(i) ^ expected.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function requireToken(req, res) {
+  if (tokenMatches(tokenFromRequest(req))) return true;
+  res.status(401).json({ error: "invalid_token" });
+  return false;
+}
+
+function safeSlug(slug) {
+  const clean = String(slug || "series").replace(/[^a-z0-9_-]/gi, "_").slice(0, 80);
+  return clean || "series";
+}
+
+function seriesDir(slug) {
+  const dir = path.join(DATA_DIR, "live", safeSlug(slug));
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function readJson(filePath, fallback) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch (_) {
+    return fallback;
+  }
+}
+
+app.post("/api/live/sync", (req, res) => {
+  if (!requireToken(req, res)) return;
+  const body = req.body || {};
+  const slug = safeSlug(body.series_slug || body.series_name || "series");
+  const dir = seriesDir(slug);
+  const gedName = `${slug}.ged`;
+  const sideName = `${slug}.xray.json`;
+  const gedPath = path.join(dir, gedName);
+  const previous = readJson(path.join(dir, "state.json"), { revision: 0 });
+  const mode = String(body.mode || "snapshot");
+
+  if (mode === "position") {
+    if (!fs.existsSync(gedPath)) {
+      return res.status(409).json({ error: "need_snapshot" });
+    }
+    const state = {
+      ...previous,
+      format: "xray-character-map-bundle",
+      series_slug: slug,
+      series_name: body.series_name || previous.series_name || slug,
+      book_index: Number(body.book_index || previous.book_index || 0),
+      chapter_index: Number(body.chapter_index || previous.chapter_index || 0),
+      page: Number(body.page || 0),
+      ch_start_page: Number(body.ch_start_page || previous.ch_start_page || 0) || null,
+      ch_end_page: Number(body.ch_end_page || previous.ch_end_page || 0) || null,
+      chapter_pct:
+        body.chapter_pct == null || body.chapter_pct === ""
+          ? previous.chapter_pct ?? null
+          : Number(body.chapter_pct),
+      book_title: body.book_title || previous.book_title || "",
+      ged: gedName,
+      sidecar: sideName,
+      revision: Number(previous.revision || 0),
+      position_updated_at: new Date().toISOString(),
+      updated_at: previous.updated_at || new Date().toISOString(),
+    };
+    fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(state, null, 2));
+    fs.writeFileSync(path.join(DATA_DIR, "live", "latest.json"), JSON.stringify(state));
+    return res.json({ ok: true, mode: "position", state });
+  }
+
+  if (!body.ged || typeof body.ged !== "string") {
+    return res.status(400).json({ error: "missing_ged" });
+  }
+  fs.writeFileSync(gedPath, body.ged);
+  fs.writeFileSync(
+    path.join(dir, sideName),
+    JSON.stringify(body.sidecar || {}, null, 2)
+  );
+  const state = {
+    format: "xray-character-map-bundle",
+    series_slug: slug,
+    series_name: body.series_name || slug,
+    book_index: Number(body.book_index || 0),
+    chapter_index: Number(body.chapter_index || 0),
+    page: Number(body.page || 0),
+    ch_start_page: Number(body.ch_start_page || 0) || null,
+    ch_end_page: Number(body.ch_end_page || 0) || null,
+    chapter_pct:
+      body.chapter_pct == null || body.chapter_pct === ""
+        ? null
+        : Number(body.chapter_pct),
+    book_title: body.book_title || "",
+    ged: gedName,
+    sidecar: sideName,
+    revision: Number(previous.revision || 0) + 1,
+    updated_at: new Date().toISOString(),
+    position_updated_at: new Date().toISOString(),
+  };
+  fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(state, null, 2));
+  fs.writeFileSync(path.join(DATA_DIR, "live", "latest.json"), JSON.stringify(state));
+  res.json({ ok: true, mode: "snapshot", state });
+});
+
+app.get("/api/live/state", (req, res) => {
+  if (!requireToken(req, res)) return;
+  const latest = readJson(path.join(DATA_DIR, "live", "latest.json"), null);
+  if (!latest) return res.json({ state: null });
+  const fresh = readJson(path.join(seriesDir(latest.series_slug), "state.json"), latest);
+  res.json({ state: fresh });
+});
+
+app.get("/api/live/file", (req, res) => {
+  if (!requireToken(req, res)) return;
+  const slug = safeSlug(req.query.series || "");
+  const name = path.basename(String(req.query.name || ""));
+  if (!name || (name !== `${slug}.ged` && name !== `${slug}.xray.json`)) {
+    return res.status(400).json({ error: "invalid_name" });
+  }
+  const filePath = path.join(seriesDir(slug), name);
+  if (!fs.existsSync(filePath)) return res.status(404).json({ error: "missing" });
+  if (name.endsWith(".json")) res.type("application/json");
+  else res.type("text/plain; charset=utf-8");
+  res.send(fs.readFileSync(filePath));
+});
 
 function getGedFiles(dir, fileList = []) {
   const files = fs.readdirSync(dir);
@@ -240,7 +407,9 @@ app.listen(PORT, "0.0.0.0", () => {
   }
   console.log(`Server running on http://localhost:${PORT}`);
   console.log(`KOReader import: http://localhost:${PORT}/?source=koreader`);
+  console.log(`Live companion token: ${companionConfig.token}`);
+  console.log(`Live companion: http://localhost:${PORT}/?source=koreader&token=${companionConfig.token}&live=1`);
   lan.forEach((ip) => {
-    console.log(`LAN (phone/other devices): http://${ip}:${PORT}`);
+    console.log(`LAN (phone/other devices): http://${ip}:${PORT}/?source=koreader&token=${companionConfig.token}&live=1`);
   });
 });
