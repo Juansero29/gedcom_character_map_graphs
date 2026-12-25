@@ -337,6 +337,10 @@ body.library-drawer-open {
   cursor: pointer;
 }
 
+#fullscreenToggle i {
+  margin-right: 6px;
+}
+
 .theme-btn:hover {
   border-color: var(--accent);
   color: var(--accent-hover);

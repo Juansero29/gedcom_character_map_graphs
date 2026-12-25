@@ -18,7 +18,7 @@
       href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css"
     />
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-    <link rel="stylesheet" href="styles.css?v=20261225ag" />
+    <link rel="stylesheet" href="styles.css?v=20261225ah" />
     <script>
       (function () {
         try {
@@ -304,6 +304,23 @@
                 <div class="theme-switch" role="group" aria-label="Appearance">
                   <button type="button" class="theme-btn" data-theme-choice="light" data-i18n="themeLight">Light</button>
                   <button type="button" class="theme-btn" data-theme-choice="dark" data-i18n="themeDark">Dark</button>
+                </div>
+              </fieldset>
+
+              <fieldset class="filters-fieldset" id="fullscreenFieldset" hidden>
+                <legend data-i18n="settingsDisplay">Display</legend>
+                <div class="theme-switch">
+                  <button
+                    type="button"
+                    id="fullscreenToggle"
+                    class="theme-btn"
+                    aria-pressed="false"
+                    data-i18n-title="fullscreenHint"
+                    title="Hide the browser bars and use the whole screen"
+                  >
+                    <i class="fa-solid fa-expand" aria-hidden="true"></i>
+                    <span id="fullscreenLabel" data-i18n="fullscreenEnter">Full screen</span>
+                  </button>
                 </div>
               </fieldset>
 
@@ -972,8 +989,8 @@
 
     <script src="https://d3js.org/d3.v6.min.js"></script>
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-    <script src="i18n.js?v=20261225n"></script>
+    <script src="i18n.js?v=20261225o"></script>
     <script src="places-map.js?v=20261225h"></script>
-    <script src="graph.js?v=20261225aj"></script>
+    <script src="graph.js?v=20261225ak"></script>
   </body>
 </html>

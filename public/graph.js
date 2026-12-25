@@ -32,6 +32,94 @@ function setTheme(theme) {
   });
 }
 
+function fullscreenElement() {
+  return document.fullscreenElement || document.webkitFullscreenElement || null;
+}
+
+function isFullscreenSupported() {
+  const root = document.documentElement;
+  return Boolean(
+    document.fullscreenEnabled ||
+      document.webkitFullscreenEnabled ||
+      root.requestFullscreen ||
+      root.webkitRequestFullscreen
+  );
+}
+
+function enterFullscreen() {
+  const root = document.documentElement;
+  try {
+    if (root.requestFullscreen) {
+      return Promise.resolve(root.requestFullscreen({ navigationUI: "hide" })).catch(() => {});
+    }
+    if (root.webkitRequestFullscreen) root.webkitRequestFullscreen();
+  } catch (e) {}
+  return Promise.resolve();
+}
+
+function exitFullscreen() {
+  try {
+    if (document.exitFullscreen) {
+      return Promise.resolve(document.exitFullscreen()).catch(() => {});
+    }
+    if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+  } catch (e) {}
+  return Promise.resolve();
+}
+
+function syncFullscreenButton() {
+  const btn = document.getElementById("fullscreenToggle");
+  if (!btn) return;
+  const active = Boolean(fullscreenElement());
+  btn.classList.toggle("is-active", active);
+  btn.setAttribute("aria-pressed", active ? "true" : "false");
+  const icon = btn.querySelector("i");
+  if (icon) {
+    icon.classList.toggle("fa-expand", !active);
+    icon.classList.toggle("fa-compress", active);
+  }
+  const label = document.getElementById("fullscreenLabel");
+  if (label) {
+    const key = active ? "fullscreenExit" : "fullscreenEnter";
+    label.dataset.i18n = key;
+    label.textContent = window.t(key);
+  }
+}
+
+/**
+ * Browsers only allow fullscreen from a user gesture, so a saved preference is
+ * re-applied on the first tap after the page loads.
+ */
+function initFullscreenToggle() {
+  const fieldset = document.getElementById("fullscreenFieldset");
+  const btn = document.getElementById("fullscreenToggle");
+  if (!fieldset || !btn || !isFullscreenSupported()) return;
+  fieldset.hidden = false;
+
+  btn.addEventListener("click", () => {
+    if (fullscreenElement()) {
+      localStorage.setItem("cm_fullscreen", "0");
+      exitFullscreen();
+    } else {
+      localStorage.setItem("cm_fullscreen", "1");
+      enterFullscreen();
+    }
+  });
+
+  document.addEventListener("fullscreenchange", syncFullscreenButton);
+  document.addEventListener("webkitfullscreenchange", syncFullscreenButton);
+
+  if (localStorage.getItem("cm_fullscreen") === "1") {
+    const reapply = (event) => {
+      if (event.target instanceof Element && event.target.closest("#fullscreenToggle")) return;
+      if (!fullscreenElement()) enterFullscreen();
+    };
+    document.addEventListener("pointerup", reapply, { once: true, capture: true });
+  }
+
+  syncFullscreenButton();
+}
+
 let currentLayoutMode = normalizeLayoutMode(
   localStorage.getItem("cm_layout") || "genealogy"
 );
@@ -9201,6 +9289,8 @@ document.addEventListener("DOMContentLoaded", function () {
       setTheme(btn.dataset.themeChoice);
     });
   });
+
+  initFullscreenToggle();
 
   document.querySelectorAll("[data-layout]").forEach((btn) => {
     btn.addEventListener("click", () => {
