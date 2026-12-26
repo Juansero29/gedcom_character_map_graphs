@@ -82,6 +82,8 @@ web_modules/
 # dotenv environment variable files
 .env
 .env.development.local
+caddy/duckdns.env
+caddy/data/
 data/
 .env.test.local
 .env.production.local

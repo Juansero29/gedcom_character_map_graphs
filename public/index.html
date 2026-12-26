@@ -6,16 +6,16 @@
       name="viewport"
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
     />
-    <title>Character Maps — GEDCOM Graphs</title>
+    <title>X-Ray Companion</title>
     <link rel="manifest" href="manifest.webmanifest" />
-    <meta name="theme-color" content="#0f6b5c" />
+    <meta name="theme-color" content="#0d141b" />
     <meta name="mobile-web-app-capable" content="yes" />
     <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
     <link rel="apple-touch-icon" href="icons/icon-192.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,650&family=Manrope:wght@400;600;700&display=swap"
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;600;700&family=Outfit:wght@500;650&display=swap"
       rel="stylesheet"
     />
     <link
@@ -23,13 +23,15 @@
       href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css"
     />
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-    <link rel="stylesheet" href="styles.css?v=20261227n" />
+    <link rel="stylesheet" href="styles.css?v=20261228b" />
     <script>
       (function () {
         try {
           var theme = localStorage.getItem("cm_theme") === "dark" ? "dark" : "light";
           document.documentElement.dataset.theme = theme;
           document.documentElement.style.colorScheme = theme;
+          var themeMeta = document.querySelector('meta[name="theme-color"]');
+          if (themeMeta) themeMeta.setAttribute("content", theme === "dark" ? "#0d141b" : "#e7eef3");
         } catch (e) {}
       })();
     </script>
@@ -61,7 +63,7 @@
               <i class="fa-solid fa-xmark library-collapse-icon--mobile" aria-hidden="true"></i>
             </button>
           </div>
-          <h1 data-i18n="brandTitle">Character Maps</h1>
+          <h1 data-i18n="brandTitle">X-Ray Companion</h1>
           <p data-i18n="brandSubtitle">
             Explore casts, bloodlines, and alliances chapter by chapter.
           </p>
@@ -683,6 +685,17 @@
                 map its characters.
               </p>
             </div>
+            <div id="liveLoad" class="live-load" hidden role="status" aria-live="polite">
+              <div class="live-load-card">
+                <div class="live-load-mark" aria-hidden="true"></div>
+                <h2 id="liveLoadTitle"></h2>
+                <p id="liveLoadStep"></p>
+                <div class="live-load-track" aria-hidden="true">
+                  <span id="liveLoadBar"></span>
+                </div>
+                <p id="liveLoadPct" class="live-load-pct"></p>
+              </div>
+            </div>
             <nav
               id="placeBar"
               class="place-bar is-hidden"
@@ -1016,9 +1029,9 @@
 
     <script src="https://d3js.org/d3.v6.min.js"></script>
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-    <script src="i18n.js?v=20261227o"></script>
-    <script src="places-map.js?v=20261226b"></script>
-    <script src="graph.js?v=20261227q"></script>
+    <script src="i18n.js?v=20261228b"></script>
+    <script src="places-map.js?v=20261228a"></script>
+    <script src="graph.js?v=20261228b"></script>
     <script>
       (function () {
         var loadedVersion = null;

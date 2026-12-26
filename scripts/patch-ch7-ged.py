@@ -5,7 +5,7 @@ Exact string replacements only — no greedy whole-file regex rewrites.
 """
 from pathlib import Path
 
-ROOT = Path('/Users/juansero29/Projects/gedcom_character_map_graphs')
+ROOT = Path('/Users/juansero29/Projects/xray-companion')
 GED_DIR = ROOT / 'public/ged/les-rois-maudits/le-roi-de-fer'
 SRC = GED_DIR / 'up-to-chapter-6.ged'
 DST = GED_DIR / 'up-to-chapter-7.ged'

@@ -2,7 +2,7 @@
 """Patch up-to-chapter-8.ged — ch.8 « Je cite au tribunal de Dieu… »."""
 from pathlib import Path
 
-ROOT = Path("/Users/juansero29/Projects/gedcom_character_map_graphs")
+ROOT = Path("/Users/juansero29/Projects/xray-companion")
 GED = ROOT / "public/ged/les-rois-maudits/le-roi-de-fer"
 SRC = GED / "up-to-chapter-7.ged"
 DST = GED / "up-to-chapter-8.ged"

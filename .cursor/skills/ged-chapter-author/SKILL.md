@@ -10,7 +10,7 @@ description: >-
 
 # Auteur GED / chapitres
 
-Tu produis le **contenu narratif** du site (fichiers `.ged`, `.book`, entrées `catalog.json`), pas l’UI du graphe. Pour le code du site, utiliser le skill `character-map-site`.
+Tu produis le **contenu narratif** du site (fichiers `.ged`, `.book`, entrées `catalog.json`), pas l’UI du graphe. Pour le code du site, utiliser le skill `xray-companion`.
 
 ## Lecture obligatoire avant d’écrire
 

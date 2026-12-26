@@ -1,6 +1,9 @@
+name: xray-companion
+
 services:
   companion:
     build: .
+    image: xray-companion
     container_name: xray-companion
     restart: unless-stopped
     ports:
@@ -10,3 +13,19 @@ services:
     environment:
       PORT: "3000"
       NODE_ENV: production
+
+  https:
+    build:
+      context: ./caddy
+    image: xray-companion-https
+    container_name: xray-companion-https
+    restart: unless-stopped
+    depends_on:
+      - companion
+    ports:
+      - "3443:443"
+    env_file:
+      - ./caddy/duckdns.env
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/data:/data

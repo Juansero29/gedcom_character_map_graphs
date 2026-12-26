@@ -246,28 +246,48 @@
       const isActive = active && active.name === place.name;
       const onRoute = route.some((stop) => stop.name === place.name);
       const km = accuracyKm(place);
+      const token = (name, fallback) =>
+        getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
+      const stroke = isActive
+        ? token("--place-active", "#0e4f63")
+        : onRoute
+          ? token("--place-route", "#0f6f8c")
+          : token("--place-muted", "#5f7180");
+      const fill = isActive
+        ? token("--place-active-fill", "#d7eef5")
+        : onRoute
+          ? token("--place-route-fill", "#1aa3c4")
+          : token("--place-muted-fill", "transparent");
+      const openPlace = () => {
+        window.PlacesMap.focusPlace(place);
+      };
       if (km) {
-        L.circle([lat, lon], {
+        const area = L.circle([lat, lon], {
           radius: km * 1000,
-          color: isActive ? "#9a3412" : "#0f6b5c",
+          color: stroke,
           weight: 1,
           dashArray: "5 5",
-          fillColor: isActive ? "#fb923c" : "#5eead4",
-          fillOpacity: 0.12,
-        }).addTo(state.layer);
+          fillColor: fill,
+          fillOpacity: onRoute || isActive ? 0.16 : 0.06,
+        });
+        area.on("click", (event) => {
+          L.DomEvent.stopPropagation(event);
+          openPlace();
+        });
+        area.addTo(state.layer);
       }
       const marker = L.circleMarker([lat, lon], {
         radius: isActive ? 10 : onRoute ? 8 : 6,
-        color: isActive ? "#9a3412" : "#0f6b5c",
+        color: stroke,
         weight: 2,
         dashArray: km ? "3 3" : null,
-        fillColor: isActive ? "#fb923c" : "#5eead4",
-        fillOpacity: km ? 0.55 : 0.9,
+        fillColor: fill,
+        fillOpacity: isActive || onRoute ? (km ? 0.72 : 0.95) : 0.08,
       });
       marker.bindPopup(popupHtml(place), { autoPan: false });
       marker.on("click", () => {
         if (state.focusPlace && state.focusPlace.name === place.name) return;
-        window.PlacesMap.focusPlace(place);
+        openPlace();
       });
       marker.addTo(state.layer);
       state.markers.set(place.name, marker);

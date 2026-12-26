@@ -197,9 +197,12 @@ app.get("/api/live/file", (req, res) => {
   }
   const filePath = path.join(seriesDir(slug), name);
   if (!fs.existsSync(filePath)) return res.status(404).json({ error: "missing" });
+  const body = fs.readFileSync(filePath);
   if (name.endsWith(".json")) res.type("application/json");
   else res.type("text/plain; charset=utf-8");
-  res.send(fs.readFileSync(filePath));
+  res.setHeader("Content-Length", String(body.length));
+  res.setHeader("Cache-Control", "no-store");
+  res.send(body);
 });
 
 function getGedFiles(dir, fileList = []) {

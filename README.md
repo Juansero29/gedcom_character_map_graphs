@@ -1,7 +1,8 @@
-# GEDCOM CHARACTER MAP GRAPHS
+# X-Ray Companion
 
 - [Access Graph Tool](https://juansero29.github.io/gedcom_character_map_graphs/public/index.html)
 - [GitHub Source Repo](https://github.com/Juansero29/gedcom_character_map_graphs)
+- Live HTTPS: `https://xray-companion.duckdns.org:3443/`
 
 Demo of the tool:
 
@@ -9,7 +10,7 @@ https://github.com/user-attachments/assets/df6daf0d-0720-40f4-8c45-5bc8da0d60ae
 
 Table Of Contents:
 
-- [GEDCOM CHARACTER MAP GRAPHS](#gedcom-character-map-graphs)
+- [X-Ray Companion](#x-ray-companion)
   - [Main Features](#main-features)
   - [Features I Want To Implement](#features-i-want-to-implement)
   - [Good to know](#good-to-know)
@@ -61,6 +62,19 @@ Have fun!
 
 1. Execute `node server.js` on the root folder
 1. Go to [http://localhost:3000/](http://localhost:3000/)
+
+## Docker
+
+From this folder:
+
+```bash
+docker compose up -d --build
+```
+
+The stack starts two containers:
+
+- `xray-companion` on port 3010
+- `xray-companion-https` on port 3443, serving `https://xray-companion.duckdns.org:3443/`
 
 ## Live companion
 

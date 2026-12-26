@@ -20,16 +20,39 @@ function getTheme() {
   return localStorage.getItem("cm_theme") === "dark" ? "dark" : "light";
 }
 
+function cssToken(name, fallback) {
+  const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  return value || fallback;
+}
+
+function nodeSexFill(sex) {
+  return sex === "M" ? cssToken("--node-m", "#1d6fe0") : cssToken("--node-f", "#c2186a");
+}
+
+function linkStrokeColor(type) {
+  return type === "family"
+    ? cssToken("--link-family", "#c0392b")
+    : cssToken("--link-assoc", "#5f7180");
+}
+
+function applyGraphThemeColors() {
+  d3.selectAll("path.link").attr("stroke", (d) => linkStrokeColor(d?.type));
+  d3.selectAll(".node circle:not(.node-hit)").attr("fill", (d) => nodeSexFill(d?.sex));
+}
+
 function setTheme(theme) {
   const next = theme === "dark" ? "dark" : "light";
   localStorage.setItem("cm_theme", next);
   document.documentElement.dataset.theme = next;
   document.documentElement.style.colorScheme = next;
+  const themeMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeMeta) themeMeta.setAttribute("content", next === "dark" ? "#0d141b" : "#e7eef3");
   document.querySelectorAll("[data-theme-choice]").forEach((btn) => {
     const active = btn.dataset.themeChoice === next;
     btn.classList.toggle("is-active", active);
     btn.setAttribute("aria-pressed", active ? "true" : "false");
   });
+  applyGraphThemeColors();
 }
 
 function fullscreenElement() {
@@ -2887,7 +2910,7 @@ function familyTreeComponents(nodes, links) {
   return [...groups.values()];
 }
 
-/** Canvas text metrics matching label CSS (Manrope / 12px + 9.5px). */
+/** Canvas text metrics matching label CSS (IBM Plex Sans / 12px + 9.5px). */
 let _labelMeasureCtx = null;
 function getLabelMeasureCtx() {
   if (_labelMeasureCtx) return _labelMeasureCtx;
@@ -2907,9 +2930,9 @@ function estimateNodeLabelWidth(node) {
     node?.birthYear != null
       ? `${node.birthYearInferred ? "~" : ""}${Math.round(node.birthYear)}`
       : "99 ans";
-  ctx.font = '650 12px Manrope, "Segoe UI", sans-serif';
+  ctx.font = '650 12px "IBM Plex Sans", "Segoe UI", sans-serif';
   const nameW = ctx.measureText(name).width;
-  ctx.font = '600 9.5px Manrope, "Segoe UI", sans-serif';
+  ctx.font = '600 9.5px "IBM Plex Sans", "Segoe UI", sans-serif';
   const secW = ctx.measureText(secondary).width;
   // padX 5 each side in resizeNodeLabelBackground + small safety
   return Math.ceil(Math.max(nameW, secW) + 18);
@@ -2923,13 +2946,17 @@ function estimateNodeLabelHalfWidth(node) {
 const LABEL_PILL_GAP = 18;
 /** Vertical band where two under-node labels can collide. */
 const LABEL_PILL_BAND_H = 48;
+/** Minimum gap between layered rows so under-node labels stay readable. */
+const MIN_LAYER_ROW_GAP = 128;
+/** Nearby layered rows still need horizontal label clearance. */
+const LAYER_LABEL_BAND_H = 150;
 
 /**
  * Push nodes apart in X so under-node label pills never overlap
  * when they share a similar vertical band. Prefers shifting right
  * so left anchors stay stable.
  */
-function resolveLabelPillOverlaps(nodes, getY) {
+function resolveLabelPillOverlaps(nodes, getY, bandH = LABEL_PILL_BAND_H) {
   if (!nodes?.length) return;
   const GAP = LABEL_PILL_GAP;
   for (let iter = 0; iter < 10; iter++) {
@@ -2947,7 +2974,7 @@ function resolveLabelPillOverlaps(nodes, getY) {
         const bx = b.targetX ?? b.x ?? 0;
         const minDist = ha + estimateNodeLabelHalfWidth(b) + GAP;
         if (bx - ax > minDist + 240) break;
-        if (Math.abs(getY(b) - ay) > LABEL_PILL_BAND_H) continue;
+        if (Math.abs(getY(b) - ay) > bandH) continue;
         if (bx - ax >= minDist) continue;
         const push = minDist - (bx - ax);
         for (let k = j; k < sorted.length; k++) {
@@ -4108,6 +4135,66 @@ function barePersonId(id) {
   return String(id || "").replace(/@/g, "");
 }
 
+function layeredSameBand(sy, ty) {
+  return Math.abs((sy ?? 0) - (ty ?? 0)) <= 20;
+}
+
+/** Spouse bar stays on the row in genealogy; staggered chrono rows connect both people. */
+function layeredSpousePath(sx, sy, tx, ty) {
+  if (layeredSameBand(sy, ty)) {
+    const y = (sy + ty) / 2;
+    return `M${sx},${sy}L${sx},${y}L${tx},${y}L${tx},${ty}`;
+  }
+  const dx = Math.abs(sx - tx);
+  const dy = Math.abs(sy - ty);
+  if (dx < 48 || dx < dy * 0.28) return `M${sx},${sy}L${tx},${ty}`;
+  const midY = (sy + ty) / 2;
+  return `M${sx},${sy}L${sx},${midY}L${tx},${midY}L${tx},${ty}`;
+}
+
+function siblingComponentNodes(seed, nodes, links) {
+  const byBare = new Map((nodes || []).map((node) => [barePersonId(node.id), node]));
+  const adj = new Map();
+  (links || []).forEach((link) => {
+    if (link?.type !== "family" || link.relation !== "Sibling") return;
+    const sourceId = barePersonId(typeof link.source === "object" ? link.source.id : link.source);
+    const targetId = barePersonId(typeof link.target === "object" ? link.target.id : link.target);
+    if (!adj.has(sourceId)) adj.set(sourceId, []);
+    if (!adj.has(targetId)) adj.set(targetId, []);
+    adj.get(sourceId).push(targetId);
+    adj.get(targetId).push(sourceId);
+  });
+  const start = barePersonId(seed?.id);
+  const seen = new Set(start ? [start] : []);
+  const queue = start ? [start] : [];
+  while (queue.length) {
+    const id = queue.shift();
+    (adj.get(id) || []).forEach((next) => {
+      if (seen.has(next)) return;
+      seen.add(next);
+      queue.push(next);
+    });
+  }
+  return [...seen].map((id) => byBare.get(id)).filter((node) => node && node.x != null && node.y != null);
+}
+
+/** Sibling arch on a shared row; staggered chrono siblings join a side rail instead of crossing chords. */
+function layeredSiblingPath(src, tgt, nodes, links) {
+  const sx = src.x;
+  const sy = src.y;
+  const tx = tgt.x;
+  const ty = tgt.y;
+  if (layeredSameBand(sy, ty)) {
+    const midY = Math.min(sy, ty) - 18;
+    return `M${sx},${sy}C${sx},${midY} ${tx},${midY} ${tx},${ty}`;
+  }
+  const group = siblingComponentNodes(src, nodes, links);
+  const members = group.length ? group : [src, tgt];
+  const railX =
+    Math.min(...members.map((node) => node.x - estimateNodeLabelHalfWidth(node))) - 36;
+  return `M${sx},${sy}L${railX},${sy}L${railX},${ty}L${tx},${ty}`;
+}
+
 function chapterLinkPath(src, tgt, nodes, lane) {
   const sx = src.x;
   const sy = src.y;
@@ -4569,46 +4656,238 @@ function orderChapterCast(list, edges, cols, rows, left, right, top, bottom) {
   }
 }
 
-/** Chapter view in chrono/genealogy: lock Y to birth year, pack X per cohort. */
-function layoutChapterCastByBirthYear(nodes, width, height, links, layeredY) {
-  const list = [...(nodes || [])].sort(
-    (a, b) => (a.birthYear ?? 0) - (b.birthYear ?? 0) ||
-      String(a.name || "").localeCompare(String(b.name || ""), "fr")
-  );
-  if (!list.length) return;
-  const left = 36;
-  const right = Math.max(left + 240, width - 36);
-  const bands = new Map();
-  list.forEach((node) => {
-    const y = layeredY(node);
-    const key = Math.round((node.birthYear ?? 0) / 6) * 6;
-    if (!bands.has(key)) bands.set(key, []);
-    bands.get(key).push({ node, y });
-  });
-  [...bands.keys()].sort((a, b) => a - b).forEach((key) => {
-    const group = bands.get(key);
-    group.sort((a, b) =>
-      String(a.node.name || "").localeCompare(String(b.node.name || ""), "fr")
-    );
-    const n = group.length;
-    group.forEach(({ node, y }, i) => {
-      const t = n === 1 ? 0.5 : (i + 0.5) / n;
-      const x = left + t * (right - left);
-      node.x = x;
-      node.y = y;
-      node.targetX = x;
-      node.fx = null;
-      node.fy = y;
-      node.homeY = y;
-    });
-  });
+/** Stretch chrono years so successive occupied birth years keep label clearance. */
+function buildChronoYearScale(nodes, minYear, maxYear, marginTop, innerH) {
+  const years = [
+    ...new Set(
+      (nodes || [])
+        .map((n) => n.birthYear)
+        .filter((y) => y != null && Number.isFinite(y))
+    ),
+  ].sort((a, b) => a - b);
+  const yearSpan = Math.max(maxYear - minYear, 1);
+  const yearToY = new Map();
+  if (!years.length) {
+    const mid = marginTop + innerH / 2;
+    return {
+      height: innerH,
+      yForYear: () => mid,
+      yForNode: () => mid,
+    };
+  }
+  const stretched = Math.max(innerH, Math.max(0, years.length - 1) * MIN_LAYER_ROW_GAP);
+  let y = marginTop;
+  yearToY.set(years[0], y);
+  for (let i = 1; i < years.length; i += 1) {
+    const proportional = ((years[i] - years[i - 1]) / yearSpan) * stretched;
+    y += Math.max(MIN_LAYER_ROW_GAP, proportional);
+    yearToY.set(years[i], y);
+  }
+  const yForYear = (year) => {
+    if (year == null || !Number.isFinite(year)) {
+      return marginTop + Math.max(0, y - marginTop) / 2;
+    }
+    if (yearToY.has(year)) return yearToY.get(year);
+    if (year <= years[0]) return yearToY.get(years[0]);
+    if (year >= years[years.length - 1]) return yearToY.get(years[years.length - 1]);
+    for (let i = 1; i < years.length; i += 1) {
+      if (year <= years[i]) {
+        const y0 = yearToY.get(years[i - 1]);
+        const y1 = yearToY.get(years[i]);
+        const span = years[i] - years[i - 1] || 1;
+        return y0 + ((year - years[i - 1]) / span) * (y1 - y0);
+      }
+    }
+    return yearToY.get(years[years.length - 1]);
+  };
+  return {
+    height: Math.max(innerH, y - marginTop),
+    yForYear,
+    yForNode: (node) => yForYear(node?.birthYear),
+  };
 }
 
-function layoutChapterCast(nodes, width, height, links, layeredY) {
-  if (typeof layeredY === "function") {
-    layoutChapterCastByBirthYear(nodes, width, height, links, layeredY);
-    return;
+/**
+ * Reorder nodes that share a layered row so relationship lines cross less.
+ * Keeps the row's existing X slots, then re-separates label pills.
+ */
+function reduceLayeredCrossings(nodes, links, bandKeyFn) {
+  if (!nodes?.length) return;
+  const edges = chapterVisibleEdges(nodes, links);
+  if (edges.length < 2) return;
+  const bands = new Map();
+  nodes.forEach((node) => {
+    const key = bandKeyFn(node);
+    if (!bands.has(key)) bands.set(key, []);
+    bands.get(key).push(node);
+  });
+  const neighbors = new Map();
+  nodes.forEach((node) => neighbors.set(barePersonId(node.id), []));
+  edges.forEach(([a, b]) => {
+    neighbors.get(a)?.push(b);
+    neighbors.get(b)?.push(a);
+  });
+  const byBare = new Map(nodes.map((n) => [barePersonId(n.id), n]));
+  const score = () => countChapterCrossings(nodes, edges);
+  const rowX = (n) => n.targetX ?? n.x ?? 0;
+  const applyOrder = (row, ordered) => {
+    const slots = row
+      .slice()
+      .sort((a, b) => rowX(a) - rowX(b))
+      .map((n) => rowX(n));
+    ordered.forEach((node, i) => {
+      node.targetX = slots[i];
+      node.x = slots[i];
+    });
+  };
+  let best = score();
+  for (let pass = 0; pass < 8; pass += 1) {
+    let improved = false;
+    [...bands.values()].forEach((row) => {
+      if (row.length < 2) return;
+      row.sort((a, b) => rowX(a) - rowX(b));
+      const snapshot = row.map((n) => ({ n, x: rowX(n) }));
+      const ranked = row
+        .map((node, index) => {
+          const linked = neighbors.get(barePersonId(node.id)) || [];
+          const xs = linked
+            .map((id) => byBare.get(id))
+            .filter(Boolean)
+            .map((other) => rowX(other));
+          const bary = xs.length
+            ? xs.reduce((sum, x) => sum + x, 0) / xs.length
+            : rowX(node);
+          return { node, bary, index };
+        })
+        .sort((a, b) => a.bary - b.bary || a.index - b.index)
+        .map((entry) => entry.node);
+      applyOrder(row, ranked);
+      resolveLabelPillOverlaps(row, (n) => n.y ?? 0, LAYER_LABEL_BAND_H);
+      let next = score();
+      if (next > best) {
+        snapshot.forEach(({ n, x }) => {
+          n.targetX = x;
+          n.x = x;
+        });
+      } else if (next < best) {
+        best = next;
+        improved = true;
+      }
+      row.sort((a, b) => rowX(a) - rowX(b));
+      for (let i = 0; i < row.length - 1; i += 1) {
+        const left = row[i];
+        const right = row[i + 1];
+        const leftX = rowX(left);
+        const rightX = rowX(right);
+        left.targetX = rightX;
+        left.x = rightX;
+        right.targetX = leftX;
+        right.x = leftX;
+        resolveLabelPillOverlaps(row, (n) => n.y ?? 0, LAYER_LABEL_BAND_H);
+        next = score();
+        if (next < best) {
+          best = next;
+          improved = true;
+          row.sort((a, b) => rowX(a) - rowX(b));
+        } else {
+          left.targetX = leftX;
+          left.x = leftX;
+          right.targetX = rightX;
+          right.x = rightX;
+        }
+      }
+    });
+    if (!improved) break;
   }
+}
+
+/**
+ * Untangle layered graphs whose rows are often single nodes (chrono years).
+ * Nodes keep their Y; X follows neighbor barycenters, then pairwise swaps
+ * if that reduces crossings.
+ */
+function untangleLayeredPositions(nodes, links, getY) {
+  if (!nodes?.length) return;
+  const edges = chapterVisibleEdges(nodes, links);
+  if (edges.length < 2) return;
+  const neighbors = new Map();
+  nodes.forEach((node) => neighbors.set(barePersonId(node.id), []));
+  edges.forEach(([a, b]) => {
+    neighbors.get(a)?.push(b);
+    neighbors.get(b)?.push(a);
+  });
+  const byBare = new Map(nodes.map((n) => [barePersonId(n.id), n]));
+  const rowX = (n) => n.targetX ?? n.x ?? 0;
+  const snapshot = () => nodes.map((n) => ({ n, x: rowX(n) }));
+  const restore = (snap) => {
+    snap.forEach(({ n, x }) => {
+      n.targetX = x;
+      n.x = x;
+    });
+  };
+  const score = () => countChapterCrossings(nodes, edges);
+  let bestSnap = snapshot();
+  let best = score();
+
+  for (let sweep = 0; sweep < 10; sweep += 1) {
+    const before = snapshot();
+    nodes.forEach((node) => {
+      const linked = neighbors.get(barePersonId(node.id)) || [];
+      const xs = linked
+        .map((id) => byBare.get(id))
+        .filter(Boolean)
+        .map((other) => rowX(other));
+      if (!xs.length) return;
+      const bary = xs.reduce((sum, x) => sum + x, 0) / xs.length;
+      node.targetX = bary;
+      node.x = bary;
+    });
+    resolveLabelPillOverlaps(nodes, getY, LAYER_LABEL_BAND_H);
+    const next = score();
+    if (next < best) {
+      best = next;
+      bestSnap = snapshot();
+    } else {
+      restore(before);
+    }
+  }
+
+  if (nodes.length <= 28) {
+    for (let pass = 0; pass < 3; pass += 1) {
+      let improved = false;
+      for (let i = 0; i < nodes.length; i += 1) {
+        for (let j = i + 1; j < nodes.length; j += 1) {
+          const a = nodes[i];
+          const b = nodes[j];
+          const ax = rowX(a);
+          const bx = rowX(b);
+          a.targetX = bx;
+          a.x = bx;
+          b.targetX = ax;
+          b.x = ax;
+          resolveLabelPillOverlaps(nodes, getY, LAYER_LABEL_BAND_H);
+          const next = score();
+          if (next < best) {
+            best = next;
+            bestSnap = snapshot();
+            improved = true;
+          } else {
+            a.targetX = ax;
+            a.x = ax;
+            b.targetX = bx;
+            b.x = bx;
+          }
+        }
+      }
+      if (!improved) break;
+    }
+  }
+
+  restore(bestSnap);
+  resolveLabelPillOverlaps(nodes, getY, LAYER_LABEL_BAND_H);
+}
+
+function layoutChapterCast(nodes, width, height, links) {
   const list = [...(nodes || [])].sort((a, b) => {
     const gen = (a.generation ?? 0) - (b.generation ?? 0);
     if (gen) return gen;
@@ -4745,32 +5024,40 @@ function createGraph(data) {
     left: isLayeredLayout(layoutMode) ? 78 : 40,
   };
   const innerH = Math.max(height - margin.top - margin.bottom, 220);
-  // Chapter view packs generations so the whole cast can fit on screen.
+  // Keep generation rows far enough apart for under-node labels, without
+  // stretching two generations to opposite edges of the viewport.
   const genBandH =
     layoutMode === "genealogy"
-      ? Math.max(
-          innerH / Math.max(genCount - 1, 1),
-          chapterView ? 112 : 188
-        )
+      ? Math.max(chapterView ? 176 : 212, MIN_LAYER_ROW_GAP)
       : null;
   const genealogyInnerH =
     layoutMode === "genealogy"
-      ? Math.max(innerH, genBandH * Math.max(genCount - 1, 1))
+      ? Math.max(genBandH * Math.max(genCount - 1, 1), MIN_LAYER_ROW_GAP)
       : innerH;
-  // Chrono: stretch the year axis a bit so birth bands breathe
-  const chronoInnerH =
-    layoutMode === "chrono" ? Math.max(innerH, 520) : innerH;
+  const chronoScale =
+    layoutMode === "chrono"
+      ? buildChronoYearScale(data.nodes, minYear, maxYear, margin.top, innerH)
+      : null;
+  const chronoInnerH = chronoScale ? chronoScale.height : innerH;
 
   const layeredInnerH =
     layoutMode === "genealogy" ? genealogyInnerH : chronoInnerH;
   const layeredY = (d) => {
+    if (layoutMode === "genealogy") {
+      if (maxGen !== minGen) {
+        const t = ((d.generation ?? 0) - minGen) / (maxGen - minGen);
+        return margin.top + t * genealogyInnerH;
+      }
+      return margin.top + genealogyInnerH / 2;
+    }
+    if (chronoScale) return chronoScale.yForNode(d);
     if (d.birthYear != null && Number.isFinite(d.birthYear)) {
       const t = (d.birthYear - minYear) / yearSpan;
       return margin.top + t * layeredInnerH;
     }
-    if (layoutMode === "genealogy" && maxGen !== minGen) {
+    if (maxGen !== minGen) {
       const t = ((d.generation ?? 0) - minGen) / (maxGen - minGen);
-      return margin.top + t * genealogyInnerH;
+      return margin.top + t * layeredInnerH;
     }
     return margin.top + layeredInnerH / 2;
   };
@@ -4804,19 +5091,26 @@ function createGraph(data) {
       n.y = height / 2 + (Math.random() - 0.5) * height * 0.45;
     }
   });
-  if (chapterView) {
-    layoutChapterCast(
-      data.nodes,
-      width,
-      height,
-      data.links,
-      isLayeredLayout(layoutMode) ? layeredY : undefined
-    );
-  } else if (isLayeredLayout(layoutMode)) {
+  if (isLayeredLayout(layoutMode)) {
     // Same untangled family packing for genealogy + chrono (Y differs)
     layoutGenealogyPositions(sorted, data.links, margin.left, layoutWidth);
+    sorted.forEach((n) => {
+      const y = layeredY(n);
+      n.y = y;
+      n.fy = y;
+      n.homeY = y;
+    });
     // Separate pills that share a vertical band (critical for chrono)
-    resolveLabelPillOverlaps(sorted, layeredY);
+    resolveLabelPillOverlaps(sorted, layeredY, LAYER_LABEL_BAND_H);
+    reduceLayeredCrossings(
+      sorted,
+      data.links,
+      layoutMode === "genealogy"
+        ? (n) => n.generation ?? 0
+        : (n) => n.birthYear ?? 0
+    );
+    untangleLayeredPositions(sorted, data.links, layeredY);
+    resolveLabelPillOverlaps(sorted, layeredY, LAYER_LABEL_BAND_H);
     const contentRight = Math.max(
       ...sorted.map(
         (n) => (n.targetX ?? n.x ?? margin.left) + estimateNodeLabelHalfWidth(n)
@@ -4825,6 +5119,8 @@ function createGraph(data) {
     );
     layoutWidth = Math.max(layoutWidth, contentRight - margin.left + 100);
     worldCenterX = margin.left + layoutWidth / 2;
+  } else if (chapterView) {
+    layoutChapterCast(data.nodes, width, height, data.links);
   }
 
   const zoomRoot = svg.append("g").attr("class", "zoom-root");
@@ -4891,8 +5187,7 @@ function createGraph(data) {
   if (isLayeredLayout(layoutMode)) {
     const axis = container.append("g").attr("class", "timeline-axis");
     const captionY = graphCaptionY();
-    const drawYearAxis = layoutMode === "chrono" || years.length > 0;
-    if (layoutMode === "genealogy" && !drawYearAxis) {
+    if (layoutMode === "genealogy") {
       const tickCount = maxGen - minGen;
       for (let g = minGen; g <= maxGen; g++) {
         const y =
@@ -4929,12 +5224,13 @@ function createGraph(data) {
         .attr("x", 12)
         .attr("y", height - 18)
         .text(window.t ? window.t("generationDescendants") : "↓ Descendants");
-    } else if (drawYearAxis) {
-      const axisH = layoutMode === "genealogy" ? genealogyInnerH : chronoInnerH;
+    } else {
       const tickCount = Math.min(8, Math.round(yearSpan / 10) + 1);
       for (let i = 0; i <= tickCount; i++) {
         const year = Math.round(minYear + (yearSpan * i) / tickCount);
-        const y = margin.top + (axisH * i) / tickCount;
+        const y = chronoScale
+          ? chronoScale.yForYear(year)
+          : margin.top + (chronoInnerH * i) / tickCount;
         axis
           .append("line")
           .attr("class", "timeline-guide")
@@ -5103,7 +5399,7 @@ function createGraph(data) {
     const sy = src.y;
     const tx = tgt.x;
     const ty = tgt.y;
-    if (chapterView) {
+    if (chapterView && !isLayeredLayout(layoutMode)) {
       return chapterLinkPath(src, tgt, data.nodes, d._chapterLane || 0);
     }
     if (!isLayeredLayout(layoutMode)) {
@@ -5112,8 +5408,7 @@ function createGraph(data) {
     // Layered: orthogonal pedigree routing (couple bar → drop → sibship bar → child)
     if (d.type === "family") {
       if (d.relation === "Spouse") {
-        const y = (sy + ty) / 2;
-        return `M${sx},${y}L${tx},${y}`;
+        return layeredSpousePath(sx, sy, tx, ty);
       }
       if (d.relation === "Parent") {
         const pid = src.id;
@@ -5121,11 +5416,16 @@ function createGraph(data) {
         const coId = coParentId.get(`${pid}|${cid}`);
         const co = coId ? nodeById.get(coId) : null;
         const coupleMidX = co && co.x != null ? (sx + co.x) / 2 : sx;
-        const barY = sy + (ty - sy) * 0.55;
-        return `M${sx},${sy}L${coupleMidX},${sy}L${coupleMidX},${barY}L${tx},${barY}L${tx},${ty}`;
+        // Drop from the higher person so chrono rows still meet both nodes.
+        const topY = Math.min(sy, ty);
+        const botY = Math.max(sy, ty);
+        const barY = topY + (botY - topY) * 0.55;
+        if (sy <= ty) {
+          return `M${sx},${sy}L${coupleMidX},${sy}L${coupleMidX},${barY}L${tx},${barY}L${tx},${ty}`;
+        }
+        return `M${sx},${sy}L${sx},${barY}L${coupleMidX},${barY}L${coupleMidX},${ty}L${tx},${ty}`;
       }
-      const midY = Math.min(sy, ty) - 18;
-      return `M${sx},${sy}C${sx},${midY} ${tx},${midY} ${tx},${ty}`;
+      return layeredSiblingPath(src, tgt, data.nodes, data.links);
     }
     // ASSO: fan lanes when focused so stacked chords stay separable / clickable
     const laneCount = d._focusLaneCount || 0;
@@ -5182,7 +5482,7 @@ function createGraph(data) {
     .append("path")
     .attr("class", (d) => `link link-${d.type || "association"}`)
     .attr("fill", "none")
-    .attr("stroke", (d) => (d.type === "family" ? "#b4534a" : "#8a96a3"))
+    .attr("stroke", (d) => linkStrokeColor(d.type))
     .attr("stroke-width", (d) =>
       d.type === "family" ? (d.relation === "Spouse" ? 2.15 : 1.55) : 1.25
     )
@@ -5332,7 +5632,7 @@ function createGraph(data) {
   node
     .append("circle")
     .attr("r", isLayeredLayout(layoutMode) ? 11 : 9)
-    .attr("fill", (d) => (d.sex === "M" ? "#2563eb" : "#db2777"))
+    .attr("fill", (d) => nodeSexFill(d.sex))
     .attr("stroke", "var(--node-stroke)")
     .attr("stroke-width", isLayeredLayout(layoutMode) ? 2.4 : 2);
 
@@ -5638,7 +5938,7 @@ function createGraph(data) {
       redrawGraphGeometry();
       return;
     }
-    if (chapterView) {
+    if (chapterView && !isLayeredLayout(layoutMode)) {
       data.nodes.forEach((d) => {
         d.x = Math.max(28, Math.min(width - 28, d.x));
         d.y = Math.max(48, Math.min(height - 48, d.y));
@@ -8822,7 +9122,7 @@ function clearGraphSelection() {
     d3.selectAll(".node circle")
       .transition()
       .duration(220)
-      .attr("fill", (d) => (d.sex === "M" ? "#2563eb" : "#db2777"));
+      .attr("fill", (d) => nodeSexFill(d.sex));
     if (activeNarrativeCast?.size && isNarrativeFriseOpen()) {
       emphasizeNarrativeCast(activeNarrativeCast, { duration: 220 });
     } else {
@@ -10312,7 +10612,7 @@ document.addEventListener("DOMContentLoaded", function () {
   /**
    * Turn a site-root path (`/ged/...`) into a URL relative to this page.
    * Needed on GitHub Pages where the app lives under
-   * `/gedcom_character_map_graphs/public/` — a leading `/` would hit the
+   * `/xray-companion/public/` — a leading `/` would hit the
    * domain root and 404.
    */
   function resolveAppUrl(pathFromSiteRoot) {
@@ -10541,12 +10841,18 @@ document.addEventListener("DOMContentLoaded", function () {
   function applyKoreaderModeChrome() {
     if (!isKoreaderMode()) return;
     document.body.classList.add("koreader-mode");
+    const live = wantsLiveCompanion();
+    document.body.classList.toggle("live-companion-mode", live);
     const emptyTitle = document.querySelector("#emptyState h2");
     const emptyBody = document.querySelector("#emptyState p");
-    if (emptyTitle) emptyTitle.textContent = window.t("koreaderEmptyTitle");
-    if (emptyBody) emptyBody.textContent = window.t("koreaderEmptyBody");
+    if (emptyTitle) emptyTitle.textContent = window.t(live ? "liveLoadTitle" : "koreaderEmptyTitle");
+    if (emptyBody) emptyBody.textContent = window.t(live ? "liveEmptyBody" : "koreaderEmptyBody");
     const helpLibrary = document.querySelector("[data-i18n='helpLibraryBody']");
     if (helpLibrary) helpLibrary.textContent = window.t("helpLibraryBodyKoreader");
+    if (live) {
+      setKoreaderPanelOpen(false);
+      setLibraryStatus("");
+    }
   }
 
   async function initLibrary() {
@@ -10557,7 +10863,7 @@ document.addEventListener("DOMContentLoaded", function () {
       window.__libraryBooks = [];
       const list = document.getElementById("bookList");
       if (list) list.innerHTML = "";
-      setLibraryStatus(window.t("koreaderLibraryHint"));
+      setLibraryStatus(wantsLiveCompanion() ? "" : window.t("koreaderLibraryHint"));
       return;
     }
 
@@ -10625,7 +10931,7 @@ document.addEventListener("DOMContentLoaded", function () {
     syncMapLayoutToggle();
     if (isKoreaderMode()) {
       applyKoreaderModeChrome();
-      setLibraryStatus(window.t("koreaderLibraryHint"));
+      if (!wantsLiveCompanion()) setLibraryStatus(window.t("koreaderLibraryHint"));
     } else if (window.__libraryBooks) {
       renderLibrary(window.__libraryBooks);
     } else if (window.__catalogBooks) {
@@ -10638,6 +10944,7 @@ document.addEventListener("DOMContentLoaded", function () {
     if (window.__nowPlaying) setGraphChrome(window.__nowPlaying);
     if (typeof refreshPlaceBar === "function") refreshPlaceBar();
     if (window.__liveState) setLiveCompanionBanner(window.__liveState);
+    if (typeof refreshLiveLoadOverlay === "function") refreshLiveLoadOverlay();
     if (typeof refreshKoreaderPanelI18n === "function") refreshKoreaderPanelI18n();
     if (currentNarrative) {
       updateNarrativePanelUI();
@@ -11259,6 +11566,7 @@ document.addEventListener("DOMContentLoaded", function () {
   function setKoreaderPanelOpen(open) {
     const panel = document.getElementById("koreaderPanel");
     if (!panel) return;
+    if (open && wantsLiveCompanion()) open = false;
     panel.hidden = !open;
     if (open) setLibraryCollapsed(false);
   }
@@ -11479,8 +11787,10 @@ document.addEventListener("DOMContentLoaded", function () {
     applyPlaceChromeMode();
     if (isKoreaderMode()) {
       applyKoreaderModeChrome();
-      setKoreaderPanelOpen(true);
-      refreshKoreaderFiles();
+      if (!wantsLiveCompanion()) {
+        setKoreaderPanelOpen(true);
+        refreshKoreaderFiles();
+      }
     }
     startLiveCompanion();
   }
@@ -11493,6 +11803,97 @@ document.addEventListener("DOMContentLoaded", function () {
   let lastLiveChapterKey = "";
   let lastLiveGedText = "";
   let lastLiveSidecarText = "";
+  let liveGraphReady = false;
+  let liveLoadView = null;
+
+  function refreshLiveLoadOverlay() {
+    setLiveLoadOverlay(liveLoadView);
+  }
+
+  function setLiveLoadOverlay(view) {
+    liveLoadView = view && view.visible ? view : null;
+    const root = document.getElementById("liveLoad");
+    if (!root) return;
+    if (!liveLoadView) {
+      root.hidden = true;
+      root.classList.remove("is-indeterminate", "is-error");
+      return;
+    }
+    const ratio = Math.max(0, Math.min(1, Number(liveLoadView.ratio) || 0));
+    const pct = Math.round(ratio * 100);
+    root.hidden = false;
+    root.classList.toggle("is-indeterminate", Boolean(liveLoadView.indeterminate));
+    root.classList.toggle("is-error", Boolean(liveLoadView.error));
+    const title = document.getElementById("liveLoadTitle");
+    const step = document.getElementById("liveLoadStep");
+    const bar = document.getElementById("liveLoadBar");
+    const pctEl = document.getElementById("liveLoadPct");
+    if (title) title.textContent = window.t("liveLoadTitle");
+    if (step) {
+      step.textContent = liveLoadView.error
+        ? window.t("liveLoadError", { error: liveLoadView.error })
+        : window.t(liveLoadView.step || "liveLoadState");
+    }
+    if (bar) bar.style.width = liveLoadView.indeterminate ? "" : `${pct}%`;
+    if (pctEl) {
+      pctEl.textContent = liveLoadView.indeterminate
+        ? ""
+        : window.t("liveLoadProgress", { pct });
+    }
+    root.setAttribute("aria-valuemin", "0");
+    root.setAttribute("aria-valuemax", "100");
+    root.setAttribute("aria-valuenow", String(pct));
+  }
+
+  function yieldToPaint() {
+    return new Promise((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(resolve));
+    });
+  }
+
+  async function readResponseText(res, onRatio) {
+    const total = Number(res.headers.get("content-length") || 0);
+    const encoding = String(res.headers.get("content-encoding") || "").trim();
+    if (!res.body || !total || encoding) {
+      const text = await res.text();
+      onRatio?.(1);
+      return text;
+    }
+    const reader = res.body.getReader();
+    const chunks = [];
+    let received = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      received += value.byteLength;
+      onRatio?.(Math.min(1, received / total));
+    }
+    const bytes = new Uint8Array(received);
+    let offset = 0;
+    chunks.forEach((chunk) => {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    });
+    onRatio?.(1);
+    return new TextDecoder("utf-8").decode(bytes);
+  }
+
+  async function fetchLiveFileText(token, state, name, onRatio) {
+    const res = await fetch(liveFileUrl(token, state, name), { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return readResponseText(res, onRatio);
+  }
+
+  function showLiveLoad(step, ratio, extra = {}) {
+    setLiveLoadOverlay({
+      visible: true,
+      step,
+      ratio,
+      indeterminate: Boolean(extra.indeterminate),
+      error: extra.error || "",
+    });
+  }
 
   function liveChapterKey(state) {
     return `${state?.book_index || 0}:${state?.chapter_index || 0}`;
@@ -11527,6 +11928,7 @@ document.addEventListener("DOMContentLoaded", function () {
     }
     if (livePullInFlight) return livePullInFlight;
     livePullInFlight = (async () => {
+      if (!liveGraphReady || force) showLiveLoad("liveLoadState", 0.04, { indeterminate: true });
       const res = await fetch(
         `/api/live/state?token=${encodeURIComponent(token)}&_=${Date.now()}`,
         { cache: "no-store" }
@@ -11536,6 +11938,7 @@ document.addEventListener("DOMContentLoaded", function () {
       const state = data.state;
       if (!state) {
         setLiveCompanionBanner({ series_name: window.t("liveWaiting") });
+        if (!liveGraphReady) showLiveLoad("liveWaiting", 0, { indeterminate: true });
         return false;
       }
       window.__liveState = state;
@@ -11552,20 +11955,29 @@ document.addEventListener("DOMContentLoaded", function () {
         liveChapterLoading = true;
         setLiveCompanionBanner(state);
         liveRevision = state.revision || liveRevision;
-        const gedRes = await fetch(liveFileUrl(token, state, state.ged), {
-          cache: "no-store",
+        const hasSidecar = Boolean(state.sidecar);
+        const gedStart = 0.08;
+        const gedEnd = hasSidecar ? 0.5 : 0.86;
+        showLiveLoad("liveLoadGed", gedStart);
+        const ged = await fetchLiveFileText(token, state, state.ged, (ratio) => {
+          showLiveLoad("liveLoadGed", gedStart + (gedEnd - gedStart) * ratio);
         });
-        if (!gedRes.ok) throw new Error(`HTTP ${gedRes.status}`);
-        const ged = await gedRes.text();
         let sidecar = null;
         let sidecarText = "";
-        if (state.sidecar) {
+        if (hasSidecar) {
+          const sideStart = 0.5;
+          const sideEnd = 0.86;
+          showLiveLoad("liveLoadSidecar", sideStart);
           const sideRes = await fetch(liveFileUrl(token, state, state.sidecar), {
             cache: "no-store",
           });
           if (sideRes.ok) {
-            sidecarText = await sideRes.text();
+            sidecarText = await readResponseText(sideRes, (ratio) => {
+              showLiveLoad("liveLoadSidecar", sideStart + (sideEnd - sideStart) * ratio);
+            });
             sidecar = normalizeSidecarPayload(JSON.parse(sidecarText));
+          } else {
+            showLiveLoad("liveLoadSidecar", sideEnd);
           }
         }
         if (!force && ged === lastLiveGedText && sidecarText === lastLiveSidecarText) {
@@ -11574,11 +11986,15 @@ document.addEventListener("DOMContentLoaded", function () {
           liveChapterLoading = Boolean(state.snapshot_pending);
           setLiveCompanionBanner(state);
           lastLiveChapterKey = chapterKey;
+          liveGraphReady = true;
+          setLiveLoadOverlay(null);
           return true;
         }
         lastLiveGedText = ged;
         lastLiveSidecarText = sidecarText;
         pendingSidecar = sidecar;
+        showLiveLoad("liveLoadApply", 0.92);
+        await yieldToPaint();
         applyImportedGedcom(ged, {
           fileName: state.ged,
           sidecar,
@@ -11592,7 +12008,11 @@ document.addEventListener("DOMContentLoaded", function () {
         else applyLiveReadingPosition(state);
         liveChapterLoading = Boolean(state.snapshot_pending);
         setLiveCompanionBanner(state);
+        liveGraphReady = true;
+        showLiveLoad("liveLoadApply", 1);
+        setLiveLoadOverlay(null);
       } else {
+        if (!liveGraphReady) setLiveLoadOverlay(null);
         const stamp = [
           state.book_index || 0,
           state.chapter_index || 0,
@@ -11635,6 +12055,8 @@ document.addEventListener("DOMContentLoaded", function () {
       await pullLiveCompanion({ force: true });
     } catch (error) {
       setLiveCompanionBanner({ series_name: error.message });
+      if (liveGraphReady) setLiveLoadOverlay(null);
+      else showLiveLoad("liveLoadState", 0, { error: error.message });
     } finally {
       if (button) {
         button.disabled = false;
@@ -11651,11 +12073,17 @@ document.addEventListener("DOMContentLoaded", function () {
     });
     if (!token || params.get("live") !== "1") return;
     setLiveCompanionBanner({ series_name: window.t("liveWaiting") });
+    showLiveLoad("liveLoadState", 0, { indeterminate: true });
     const tick = async () => {
       try {
         await pullLiveCompanion();
       } catch (error) {
         setLiveCompanionBanner({ series_name: error.message });
+        if (!liveGraphReady) {
+          showLiveLoad("liveLoadState", 0, { error: error.message });
+        } else {
+          setLiveLoadOverlay(null);
+        }
       }
     };
     await tick();

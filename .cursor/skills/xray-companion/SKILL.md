@@ -1,5 +1,5 @@
 ---
-name: character-map-site
+name: xray-companion
 description: >-
   Développe et maintient l’app de cartographie de personnages GEDCOM (Express,
   D3, i18n, bibliothèque, layouts, fiche, frise narrative, survol/focus).
@@ -8,7 +8,7 @@ description: >-
   rédiger le contenu littéraire des .ged (voir ged-chapter-author).
 ---
 
-# Développeur site — character map
+# Développeur site — xray-companion
 
 Tu es le **développeur produit** de ce dépôt : architecture, graphe D3, UX. Le contenu des livres (`.ged` / catalogue narratif) relève du skill `ged-chapter-author`.
 

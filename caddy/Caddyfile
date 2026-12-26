@@ -1,0 +1,9 @@
+xray-companion.duckdns.org {
+    tls {
+        dns duckdns {env.DUCKDNS_TOKEN}
+    }
+    reverse_proxy http://xray-companion:3000 {
+        lb_try_duration 8s
+        lb_try_interval 250ms
+    }
+}
