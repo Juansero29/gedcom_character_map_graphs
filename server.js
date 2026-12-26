@@ -126,6 +126,12 @@ app.post("/api/live/sync", (req, res) => {
       revision: Number(previous.revision || 0),
       position_updated_at: new Date().toISOString(),
       updated_at: previous.updated_at || new Date().toISOString(),
+      snapshot_pending:
+        Boolean(body.snapshot_pending) ||
+        Number(body.book_index || previous.book_index || 0) !==
+          Number(previous.book_index || 0) ||
+        Number(body.chapter_index || previous.chapter_index || 0) !==
+          Number(previous.chapter_index || 0),
     };
     fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(state, null, 2));
     fs.writeFileSync(path.join(DATA_DIR, "live", "latest.json"), JSON.stringify(state));
@@ -135,11 +141,15 @@ app.post("/api/live/sync", (req, res) => {
   if (!body.ged || typeof body.ged !== "string") {
     return res.status(400).json({ error: "missing_ged" });
   }
-  fs.writeFileSync(gedPath, body.ged);
-  fs.writeFileSync(
-    path.join(dir, sideName),
-    JSON.stringify(body.sidecar || {}, null, 2)
-  );
+  const sidePath = path.join(dir, sideName);
+  const nextSide = JSON.stringify(body.sidecar || {}, null, 2);
+  const previousGed = fs.existsSync(gedPath) ? fs.readFileSync(gedPath, "utf8") : null;
+  const previousSide = fs.existsSync(sidePath) ? fs.readFileSync(sidePath, "utf8") : null;
+  const unchanged = previousGed === body.ged && previousSide === nextSide;
+  if (!unchanged) {
+    fs.writeFileSync(gedPath, body.ged);
+    fs.writeFileSync(sidePath, nextSide);
+  }
   const state = {
     format: "xray-character-map-bundle",
     series_slug: slug,
@@ -156,9 +166,14 @@ app.post("/api/live/sync", (req, res) => {
     book_title: body.book_title || "",
     ged: gedName,
     sidecar: sideName,
-    revision: Number(previous.revision || 0) + 1,
-    updated_at: new Date().toISOString(),
+    revision: unchanged
+      ? Number(previous.revision || 0)
+      : Number(previous.revision || 0) + 1,
+    updated_at: unchanged
+      ? previous.updated_at || new Date().toISOString()
+      : new Date().toISOString(),
     position_updated_at: new Date().toISOString(),
+    snapshot_pending: false,
   };
   fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(state, null, 2));
   fs.writeFileSync(path.join(DATA_DIR, "live", "latest.json"), JSON.stringify(state));
@@ -394,7 +409,35 @@ app.get("/api/koreader/file", async (req, res) => {
   }
 });
 
-app.use(express.static("public"));
+function appAssetVersion() {
+  const root = path.join(__dirname, "public");
+  const names = ["index.html", "graph.js", "i18n.js", "styles.css", "places-map.js"];
+  const hash = require("crypto").createHash("sha1");
+  names.forEach((name) => {
+    try {
+      const stat = fs.statSync(path.join(root, name));
+      hash.update(`${name}:${stat.mtimeMs}:${stat.size}\n`);
+    } catch (_) {
+      hash.update(`${name}:missing\n`);
+    }
+  });
+  return hash.digest("hex").slice(0, 16);
+}
+
+app.get("/api/app/version", (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ version: appAssetVersion() });
+});
+
+app.use(
+  express.static("public", {
+    setHeaders(res, filePath) {
+      if (/\.(?:html|js|css|webmanifest)$/i.test(filePath)) {
+        res.setHeader("Cache-Control", "no-cache");
+      }
+    },
+  })
+);
 
 app.listen(PORT, "0.0.0.0", () => {
   const os = require("os");
@@ -407,9 +450,9 @@ app.listen(PORT, "0.0.0.0", () => {
   }
   console.log(`Server running on http://localhost:${PORT}`);
   console.log(`KOReader import: http://localhost:${PORT}/?source=koreader`);
-  console.log(`Live companion token: ${companionConfig.token}`);
-  console.log(`Live companion: http://localhost:${PORT}/?source=koreader&token=${companionConfig.token}&live=1`);
+  console.log(`Live companion token: loaded (${companionConfig.token ? "set" : "missing"}, hidden)`);
+  console.log(`Live companion: http://localhost:${PORT}/?source=koreader&live=1`);
   lan.forEach((ip) => {
-    console.log(`LAN (phone/other devices): http://${ip}:${PORT}/?source=koreader&token=${companionConfig.token}&live=1`);
+    console.log(`LAN (phone/other devices): http://${ip}:${PORT}/?source=koreader&live=1`);
   });
 });

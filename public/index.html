@@ -23,7 +23,7 @@
       href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css"
     />
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-    <link rel="stylesheet" href="styles.css?v=20261225ah" />
+    <link rel="stylesheet" href="styles.css?v=20261227n" />
     <script>
       (function () {
         try {
@@ -362,16 +362,6 @@
                     <i class="fa-solid fa-circle-nodes"></i>
                     <span data-i18n="layoutForce">Free</span>
                   </button>
-                  <button
-                    type="button"
-                    class="layout-btn"
-                    data-layout="map"
-                    data-i18n-title="layoutMapHint"
-                    title="Real places on a map"
-                  >
-                    <i class="fa-solid fa-map-location-dot"></i>
-                    <span data-i18n="layoutMap">Map</span>
-                  </button>
                 </div>
               </fieldset>
 
@@ -414,9 +404,30 @@
 
         <div id="mainLayout">
           <div id="graphContainer">
+            <button
+              type="button"
+              id="appUpdateBtn"
+              class="app-update-btn"
+              hidden
+              data-i18n="appUpdate"
+            >
+              Nouvelle version : mettre à jour
+            </button>
             <div id="placesMap" class="places-map" hidden></div>
             <p id="placesMapStatus" class="places-map-status" hidden></p>
             <div class="stage-topbar">
+              <button
+                type="button"
+                id="mapLayoutToggle"
+                class="place-chrome-toggle"
+                aria-pressed="false"
+                data-i18n-aria="mapToggle"
+                data-i18n-title="mapToggleHint"
+                aria-label="Map"
+                title="Show the places map"
+              >
+                <i class="fa-solid fa-map-location-dot" aria-hidden="true"></i>
+              </button>
               <button
                 type="button"
                 id="placeChromeToggle"
@@ -427,6 +438,17 @@
                 title="Show reading position"
               >
                 <i class="fa-solid fa-book-open" aria-hidden="true"></i>
+              </button>
+              <button
+                type="button"
+                id="liveRefresh"
+                class="place-chrome-toggle live-refresh"
+                data-i18n-aria="liveRefresh"
+                data-i18n-title="liveRefresh"
+                aria-label="Refresh KOReader data"
+                title="Refresh KOReader data"
+              >
+                <i class="fa-solid fa-rotate" aria-hidden="true"></i>
               </button>
               <div class="filters-anchor">
                 <button
@@ -994,8 +1016,42 @@
 
     <script src="https://d3js.org/d3.v6.min.js"></script>
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-    <script src="i18n.js?v=20261225o"></script>
-    <script src="places-map.js?v=20261225h"></script>
-    <script src="graph.js?v=20261225al"></script>
+    <script src="i18n.js?v=20261227o"></script>
+    <script src="places-map.js?v=20261226b"></script>
+    <script src="graph.js?v=20261227q"></script>
+    <script>
+      (function () {
+        var loadedVersion = null;
+        var button = document.getElementById("appUpdateBtn");
+        function showUpdate() {
+          if (!button) return;
+          button.hidden = false;
+        }
+        async function checkVersion() {
+          try {
+            var res = await fetch("/api/app/version?_=" + Date.now(), {
+              cache: "no-store",
+            });
+            if (!res.ok) return;
+            var data = await res.json();
+            if (!data || !data.version) return;
+            if (!loadedVersion) loadedVersion = data.version;
+            else if (data.version !== loadedVersion) showUpdate();
+          } catch (err) {}
+        }
+        if (button) {
+          button.addEventListener("click", function () {
+            var url = new URL(window.location.href);
+            url.searchParams.set("_r", String(Date.now()));
+            window.location.replace(url.toString());
+          });
+        }
+        checkVersion();
+        setInterval(checkVersion, 15000);
+        document.addEventListener("visibilitychange", function () {
+          if (!document.hidden) checkVersion();
+        });
+      })();
+    </script>
   </body>
 </html>

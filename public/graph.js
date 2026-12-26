@@ -264,7 +264,7 @@ function ageAtNarrative(person, atDate) {
   const ageAtDeath = ageAtDeathOf(person);
   const wouldBeAge = wouldBeAgeAt(person, atDate);
 
-  if (deathDate && deathDate < atDate) {
+  if (deathKnownOnGraph(person) && deathDate && deathDate < atDate) {
     return {
       kind: "dead",
       deathDate,
@@ -274,8 +274,8 @@ function ageAtNarrative(person, atDate) {
     };
   }
 
-  // Marked deceased but undated — still flag as dead at narrative time
-  if (person.death?.status && !deathDate) {
+  // Undated death, once the following chapter has started.
+  if (deathKnownOnGraph(person) && person.death?.status && !deathDate) {
     return {
       kind: "dead",
       deathDate: null,
@@ -456,6 +456,41 @@ function narrativeBounds(narrative) {
   const end = new Date(narrative.end);
   if (Number.isNaN(+start) || Number.isNaN(+end) || end < start) return null;
   return { start, end, spanMs: Math.max(+end - +start, 1) };
+}
+
+/** Death mark appears from the chapter after the death, never during it. */
+function deathKnownOnGraph(person) {
+  if (!person?.death?.status) return false;
+  const bounds = currentNarrative ? narrativeBounds(currentNarrative) : null;
+  const parts = person.death?.date ? parseGedDateParts(person.death.date) : null;
+  if (bounds && parts?.year) {
+    const deathStart = gedPartsToDate(parts);
+    const deathEnd = gedPartsToDate(parts, { endOfRange: true });
+    if (!deathStart || !deathEnd) return false;
+    // A date without a time covers the whole day, so a death stays unmarked
+    // for every chapter that still falls on that day.
+    const dayStart = new Date(deathStart);
+    dayStart.setHours(0, 0, 0, 0);
+    const dayEnd = new Date(deathEnd);
+    dayEnd.setHours(23, 59, 59, 999);
+    if (dayEnd >= bounds.start && dayStart <= bounds.end) return false;
+    return dayEnd < bounds.start;
+  }
+  if (bounds && !parts?.year) {
+    const book = Number(window.__nowPlaying?.bookIndex || 0);
+    const chapter = Number(window.__nowPlaying?.chapterIndex || 0);
+    const gate = person.visibleFrom;
+    if (
+      gate &&
+      book &&
+      chapter &&
+      Number(gate.book_index) === book &&
+      Number(gate.chapter_index) === chapter
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function sortedNarrativeMoments(narrative) {
@@ -671,6 +706,13 @@ function nodeSecondaryLabel(d) {
     const ageInfo = ageAtNarrative(d, currentNarrativeTime);
     const ageText = formatAgeShort(ageInfo, t);
     if (ageText) return ageText;
+    if (d.birthYear != null && ageInfo?.kind !== "dead" && ageInfo?.kind !== "unborn") {
+      const years = currentNarrativeTime.getFullYear() - Math.round(d.birthYear);
+      if (years >= 0 && years < 130) {
+        const mark = d.birthYearInferred ? "~" : "";
+        return `${mark}${t("yearsShort", { age: years })}`;
+      }
+    }
   }
   if (d.birthYear == null) return "";
   const mark = d.birthYearInferred ? "~" : "";
@@ -688,6 +730,7 @@ function refreshNodeAgeLabels() {
   };
   d3.selectAll(".node").classed("is-dead-at-time", markDead);
   d3.selectAll(".node-label-root").classed("is-dead-at-time", markDead);
+  d3.selectAll(".cross").text((d) => (deathKnownOnGraph(d) ? "✝" : ""));
   resizeNodeLabelBackground(d3.selectAll(".node-label-group"));
 }
 
@@ -937,7 +980,8 @@ function narrativePersonKeys(node, tokenCounts) {
     const first = foldNarrativeMatch(parts[0]);
     if (first.length >= 4 && tokenCounts.get(first) === 1) add(parts[0]);
     const last = foldNarrativeMatch(parts[parts.length - 1]);
-    if (last.length >= 4 && tokenCounts.get(last) === 1) add(parts[parts.length - 1]);
+    const particleName = /\b(de|du|des|d')\b/i.test(String(node?.name || ""));
+    if (!particleName && last.length >= 4 && tokenCounts.get(last) === 1) add(parts[parts.length - 1]);
   }
   const royal = String(node?.name || "").match(/^(\S+\s+[IVXLCDM]+)\b/);
   if (royal) add(royal[1]);
@@ -969,14 +1013,19 @@ function narrativeLexicon() {
       });
   });
   const entries = [];
-  roster.forEach((node) => {
-    narrativePersonKeys(node, tokenCounts).forEach((key) => {
-      entries.push({ key, kind: "person", id: node.id });
-    });
-  });
+  const placeKeys = new Set();
   (window.PlacesMap?.places?.() || []).forEach((place) => {
     narrativePlaceKeys(place).forEach((key) => {
+      placeKeys.add(key);
       entries.push({ key, kind: "place", id: place.name });
+    });
+  });
+  roster.forEach((node) => {
+    const fullName = foldNarrativeMatch(node?.name).replace(/\s+/g, " ").trim();
+    narrativePersonKeys(node, tokenCounts).forEach((key) => {
+      // A surname such as "France" must not steal a place name mentioned in a sheet.
+      if (placeKeys.has(key) && key !== fullName) return;
+      entries.push({ key, kind: "person", id: node.id });
     });
   });
   entries.sort((a, b) => b.key.length - a.key.length || a.kind.localeCompare(b.kind));
@@ -991,11 +1040,13 @@ function linkNarrativePlace(location) {
   )}">${escapeHtmlGlobal(location)}</button>`;
 }
 
-function linkifyNarrativeText(text) {
+function linkifyNarrativeText(text, excludePersonId) {
   const source = String(text || "");
   if (!source) return "";
   const { folded, indexMap } = narrativeFoldMap(source);
-  const entries = narrativeLexicon();
+  const entries = narrativeLexicon().filter(
+    (entry) => !(excludePersonId && entry.kind === "person" && entry.id === excludePersonId)
+  );
   const hits = [];
   entries.forEach((entry) => {
     let from = 0;
@@ -1119,6 +1170,12 @@ function endFriezePreview() {
 function pinFriezeEntity(kind, id) {
   beginFriezePreview(kind, id);
   if (friezePreview) friezePreview.pinned = true;
+  if (kind === "person") {
+    const node =
+      (allNodes || []).find((item) => item.id === id) ||
+      narrativeRoster().find((item) => item.id === id);
+    scheduleCenterGraphOnNode(node);
+  }
 }
 
 function friezeEntityFromEvent(event) {
@@ -1436,7 +1493,41 @@ function setLayoutMode(mode) {
   document.querySelectorAll("[data-layout]").forEach((btn) => {
     btn.classList.toggle("is-active", btn.dataset.layout === currentLayoutMode);
   });
+  syncMapLayoutToggle();
   return currentLayoutMode;
+}
+
+function syncMapLayoutToggle() {
+  const btn = document.getElementById("mapLayoutToggle");
+  if (!btn) return;
+  const onMap = getLayoutMode() === "map";
+  const hint = window.t ? window.t(onMap ? "mapToggleGraphHint" : "mapToggleHint") : "";
+  btn.classList.toggle("is-active", onMap);
+  btn.setAttribute("aria-pressed", onMap ? "true" : "false");
+  if (hint) {
+    btn.setAttribute("title", hint);
+    btn.setAttribute("aria-label", window.t("mapToggle"));
+  }
+}
+
+let overlayFrontZ = 80;
+
+function hideHoverTooltips() {
+  d3.selectAll("body > .tooltip, .tooltip, .link-tooltip").style("display", "none");
+}
+
+function bringOverlayToFront(root) {
+  if (!root) return;
+  overlayFrontZ += 1;
+  root.classList.add("is-overlay-front");
+  root.style.zIndex = String(overlayFrontZ);
+  hideHoverTooltips();
+}
+
+function clearOverlayFront(root) {
+  if (!root) return;
+  root.classList.remove("is-overlay-front");
+  root.style.zIndex = "";
 }
 
 function getHorizontalSpread() {
@@ -1736,6 +1827,8 @@ function isLinkInDepth(
   // Blood-default: hide ASSO until filter says otherwise or a node is focused
   if (!isAssocVisible(link)) return false;
   if (graphFilters.linkKind === "other" && link.type === "family") return false;
+  // Chapter view shows every known relation among the chapter cast.
+  if (readingScopeValue(graphFilters.scope) === "chapter") return true;
 
   if (mode === "all") {
     if (link.type === "family") return true;
@@ -1884,30 +1977,12 @@ function setDepthToDirectNeighbors() {
 }
 
 /**
- * Click beats filters: always dismiss the filters popover; if any graph filter
- * was active, clear it, force direct-neighborhood depth, and rebuild.
+ * Node and link clicks close the filters popover and keep the saved filters.
  * @returns {boolean} true if a rebuild is required
  */
 function prioritizeClickOverFilters() {
-  // Node/link clicks stopPropagation, so the outside-click closer never runs —
-  // always hide the filters UI explicitly.
   setFiltersPopoverOpen(false);
-
-  const hadFilters = hasActiveGraphFilters();
-  if (!hadFilters) {
-    if (currentLinkDepth < 1 && graphDiameter > 0) {
-      setDepthToDirectNeighbors();
-      applyLinkDepthVisibility();
-    }
-    return false;
-  }
-  clearGraphFiltersState();
-  setDepthToDirectNeighbors();
-  if (typeof window.reapplyReadingScope === "function") {
-    window.reapplyReadingScope();
-    return false;
-  }
-  return true;
+  return false;
 }
 
 function syncFiltersBadge() {
@@ -1927,7 +2002,7 @@ function isPersonDeceasedForFilter(person) {
     if (age?.kind === "dead") return true;
     if (age?.kind === "alive" || age?.kind === "unborn") return false;
   }
-  return Boolean(person.death?.status);
+  return deathKnownOnGraph(person);
 }
 
 function nodeMatchesGraphFilters(node) {
@@ -2004,6 +2079,118 @@ function zoomGraphBy(factor) {
     .duration(220)
     .ease(d3.easeCubicOut)
     .call(graphZoom.scaleBy, factor);
+}
+
+/** Visible graph/map area above the chapter frieze, below the reading chrome. */
+function visibleStageFrame() {
+  const container = document.getElementById("graphContainer");
+  if (!container) return null;
+  const box = container.getBoundingClientRect();
+  let top = box.top;
+  let bottom = box.bottom;
+  const chrome = [
+    container.querySelector(".place-bar:not(.is-hidden)"),
+    container.querySelector(".stage-topbar"),
+  ];
+  chrome.forEach((el) => {
+    if (!el || el.hidden) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.height < 2 || rect.bottom <= box.top || rect.top >= box.bottom) return;
+    top = Math.max(top, rect.bottom + 8);
+  });
+  const panel = document.getElementById("narrativePanel");
+  if (panel && !panel.classList.contains("is-hidden")) {
+    const face = panel.classList.contains("is-collapsed")
+      ? panel
+      : document.getElementById("narrativeBody") || panel;
+    const rect = face.getBoundingClientRect();
+    if (rect.height > 2) bottom = Math.min(bottom, rect.top - 8);
+  }
+  if (bottom - top < 80) {
+    top = box.top;
+    bottom = box.bottom;
+  }
+  return {
+    box,
+    top,
+    bottom,
+    centerX: box.left + box.width / 2,
+    centerY: (top + bottom) / 2,
+  };
+}
+
+function liveGraphNode(nodeOrId) {
+  const id = typeof nodeOrId === "string" ? nodeOrId : nodeOrId?.id;
+  if (!id) return null;
+  const rendered = [...document.querySelectorAll("#graphContainer .node")]
+    .map((el) => el.__data__)
+    .find((item) => item && item.id === id);
+  if (rendered && Number.isFinite(rendered.x) && Number.isFinite(rendered.y)) return rendered;
+  const stored = (allNodes || []).find((item) => item.id === id);
+  if (stored && Number.isFinite(stored.x) && Number.isFinite(stored.y)) return stored;
+  if (nodeOrId && typeof nodeOrId === "object" && Number.isFinite(nodeOrId.x) && Number.isFinite(nodeOrId.y)) {
+    return nodeOrId;
+  }
+  return null;
+}
+
+function renderedNodeCircle(id) {
+  const group = [...document.querySelectorAll("#graphContainer .node")].find(
+    (el) => el.__data__?.id === id
+  );
+  return group?.querySelector("circle") || null;
+}
+
+/** Pan the current zoom so a frieze character sits in the visible area above the frieze. */
+function centerGraphOnNode(node) {
+  if (!graphZoom || !graphSvg || !node) return;
+  const live = liveGraphNode(node);
+  if (!live) return;
+  const svgNode = graphSvg.node();
+  const frame = visibleStageFrame();
+  if (!svgNode || !frame) return;
+  const rect = svgNode.getBoundingClientRect();
+  const transform = d3.zoomTransform(svgNode);
+  const circle = renderedNodeCircle(live.id);
+  const circleRect = circle?.getBoundingClientRect();
+  const screenX = circleRect
+    ? circleRect.left + circleRect.width / 2 - rect.left
+    : transform.applyX(live.x);
+  const screenY = circleRect
+    ? circleRect.top + circleRect.height / 2 - rect.top
+    : transform.applyY(live.y);
+  const targetX = frame.centerX - rect.left;
+  const targetY = frame.centerY - rect.top;
+  const dx = (targetX - screenX) / transform.k;
+  const dy = (targetY - screenY) / transform.k;
+  if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;
+  const next = transform.translate(dx, dy);
+  // Apply immediately so the character is centered on the click itself.
+  graphSvg.interrupt();
+  graphSvg.call(graphZoom.transform, next);
+}
+
+let centerGraphTimer = 0;
+let centerGraphFrame = 0;
+
+function scheduleCenterGraphOnNode(node) {
+  if (!node) return;
+  const id = node.id;
+  const run = () => {
+    centerGraphOnNode(liveGraphNode(id) || node);
+  };
+  run();
+  if (centerGraphFrame) cancelAnimationFrame(centerGraphFrame);
+  if (centerGraphTimer) clearTimeout(centerGraphTimer);
+  centerGraphFrame = requestAnimationFrame(() => {
+    centerGraphFrame = 0;
+    run();
+  });
+  // Focus can still move the node for a moment after the click.
+  centerGraphTimer = setTimeout(() => {
+    centerGraphTimer = 0;
+    run();
+  }, 460);
 }
 /** True while a focus fan-out has moved nodes off their home packing. */
 let focusFanActive = false;
@@ -2268,7 +2455,8 @@ function readFiltersFromDom() {
   );
   const linkKind =
     document.querySelector('input[name="filterLinkKind"]:checked')?.value ||
-    "all";
+    graphFilters.linkKind ||
+    "blood";
   graphFilters.linkKind =
     linkKind === "all" || linkKind === "other" ? linkKind : "blood";
   const scope =
@@ -2373,8 +2561,12 @@ function setFiltersPopoverOpen(open) {
   if (!pop || !toggle) return;
   pop.classList.toggle("is-hidden", !open);
   toggle.setAttribute("aria-expanded", open ? "true" : "false");
+  const topbar = document.querySelector(".stage-topbar");
   if (open) {
+    bringOverlayToFront(topbar);
     document.getElementById("searchBox")?.focus();
+  } else {
+    clearOverlayFront(topbar);
   }
 }
 
@@ -3221,7 +3413,7 @@ const linkTooltip = d3
   .style("padding", "10px")
   .style("pointer-events", "none")
   .style("display", "none")
-  .style("z-index", "9999");
+  .style("z-index", "50");
 
 function parseGedcom(data) {
   const lines = data.split("\n");
@@ -3232,9 +3424,11 @@ function parseGedcom(data) {
   let currentIndividual = null;
   let currentFamily = null;
   let currentNote = null;
+  let currentPair = null;
   let currentField = null;
   let currentContext = null;
   let currentEvent = null;
+  const pairLabels = [];
 
   function formatName(name) {
     return String(name || "")
@@ -3307,6 +3501,13 @@ function parseGedcom(data) {
         currentField = currentNote.text;
         currentIndividual = null;
         currentFamily = null;
+        currentPair = null;
+      } else if (tag.startsWith("@P") || value === "_PAIR") {
+        currentPair = { a: null, b: null, label: "" };
+        pairLabels.push(currentPair);
+        currentIndividual = null;
+        currentFamily = null;
+        currentNote = null;
       }
     } else {
       if (tag === "CONC" && currentField) {
@@ -3420,6 +3621,7 @@ function parseGedcom(data) {
               const assoc = currentIndividual.associations.at(-1);
               if (assoc) {
                 if (tag === "RELA") assoc.relation = value;
+                if (tag === "_LABL") assoc.label = value;
                 if (tag === "NOTE") assoc.notes.push(value);
                 if (tag === "QUOT") {
                   assoc.citations.push(value);
@@ -3525,6 +3727,10 @@ function parseGedcom(data) {
         }
       } else if (currentNote && level === "1" && tag === "NOTE") {
         currentNote.text.push(value);
+      } else if (currentPair && level === "1") {
+        if (tag === "FROM") currentPair.a = value;
+        else if (tag === "TO") currentPair.b = value;
+        else if (tag === "LABL" || tag === "_LABL") currentPair.label = value;
       }
     }
   });
@@ -3587,6 +3793,7 @@ function parseGedcom(data) {
         source: node.id,
         target: assoc.person,
         relation: assoc.relation,
+        label: assoc.label || "",
         type: "association",
         notes: assoc.notes || [],
         citations: assoc.citations || [],
@@ -3658,7 +3865,17 @@ function parseGedcom(data) {
     }
   });
 
-  return { nodes, links };
+  const bareGedId = (id) => String(id || "").replace(/@/g, "");
+  pairLabels.forEach((pair) => {
+    if (!pair?.label || !pair.a || !pair.b) return;
+    const key = [bareGedId(pair.a), bareGedId(pair.b)].sort().join("|");
+    links.forEach((link) => {
+      const ends = [bareGedId(link.source), bareGedId(link.target)].sort().join("|");
+      if (ends === key) link.pairLabel = pair.label;
+    });
+  });
+
+  return { nodes, links, pairLabels };
 }
 
 function getGraphSize() {
@@ -3671,6 +3888,798 @@ function getGraphSize() {
     };
   }
   return { width: window.innerWidth, height: window.innerHeight };
+}
+
+function graphCaptionY() {
+  const host = document.getElementById("graphContainer");
+  const hostTop = host ? host.getBoundingClientRect().top : 0;
+  let bottom = 8;
+  const consider = (el) => {
+    if (!el || el.classList.contains("is-hidden")) return;
+    const style = getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden") return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) return;
+    if (rect.bottom <= hostTop || rect.top >= hostTop + 120) return;
+    bottom = Math.max(bottom, rect.bottom - hostTop);
+  };
+  consider(document.getElementById("sidebarToggle"));
+  consider(document.getElementById("placeBar"));
+  return Math.max(22, Math.round(bottom + 16));
+}
+
+let chapterLinkShown = null;
+
+function chapterLinkLabelVisible(link) {
+  const pairLinks = link?._chapterPairLinks || [link];
+  return pairLinks.some((item) => {
+    if (!isLinkInDepth(item)) return false;
+    if (typeof chapterLinkShown === "function" && !chapterLinkShown(item)) return false;
+    return true;
+  });
+}
+
+function syncChapterLinkLabelVisibility() {
+  d3.selectAll("g.chapter-link-label").style("opacity", (d) =>
+    chapterLinkLabelVisible(d) ? 1 : 0
+  );
+}
+
+function chapterLinkLabelPoint(link, linkEndNode) {
+  if (link?._chapterLabelPoint) return link._chapterLabelPoint;
+  const src = linkEndNode(link.source);
+  const tgt = linkEndNode(link.target);
+  if (!src || !tgt || src.x == null || tgt.x == null) return { x: 0, y: 0 };
+  return {
+    x: (src.x + tgt.x) / 2,
+    y: (src.y + tgt.y) / 2,
+  };
+}
+
+function chapterBoxesOverlap(a, b, pad) {
+  const gap = pad || 0;
+  return !(
+    a.right + gap < b.left ||
+    a.left - gap > b.right ||
+    a.bottom + gap < b.top ||
+    a.top - gap > b.bottom
+  );
+}
+
+function chapterNodeObstacle(node) {
+  const half = estimateNodeLabelHalfWidth(node);
+  return {
+    left: (node.x ?? 0) - half - 2,
+    right: (node.x ?? 0) + half + 2,
+    top: (node.y ?? 0) - 16,
+    bottom: (node.y ?? 0) + 54,
+  };
+}
+
+function chapterLabelBox(point, width, height) {
+  return {
+    left: point.x - width / 2,
+    right: point.x + width / 2,
+    top: point.y - height / 2,
+    bottom: point.y + height / 2,
+  };
+}
+
+function chapterStraightLinkSample(link, linkEndNode, along) {
+  const src = linkEndNode(link.source);
+  const tgt = linkEndNode(link.target);
+  if (!src || !tgt || src.x == null || tgt.x == null) return null;
+  const dx = tgt.x - src.x;
+  const dy = tgt.y - src.y;
+  return {
+    x: src.x + dx * along,
+    y: src.y + dy * along,
+    tx: dx,
+    ty: dy,
+    len: Math.hypot(dx, dy) || 1,
+  };
+}
+
+// Keep each relation label on its drawn curve, then slide it only as far as
+// needed to clear nearby names and other labels.
+function placeChapterLinkLabels(labelSelection, nodes, linkEndNode, sampleLink, linkSamplers) {
+  if (!labelSelection) return;
+  const obstacles = (nodes || []).map(chapterNodeObstacle);
+  const foreignPaths = (linkSamplers || []).map((entry) => {
+    const points = [];
+    for (let step = 1; step <= 16; step += 1) {
+      const sample = entry.sample(step / 17);
+      if (sample) points.push(sample);
+    }
+    return { link: entry.link, points };
+  });
+  const nearForeignLink = (point, ownLink) => {
+    let best = Infinity;
+    foreignPaths.forEach((path) => {
+      if (path.link === ownLink) return;
+      path.points.forEach((sample) => {
+        const dist = Math.hypot(point.x - sample.x, point.y - sample.y);
+        if (dist < best) best = dist;
+      });
+    });
+    return best;
+  };
+  const placed = [];
+  const items = [];
+  const sampleAt = (link, along) =>
+    (typeof sampleLink === "function" && sampleLink(link, along)) ||
+    chapterStraightLinkSample(link, linkEndNode, along);
+  labelSelection.each(function (link) {
+    const text = d3.select(this).select("text.chapter-link-label-text").node();
+    let width = 72;
+    let height = 16;
+    try {
+      const box = text?.getBBox?.();
+      if (box && box.width > 0) {
+        width = box.width + 10;
+        height = box.height + 6;
+      }
+    } catch (_) {
+      /* getBBox can fail before the graph is painted */
+    }
+    const mid = sampleAt(link._chapterPathLink || link, link._chapterAlong ?? 0.5);
+    items.push({ link, width, height, length: mid?.len || 0 });
+  });
+  items.sort((a, b) => a.length - b.length || a.width - b.width);
+  items.forEach((item) => {
+    const pathLink = item.link._chapterPathLink || item.link;
+    const preferred = item.link._chapterAlong;
+    const mid = sampleAt(pathLink, preferred ?? 0.5);
+    if (!mid) {
+      item.link._chapterLabelPoint = { x: 0, y: 0 };
+      return;
+    }
+    // Long curves meet in the middle of the chapter grid. Prefer a point
+    // nearer one person, still sitting on that curve.
+    const anchors =
+      preferred != null
+        ? [preferred, Math.max(0.12, preferred - 0.06), Math.min(0.88, preferred + 0.06)]
+        : [0.5, 0.34, 0.66, 0.22, 0.78, 0.42, 0.58];
+    const candidates = [];
+    anchors.forEach((along, alongIndex) => {
+      const sample = sampleAt(pathLink, along);
+      if (!sample) return;
+      const tangent = Math.hypot(sample.tx, sample.ty) || 1;
+      const nx = -sample.ty / tangent;
+      const ny = sample.tx / tangent;
+      const offsets = item.link._chapterPreferAbove
+        ? [22, 36, 16, 48, -22]
+        : [0, 16, -16, 32, -32, 50, -50, 68, -68, 86, -86];
+      const above = ny <= 0 ? 1 : -1;
+      offsets.forEach((offset) => {
+        const point = item.link._chapterPreferAbove
+          ? {
+              x: sample.x + nx * above * Math.abs(offset),
+              y: sample.y + ny * above * Math.abs(offset),
+            }
+          : { x: sample.x + nx * offset, y: sample.y + ny * offset };
+        candidates.push({
+          x: point.x,
+          y: point.y,
+          alongIndex,
+          offset: Math.abs(offset),
+        });
+      });
+    });
+    const overlapArea = (a, b) => {
+      const gap = 5;
+      const width = Math.min(a.right, b.right) - Math.max(a.left, b.left) + gap;
+      const height = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) + gap;
+      return width > gap && height > gap ? width * height : 0;
+    };
+    let chosen = candidates[0] || { x: mid.x, y: mid.y };
+    let bestScore = Infinity;
+    candidates.forEach((candidate) => {
+      const box = chapterLabelBox(candidate, item.width, item.height);
+      let score = candidate.alongIndex * 0.08 + candidate.offset * 0.28;
+      obstacles.forEach((obstacle) => {
+        score += overlapArea(box, obstacle) * 8;
+      });
+      placed.forEach((other) => {
+        score += overlapArea(box, other) * 14;
+      });
+      const foreign = nearForeignLink(candidate, pathLink);
+      if (foreign < 46) score += (46 - foreign) * 3;
+      const ends = linkEnds(pathLink);
+      (nodes || []).forEach((node) => {
+        const id = barePersonId(node.id);
+        if (id === barePersonId(ends.sourceId) || id === barePersonId(ends.targetId)) return;
+        const half = estimateNodeLabelHalfWidth(node);
+        if (Math.abs(candidate.x - (node.x ?? 0)) < half + 8 && candidate.y > (node.y ?? 0) - 8 && candidate.y < (node.y ?? 0) + 110) {
+          score += 90;
+        }
+      });
+      if (score < bestScore) {
+        bestScore = score;
+        chosen = candidate;
+      }
+    });
+    item.link._chapterLabelPoint = { x: chosen.x, y: chosen.y };
+    placed.push(chapterLabelBox(chosen, item.width, item.height));
+  });
+}
+
+function barePersonId(id) {
+  return String(id || "").replace(/@/g, "");
+}
+
+function chapterLinkPath(src, tgt, nodes, lane) {
+  const sx = src.x;
+  const sy = src.y;
+  const tx = tgt.x;
+  const ty = tgt.y;
+  const dx = tx - sx;
+  const dy = ty - sy;
+  const len = Math.hypot(dx, dy) || 1;
+  const nx = -dy / len;
+  const ny = dx / len;
+  let bend = 0;
+  (nodes || []).forEach((node) => {
+    if (!node || node === src || node === tgt || node.x == null || node.y == null) return;
+    const along = ((node.x - sx) * dx + (node.y - sy) * dy) / (len * len);
+    if (along <= 0.08 || along >= 0.92) return;
+    const px = sx + dx * along;
+    const py = sy + dy * along;
+    const dist = Math.hypot(node.x - px, node.y - py);
+    const clearance = 62;
+    if (dist >= clearance) return;
+    const cross = dx * (node.y - sy) - dy * (node.x - sx);
+    const side = cross >= 0 ? -1 : 1;
+    const need = side * (clearance - dist + 36);
+    if (Math.abs(need) > Math.abs(bend)) bend = need;
+  });
+  const laneShift = (Number(lane) || 0) * 11;
+  const canonFlip = barePersonId(src.id) > barePersonId(tgt.id);
+  const canonDx = canonFlip ? sx - tx : tx - sx;
+  const canonDy = canonFlip ? sy - ty : ty - sy;
+  const canonLen = Math.hypot(canonDx, canonDy) || 1;
+  const laneNx = -canonDy / canonLen;
+  const laneNy = canonDx / canonLen;
+  const cx = (sx + tx) / 2 + nx * bend + laneNx * laneShift;
+  const cy = (sy + ty) / 2 + ny * bend + laneNy * laneShift;
+  return `M${sx},${sy}Q${cx},${cy} ${tx},${ty}`;
+}
+
+function foldChapterRole(value) {
+  return String(value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim()
+    .toLowerCase();
+}
+
+function titleChapterRole(value) {
+  const text = String(value || "").trim();
+  if (!text) return "";
+  return text.charAt(0).toLocaleUpperCase("fr") + text.slice(1);
+}
+
+function splitChapterRolePair(text) {
+  const parts = String(text || "")
+    .split(/\s+et\s+/i)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (parts.length !== 2) return null;
+  if (parts.some((part) => part.length > 28 || part.split(/\s+/).length > 3)) return null;
+  if (foldChapterRole(parts[0]) === foldChapterRole(parts[1])) return null;
+  return parts;
+}
+
+function chapterNodeRoleText(node) {
+  return foldChapterRole([node?.occupation, node?.role, node?.name].filter(Boolean).join(" "));
+}
+
+function chapterRolesDiffer(a, b) {
+  const left = foldChapterRole(a);
+  const right = foldChapterRole(b);
+  if (!left || !right || left === right) return false;
+  if (left === `${right}e` || right === `${left}e`) return false;
+  if (left === `${right}s` || right === `${left}s`) return false;
+  return true;
+}
+
+function directedChapterRoles(pairLinks, nodes) {
+  const assoc = (pairLinks || []).filter((link) => link && link.type !== "family");
+  if (!assoc.length) return null;
+  const nodeFor = (id, end) => {
+    if (end && typeof end === "object" && end.name) return end;
+    return (nodes || []).find((node) => barePersonId(node.id) === barePersonId(id)) || null;
+  };
+  const first = assoc[0];
+  const firstEnds = linkEnds(first);
+  const opposite = assoc.find((link) => {
+    const ends = linkEnds(link);
+    return barePersonId(ends.sourceId) === barePersonId(firstEnds.targetId);
+  });
+  if (
+    opposite &&
+    first.relation &&
+    opposite.relation &&
+    chapterRolesDiffer(first.relation, opposite.relation) &&
+    !splitChapterRolePair(first.relation) &&
+    !splitChapterRolePair(opposite.relation)
+  ) {
+    return {
+      fromId: barePersonId(firstEnds.sourceId),
+      fromRole: titleChapterRole(first.relation),
+      toId: barePersonId(firstEnds.targetId),
+      toRole: titleChapterRole(opposite.relation),
+    };
+  }
+  const storedReciprocal = assoc
+    .map((link) => link.reciprocal)
+    .find((text) => text && chapterRolesDiffer(first.relation, text));
+  if (storedReciprocal && first.relation) {
+    return {
+      fromId: barePersonId(firstEnds.sourceId),
+      fromRole: titleChapterRole(first.relation),
+      toId: barePersonId(firstEnds.targetId),
+      toRole: titleChapterRole(storedReciprocal),
+    };
+  }
+  const phrase = assoc
+    .map((link) => link.relation || link.pairLabel || link.label)
+    .find((text) => splitChapterRolePair(text));
+  const parts = splitChapterRolePair(phrase);
+  if (!parts) return null;
+  const src = nodeFor(firstEnds.sourceId, first.source);
+  const tgt = nodeFor(firstEnds.targetId, first.target);
+  const srcText = chapterNodeRoleText(src);
+  const tgtText = chapterNodeRoleText(tgt);
+  const head = foldChapterRole(parts[0]);
+  const tail = foldChapterRole(parts[1]);
+  const srcHasHead = srcText.includes(head);
+  const srcHasTail = srcText.includes(tail);
+  const tgtHasHead = tgtText.includes(head);
+  const tgtHasTail = tgtText.includes(tail);
+  let fromRole = null;
+  let toRole = null;
+  if ((srcHasHead && tgtHasTail) || srcHasHead || tgtHasTail) {
+    fromRole = parts[0];
+    toRole = parts[1];
+  }
+  if ((srcHasTail && tgtHasHead) || srcHasTail || tgtHasHead) {
+    fromRole = parts[1];
+    toRole = parts[0];
+  }
+  if (!fromRole || !toRole || !chapterRolesDiffer(fromRole, toRole)) return null;
+  if (!(srcHasHead || srcHasTail || tgtHasHead || tgtHasTail)) return null;
+  return {
+    fromId: barePersonId(firstEnds.sourceId),
+    fromRole: titleChapterRole(fromRole),
+    toId: barePersonId(firstEnds.targetId),
+    toRole: titleChapterRole(toRole),
+  };
+}
+
+function chapterPairKey(link) {
+  const ends = linkEnds(link);
+  return [barePersonId(ends.sourceId), barePersonId(ends.targetId)].sort().join("|");
+}
+
+function splitPairAspects(text) {
+  return String(text || "")
+    .split(/\s*\/\s*/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function joinPairAspects(parts) {
+  const seen = new Set();
+  const out = [];
+  (parts || []).forEach((part) => {
+    splitPairAspects(part).forEach((aspect) => {
+      const key = aspect.toLocaleLowerCase("fr");
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(aspect);
+      }
+    });
+  });
+  return out.join(" / ");
+}
+
+function nodePairSex(node) {
+  const raw = String(node?.sex || node?.gender || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim()
+    .toLowerCase();
+  if (raw === "m" || raw === "male" || raw === "homme" || raw === "masculin" || raw === "h") {
+    return "M";
+  }
+  if (raw === "f" || raw === "female" || raw === "femme" || raw === "feminin") {
+    return "F";
+  }
+  return "";
+}
+
+function familyPairFallback(link, src, tgt, t) {
+  const a = nodePairSex(src);
+  const b = nodePairSex(tgt);
+  if (link.relation === "Sibling") {
+    if (a === "M" && b === "M") return t("pairBrothers");
+    if (a === "F" && b === "F") return t("pairSisters");
+    return t("pairSiblings");
+  }
+  if (link.relation === "Spouse") {
+    if (a && b && a !== b) return t("pairHusbandWife");
+    if (a === "F" && b === "F") return t("pairWives");
+    return t("pairSpouses");
+  }
+  if (link.relation === "Parent") {
+    const parentSex = nodePairSex(src);
+    const childSex = nodePairSex(tgt);
+    if (parentSex === "M" && childSex === "M") return t("pairFatherSon");
+    if (parentSex === "M" && childSex === "F") return t("pairFatherDaughter");
+    if (parentSex === "F" && childSex === "M") return t("pairMotherSon");
+    if (parentSex === "F" && childSex === "F") return t("pairMotherDaughter");
+    return t("pairParentChild");
+  }
+  return "";
+}
+
+function chapterPairLabel(pairLinks) {
+  const t = window.t || ((key) => key);
+  const stored = [];
+  (pairLinks || []).forEach((link) => {
+    if (link.pairLabel) stored.push(link.pairLabel);
+    if (link.label) stored.push(link.label);
+  });
+  const storedLabel = joinPairAspects(stored);
+  if (storedLabel) return storedLabel;
+  const fallback = [];
+  (pairLinks || []).forEach((link) => {
+    const ends = linkEnds(link);
+    const lookup = (id, end) =>
+      (typeof end === "object" && end?.name ? end : null) ||
+      (window.allNodes || allNodes || []).find((node) => node.id === id) ||
+      null;
+    const src = lookup(ends.sourceId, link.source);
+    const tgt = lookup(ends.targetId, link.target);
+    if (link.type === "family") {
+      fallback.push(familyPairFallback(link, src, tgt, t));
+    } else if (link.relation) {
+      fallback.push(String(link.relation).trim());
+    }
+  });
+  return joinPairAspects(collapseGenderedPairWords(fallback));
+}
+
+function collapseGenderedPairWords(parts) {
+  const words = [];
+  (parts || []).forEach((part) => {
+    splitPairAspects(part).forEach((aspect) => words.push(aspect));
+  });
+  const fold = (value) =>
+    String(value || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase();
+  const used = new Set();
+  const out = [];
+  words.forEach((word, index) => {
+    if (used.has(index)) return;
+    const folded = fold(word);
+    const mate = words.findIndex((other, otherIndex) => {
+      if (otherIndex === index || used.has(otherIndex)) return false;
+      const otherFolded = fold(other);
+      return otherFolded === folded + "e" || folded === otherFolded + "e";
+    });
+    if (mate >= 0) {
+      used.add(index);
+      used.add(mate);
+      const shorter = fold(words[mate]).length < folded.length ? words[mate] : word;
+      out.push(/s$/i.test(shorter) ? shorter : shorter + "s");
+      return;
+    }
+    used.add(index);
+    out.push(word);
+  });
+  return out;
+}
+
+function chapterRelationSentences(link) {
+  const t = window.t || ((key) => key);
+  const ends = linkEnds(link);
+  const lookup = (id, end) =>
+    (typeof end === "object" && end?.name ? end : null) ||
+    (window.allNodes || allNodes || []).find((node) => node.id === id) ||
+    null;
+  const src = lookup(ends.sourceId, link.source);
+  const tgt = lookup(ends.targetId, link.target);
+  const sourceName = src?.name || "";
+  const targetName = tgt?.name || "";
+  if (!sourceName || !targetName) return [];
+  if (link.type === "family" && src && tgt) {
+    const forward = atomicStepRoleLabel(
+      src,
+      familyStepKind(src.id, tgt.id, link),
+      t
+    );
+    const reverse = atomicStepRoleLabel(
+      tgt,
+      familyStepKind(tgt.id, src.id, link),
+      t
+    );
+    return [
+      formatRelationSentencePlain(
+        formatRelationSentenceParts(sourceName, forward, targetName, t)
+      ),
+      formatRelationSentencePlain(
+        formatRelationSentenceParts(targetName, reverse, sourceName, t)
+      ),
+    ].filter(Boolean);
+  }
+  const relation = String(link.relation || "").trim();
+  if (!relation) return [];
+  return [relation];
+}
+
+function chapterVisibleEdges(nodes, links) {
+  const ids = new Set((nodes || []).map((node) => barePersonId(node.id)));
+  const seen = new Set();
+  const edges = [];
+  (links || []).forEach((link) => {
+    const ends = linkEnds(link);
+    const a = barePersonId(ends.sourceId);
+    const b = barePersonId(ends.targetId);
+    if (!ids.has(a) || !ids.has(b) || a === b) return;
+    const key = [a, b].sort().join("|");
+    if (seen.has(key)) return;
+    seen.add(key);
+    edges.push([a, b]);
+  });
+  return edges;
+}
+
+function chapterSegmentsCross(a, b, c, d) {
+  const orient = (p, q, r) => (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+  const o1 = orient(a, b, c);
+  const o2 = orient(a, b, d);
+  const o3 = orient(c, d, a);
+  const o4 = orient(c, d, b);
+  return o1 * o2 < 0 && o3 * o4 < 0;
+}
+
+function countChapterCrossings(nodes, edges) {
+  const byId = new Map((nodes || []).map((node) => [barePersonId(node.id), node]));
+  let crossings = 0;
+  for (let i = 0; i < edges.length; i += 1) {
+    const a = byId.get(edges[i][0]);
+    const b = byId.get(edges[i][1]);
+    if (!a || !b) continue;
+    for (let j = i + 1; j < edges.length; j += 1) {
+      if (edges[i][0] === edges[j][0] || edges[i][0] === edges[j][1] || edges[i][1] === edges[j][0] || edges[i][1] === edges[j][1]) {
+        continue;
+      }
+      const c = byId.get(edges[j][0]);
+      const d = byId.get(edges[j][1]);
+      if (c && d && chapterSegmentsCross(a, b, c, d)) crossings += 1;
+    }
+  }
+  return crossings;
+}
+
+function chapterEdgeLength(nodes, edges) {
+  const byId = new Map((nodes || []).map((node) => [barePersonId(node.id), node]));
+  return edges.reduce((sum, edge) => {
+    const a = byId.get(edge[0]);
+    const b = byId.get(edge[1]);
+    if (!a || !b) return sum;
+    return sum + Math.hypot((a.x ?? 0) - (b.x ?? 0), (a.y ?? 0) - (b.y ?? 0));
+  }, 0);
+}
+
+function placeChapterSlots(list, cols, rows, left, right, top, bottom) {
+  list.forEach((node, index) => {
+    const col = index % cols;
+    const row = Math.floor(index / cols);
+    const x = left + ((col + 0.5) / cols) * (right - left);
+    const y = top + ((row + 0.5) / rows) * (bottom - top);
+    node.x = x;
+    node.y = y;
+    node.targetX = x;
+    node.fx = null;
+    node.fy = null;
+  });
+}
+
+function orderChapterCast(list, edges, cols, rows, left, right, top, bottom) {
+  const neighbors = new Map();
+  list.forEach((node) => neighbors.set(barePersonId(node.id), []));
+  edges.forEach(([a, b]) => {
+    neighbors.get(a)?.push(b);
+    neighbors.get(b)?.push(a);
+  });
+  const scoreOf = () => ({
+    crossings: countChapterCrossings(list, edges),
+    length: chapterEdgeLength(list, edges),
+  });
+  const better = (next, prev) =>
+    next.crossings < prev.crossings || (next.crossings === prev.crossings && next.length < prev.length - 0.5);
+
+  // Sugiyama barycenter sweeps: each row follows the average position of its neighbors.
+  for (let sweep = 0; sweep < 8; sweep += 1) {
+    const downward = sweep % 2 === 0;
+    for (let step = 0; step < rows; step += 1) {
+      const row = downward ? step : rows - 1 - step;
+      const start = row * cols;
+      const slice = list.slice(start, start + cols);
+      if (slice.length < 2) continue;
+      const ranked = slice
+        .map((node, index) => {
+          const linked = neighbors.get(barePersonId(node.id)) || [];
+          const xs = linked
+            .map((id) => list.find((other) => barePersonId(other.id) === id))
+            .filter(Boolean)
+            .map((other) => other.x ?? 0);
+          const bary = xs.length ? xs.reduce((sum, x) => sum + x, 0) / xs.length : node.x ?? 0;
+          return { node, bary, index };
+        })
+        .sort((a, b) => a.bary - b.bary || a.index - b.index);
+      ranked.forEach((entry, index) => {
+        list[start + index] = entry.node;
+      });
+    }
+    placeChapterSlots(list, cols, rows, left, right, top, bottom);
+  }
+
+  // Small chapter casts can swap any two seats. Larger sets stay on adjacent swaps.
+  let best = scoreOf();
+  const trySwap = (i, j) => {
+    const swap = list[i];
+    list[i] = list[j];
+    list[j] = swap;
+    placeChapterSlots(list, cols, rows, left, right, top, bottom);
+    const next = scoreOf();
+    if (better(next, best)) {
+      best = next;
+      return true;
+    }
+    list[j] = list[i];
+    list[i] = swap;
+    placeChapterSlots(list, cols, rows, left, right, top, bottom);
+    return false;
+  };
+  const passes = list.length <= 18 ? 3 : 2;
+  for (let pass = 0; pass < passes; pass += 1) {
+    let improved = false;
+    if (list.length <= 18) {
+      for (let i = 0; i < list.length; i += 1) {
+        for (let j = i + 1; j < list.length; j += 1) {
+          if (trySwap(i, j)) improved = true;
+        }
+      }
+    } else {
+      for (let row = 0; row < rows; row += 1) {
+        const start = row * cols;
+        const end = Math.min(list.length - 1, start + cols - 1);
+        for (let index = start; index < end; index += 1) {
+          if (trySwap(index, index + 1)) improved = true;
+        }
+      }
+    }
+    if (!improved) break;
+  }
+}
+
+/** Chapter view in chrono/genealogy: lock Y to birth year, pack X per cohort. */
+function layoutChapterCastByBirthYear(nodes, width, height, links, layeredY) {
+  const list = [...(nodes || [])].sort(
+    (a, b) => (a.birthYear ?? 0) - (b.birthYear ?? 0) ||
+      String(a.name || "").localeCompare(String(b.name || ""), "fr")
+  );
+  if (!list.length) return;
+  const left = 36;
+  const right = Math.max(left + 240, width - 36);
+  const bands = new Map();
+  list.forEach((node) => {
+    const y = layeredY(node);
+    const key = Math.round((node.birthYear ?? 0) / 6) * 6;
+    if (!bands.has(key)) bands.set(key, []);
+    bands.get(key).push({ node, y });
+  });
+  [...bands.keys()].sort((a, b) => a - b).forEach((key) => {
+    const group = bands.get(key);
+    group.sort((a, b) =>
+      String(a.node.name || "").localeCompare(String(b.node.name || ""), "fr")
+    );
+    const n = group.length;
+    group.forEach(({ node, y }, i) => {
+      const t = n === 1 ? 0.5 : (i + 0.5) / n;
+      const x = left + t * (right - left);
+      node.x = x;
+      node.y = y;
+      node.targetX = x;
+      node.fx = null;
+      node.fy = y;
+      node.homeY = y;
+    });
+  });
+}
+
+function layoutChapterCast(nodes, width, height, links, layeredY) {
+  if (typeof layeredY === "function") {
+    layoutChapterCastByBirthYear(nodes, width, height, links, layeredY);
+    return;
+  }
+  const list = [...(nodes || [])].sort((a, b) => {
+    const gen = (a.generation ?? 0) - (b.generation ?? 0);
+    if (gen) return gen;
+    return String(a.name || "").localeCompare(String(b.name || ""), "fr");
+  });
+  const count = list.length;
+  if (!count) return;
+  const panel = document.getElementById("narrativePanel");
+  const host = document.getElementById("graphContainer");
+  const hostBox = host?.getBoundingClientRect();
+  const panelBox = panel && !panel.classList.contains("is-hidden")
+    ? panel.getBoundingClientRect()
+    : null;
+  const bottomInset =
+    panelBox && hostBox ? Math.max(72, hostBox.bottom - panelBox.top + 28) : 72;
+  const top = 78;
+  const left = 36;
+  const right = Math.max(left + 240, width - 36);
+  const bottom = Math.max(top + 180, height - bottomInset);
+  const cols = Math.max(
+    1,
+    Math.min(count, Math.ceil(Math.sqrt(count * ((right - left) / (bottom - top)))))
+  );
+  const rows = Math.ceil(count / cols);
+  placeChapterSlots(list, cols, rows, left, right, top, bottom);
+  orderChapterCast(list, chapterVisibleEdges(list, links), cols, rows, left, right, top, bottom);
+}
+
+function fitGraphNodesInView(nodes, width, height) {
+  if (!nodes?.length || !graphSvg || !graphZoom) return;
+  const panel = document.getElementById("narrativePanel");
+  const host = document.getElementById("graphContainer");
+  const hostBox = host?.getBoundingClientRect();
+  const panelBox =
+    panel && !panel.classList.contains("is-hidden")
+      ? panel.getBoundingClientRect()
+      : null;
+  const bottomInset =
+    panelBox && hostBox ? Math.max(48, hostBox.bottom - panelBox.top + 20) : 40;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  nodes.forEach((node) => {
+    const half = estimateNodeLabelHalfWidth(node);
+    minX = Math.min(minX, (node.x ?? 0) - half);
+    maxX = Math.max(maxX, (node.x ?? 0) + half);
+    minY = Math.min(minY, (node.y ?? 0) - 28);
+    maxY = Math.max(maxY, (node.y ?? 0) + 54);
+  });
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) return;
+  const padX = 24;
+  const padTop = 52;
+  const boxW = Math.max(maxX - minX + padX * 2, 1);
+  const boxH = Math.max(maxY - minY + padTop + bottomInset, 1);
+  const scale = Math.max(
+    0.08,
+    Math.min(width / boxW, height / boxH, 1.9)
+  );
+  const tx = width / 2 - (scale * (minX + maxX)) / 2;
+  const ty =
+    padTop +
+    (height - bottomInset - padTop) / 2 -
+    (scale * (minY + maxY)) / 2;
+  graphSvg
+    .transition()
+    .duration(240)
+    .call(
+      graphZoom.transform,
+      d3.zoomIdentity.translate(tx, ty).scale(scale)
+    );
 }
 
 function createGraph(data) {
@@ -3723,7 +4732,10 @@ function createGraph(data) {
   const minGen = gens.length ? Math.min(...gens) : 0;
   const maxGen = gens.length ? Math.max(...gens) : 0;
 
-  const spread = getHorizontalSpread();
+  const chapterView = readingScopeValue(graphFilters.scope) === "chapter";
+  const spread = chapterView
+    ? Math.min(getHorizontalSpread(), 1.2)
+    : getHorizontalSpread();
   const genCount = Math.max(1, maxGen - minGen + 1);
   const margin = {
     top: 72,
@@ -3733,10 +4745,13 @@ function createGraph(data) {
     left: isLayeredLayout(layoutMode) ? 78 : 40,
   };
   const innerH = Math.max(height - margin.top - margin.bottom, 220);
-  // Comfortable vertical rhythm between generation bands (MyHeritage-like)
+  // Chapter view packs generations so the whole cast can fit on screen.
   const genBandH =
     layoutMode === "genealogy"
-      ? Math.max(innerH / Math.max(genCount - 1, 1), 188)
+      ? Math.max(
+          innerH / Math.max(genCount - 1, 1),
+          chapterView ? 112 : 188
+        )
       : null;
   const genealogyInnerH =
     layoutMode === "genealogy"
@@ -3746,20 +4761,26 @@ function createGraph(data) {
   const chronoInnerH =
     layoutMode === "chrono" ? Math.max(innerH, 520) : innerH;
 
+  const layeredInnerH =
+    layoutMode === "genealogy" ? genealogyInnerH : chronoInnerH;
   const layeredY = (d) => {
-    if (layoutMode === "genealogy") {
-      if (maxGen === minGen) return margin.top + genealogyInnerH / 2;
+    if (d.birthYear != null && Number.isFinite(d.birthYear)) {
+      const t = (d.birthYear - minYear) / yearSpan;
+      return margin.top + t * layeredInnerH;
+    }
+    if (layoutMode === "genealogy" && maxGen !== minGen) {
       const t = ((d.generation ?? 0) - minGen) / (maxGen - minGen);
       return margin.top + t * genealogyInnerH;
     }
-    const t = (d.birthYear - minYear) / yearSpan;
-    return margin.top + t * chronoInnerH;
+    return margin.top + layeredInnerH / 2;
   };
   // Virtual canvas — layered layouts grow with label sizes (pan/zoom to explore)
   let layoutWidth = Math.max(
     (width - margin.left - margin.right) *
-      (isLayeredLayout(layoutMode) ? Math.max(spread, 2.4) : spread),
-    isLayeredLayout(layoutMode) ? 1100 : 320
+      (isLayeredLayout(layoutMode)
+        ? Math.max(spread, chapterView ? 1.05 : 2.4)
+        : spread),
+    isLayeredLayout(layoutMode) ? (chapterView ? Math.max(width * 0.72, 480) : 1100) : 320
   );
   let worldCenterX = margin.left + layoutWidth / 2;
 
@@ -3783,7 +4804,15 @@ function createGraph(data) {
       n.y = height / 2 + (Math.random() - 0.5) * height * 0.45;
     }
   });
-  if (isLayeredLayout(layoutMode)) {
+  if (chapterView) {
+    layoutChapterCast(
+      data.nodes,
+      width,
+      height,
+      data.links,
+      isLayeredLayout(layoutMode) ? layeredY : undefined
+    );
+  } else if (isLayeredLayout(layoutMode)) {
     // Same untangled family packing for genealogy + chrono (Y differs)
     layoutGenealogyPositions(sorted, data.links, margin.left, layoutWidth);
     // Separate pills that share a vertical band (critical for chrono)
@@ -3818,7 +4847,7 @@ function createGraph(data) {
   let zoomPanMoved = false;
   const zoom = d3
     .zoom()
-    .scaleExtent([0.15, 4])
+    .scaleExtent([0.08, 4])
     .filter((event) => {
       // Accidental double-tap zoom is jarring on phones
       if (event.type === "dblclick") return false;
@@ -3861,7 +4890,9 @@ function createGraph(data) {
   // Side axis for layered layouts (years or generations)
   if (isLayeredLayout(layoutMode)) {
     const axis = container.append("g").attr("class", "timeline-axis");
-    if (layoutMode === "genealogy") {
+    const captionY = graphCaptionY();
+    const drawYearAxis = layoutMode === "chrono" || years.length > 0;
+    if (layoutMode === "genealogy" && !drawYearAxis) {
       const tickCount = maxGen - minGen;
       for (let g = minGen; g <= maxGen; g++) {
         const y =
@@ -3890,7 +4921,7 @@ function createGraph(data) {
         .append("text")
         .attr("class", "timeline-caption")
         .attr("x", 12)
-        .attr("y", 22)
+        .attr("y", captionY)
         .text(window.t ? window.t("generationAncestors") : "Ancestors ↑");
       axis
         .append("text")
@@ -3898,11 +4929,12 @@ function createGraph(data) {
         .attr("x", 12)
         .attr("y", height - 18)
         .text(window.t ? window.t("generationDescendants") : "↓ Descendants");
-    } else {
+    } else if (drawYearAxis) {
+      const axisH = layoutMode === "genealogy" ? genealogyInnerH : chronoInnerH;
       const tickCount = Math.min(8, Math.round(yearSpan / 10) + 1);
       for (let i = 0; i <= tickCount; i++) {
         const year = Math.round(minYear + (yearSpan * i) / tickCount);
-        const y = margin.top + (chronoInnerH * i) / tickCount;
+        const y = margin.top + (axisH * i) / tickCount;
         axis
           .append("line")
           .attr("class", "timeline-guide")
@@ -3921,7 +4953,7 @@ function createGraph(data) {
         .append("text")
         .attr("class", "timeline-caption")
         .attr("x", 12)
-        .attr("y", 22)
+        .attr("y", captionY)
         .text(window.t ? window.t("timelineEarlier") : "Earlier →");
       axis
         .append("text")
@@ -3934,10 +4966,40 @@ function createGraph(data) {
 
   const familyLinks = data.links.filter((l) => l.type === "family");
   // Keep ASSO + siblings in the DOM (visibility via isLinkInDepth / focus)
-  const drawableLinks = data.links.filter((l) => {
+  let drawableLinks = data.links.filter((l) => {
     if (graphFilters.linkKind === "other") return l.type !== "family";
     return true;
   });
+  if (chapterView) {
+    const byPair = new Map();
+    drawableLinks.forEach((link) => {
+      const key = chapterPairKey(link);
+      if (!key || key === "|") return;
+      const group = byPair.get(key) || [];
+      group.push(link);
+      byPair.set(key, group);
+    });
+    const chosenLinks = [];
+    byPair.forEach((group) => {
+      const directed = directedChapterRoles(group, data.nodes);
+      if (directed) {
+        const forward =
+          group.find((link) => barePersonId(linkEnds(link).sourceId) === directed.fromId) || group[0];
+        forward._chapterLane = 0;
+        forward._chapterDirected = directed;
+        forward._chapterPairLinks = group;
+        chosenLinks.push(forward);
+        return;
+      }
+      const score = (item) =>
+        (item.type === "family" ? 2 : 0) + (item.pairLabel || item.label || item.relation ? 1 : 0);
+      const picked = group.reduce((best, link) => (score(link) > score(best) ? link : best), group[0]);
+      picked._chapterLane = 0;
+      picked._chapterPairLinks = group;
+      chosenLinks.push(picked);
+    });
+    drawableLinks = chosenLinks;
+  }
 
   const nodeById = new Map(data.nodes.map((n) => [n.id, n]));
   // co-parent lookup for MyHeritage parent elbows: parentId|childId → co-parent id
@@ -4028,6 +5090,7 @@ function createGraph(data) {
       )
       .force("center", d3.forceCenter(worldCenterX, height / 2).strength(0.35));
   }
+  if (chapterView && simulation) simulation.stop();
 
   const linkEndNode = (end) =>
     typeof end === "object" && end ? end : nodeById.get(end);
@@ -4040,6 +5103,9 @@ function createGraph(data) {
     const sy = src.y;
     const tx = tgt.x;
     const ty = tgt.y;
+    if (chapterView) {
+      return chapterLinkPath(src, tgt, data.nodes, d._chapterLane || 0);
+    }
     if (!isLayeredLayout(layoutMode)) {
       return `M${sx},${sy}L${tx},${ty}`;
     }
@@ -4086,6 +5152,9 @@ function createGraph(data) {
   const linksLayer = container.append("g").attr("class", "links");
   const nodesLayer = container.append("g").attr("class", "nodes");
   const labelsLayer = container.append("g").attr("class", "node-labels");
+  const chapterLabelsLayer = container
+    .append("g")
+    .attr("class", "chapter-link-labels");
 
   // Wide invisible hit targets (esp. for thin dashed association lines / fat fingers)
   const coarseHits = isCoarsePointer();
@@ -4123,6 +5192,94 @@ function createGraph(data) {
     .attr("stroke-linejoin", "round")
     .style("pointer-events", "none")
     .style("opacity", (d) => (isLinkInDepth(d) ? 1 : 0));
+
+  let chapterLinkLabels = null;
+  if (chapterView) {
+    chapterLinkLabels = chapterLabelsLayer
+      .selectAll("g.chapter-link-label")
+      .data(
+        (() => {
+          const byPair = new Map();
+          drawableLinks.forEach((link) => {
+            if (!isLinkInDepth(link)) return;
+            const pair = chapterPairKey(link);
+            if (!pair || pair === "|") return;
+            const group = byPair.get(pair) || { links: [], anchor: null };
+            group.links.push(link);
+            if (!group.anchor || (link.type === "family" && group.anchor.type !== "family")) {
+              group.anchor = link;
+            }
+            byPair.set(pair, group);
+          });
+          const chosen = [];
+          byPair.forEach((group) => {
+            const pairLinks = group.anchor?._chapterPairLinks || group.links;
+            const directed = group.anchor?._chapterDirected || directedChapterRoles(pairLinks, data.nodes);
+            if (directed && group.anchor) {
+              const near = (personId) =>
+                barePersonId(linkEnds(group.anchor).sourceId) === barePersonId(personId) ? 0.18 : 0.82;
+              [
+                { personId: directed.fromId, role: directed.fromRole },
+                { personId: directed.toId, role: directed.toRole },
+              ].forEach((entry) => {
+                if (!entry.role) return;
+                chosen.push({
+                  source: group.anchor.source,
+                  target: group.anchor.target,
+                  _chapterPathLink: group.anchor,
+                  _chapterPairLinks: group.links,
+                  _chapterLabelLines: [entry.role],
+                  _chapterAlong: near(entry.personId),
+                  _chapterPreferAbove: true,
+                });
+              });
+              return;
+            }
+            const label = chapterPairLabel(pairLinks);
+            if (!label || !group.anchor) return;
+            group.anchor._chapterLabelLines = [label];
+            group.anchor._chapterPairLinks = group.links;
+            chosen.push(group.anchor);
+          });
+          return chosen;
+        })()
+      )
+      .enter()
+      .append("g")
+      .attr("class", "chapter-link-label")
+      .style("pointer-events", "none");
+    chapterLinkLabels.each(function (link) {
+      const lines = link._chapterLabelLines || [chapterPairLabel(link._chapterPairLinks || [link])].filter(Boolean);
+      const group = d3.select(this);
+      const text = group
+        .append("text")
+        .attr("class", "chapter-link-label-text")
+        .attr("text-anchor", "middle");
+      lines.forEach((line, index) => {
+        text
+          .append("tspan")
+          .attr("x", 0)
+          .attr("dy", index === 0 ? 0 : "1.15em")
+          .text(line);
+      });
+      const box = text.node()?.getBBox?.();
+      if (box) {
+        // Center the pill on the placement point. SVG text otherwise sits
+        // on its baseline, which pulls every label above its line.
+        const cx = box.x + box.width / 2;
+        const cy = box.y + box.height / 2;
+        text.attr("transform", `translate(${-cx},${-cy})`);
+        group
+          .insert("rect", "text")
+          .attr("class", "chapter-link-label-bg")
+          .attr("x", box.x - cx - 4)
+          .attr("y", box.y - cy - 2)
+          .attr("width", box.width + 8)
+          .attr("height", box.height + 4)
+          .attr("rx", 4);
+      }
+    });
+  }
 
   const node = nodesLayer
     .selectAll("g")
@@ -4184,7 +5341,7 @@ function createGraph(data) {
     .attr("x", -6)
     .attr("y", 4)
     .attr("class", "cross")
-    .text((d) => (d.death && d.death.status ? "✝" : ""));
+    .text((d) => (deathKnownOnGraph(d) ? "✝" : ""));
 
   if (currentNarrativeTime) {
     const markDead = (d) => {
@@ -4419,7 +5576,61 @@ function createGraph(data) {
     linkHit.attr("d", linkPath);
     node.attr("transform", (d) => `translate(${d.x},${d.y})`);
     labelRoot.attr("transform", (d) => `translate(${d.x},${d.y})`);
+    if (chapterLinkLabels) {
+      const pathByLink = new Map();
+      link.each(function (datum) {
+        pathByLink.set(datum, this);
+      });
+      const linkSamplers = [];
+      pathByLink.forEach((path, datum) => {
+        linkSamplers.push({
+          link: datum,
+          sample: (along) => {
+            try {
+              const len = path.getTotalLength();
+              if (!(len > 0)) return null;
+              return path.getPointAtLength(len * along);
+            } catch (_) {
+              return null;
+            }
+          },
+        });
+      });
+      placeChapterLinkLabels(
+        chapterLinkLabels,
+        data.nodes,
+        linkEndNode,
+        (lnk, along) => {
+          const path = pathByLink.get(lnk._chapterPathLink || lnk);
+          if (!path || typeof path.getTotalLength !== "function") return null;
+          try {
+            const len = path.getTotalLength();
+            if (!(len > 0)) return null;
+            const at = Math.max(0, Math.min(len, len * along));
+            const point = path.getPointAtLength(at);
+            const ahead = path.getPointAtLength(Math.min(len, at + 2));
+            return {
+              x: point.x,
+              y: point.y,
+              tx: ahead.x - point.x,
+              ty: ahead.y - point.y,
+              len,
+            };
+          } catch (_) {
+            return null;
+          }
+        },
+        linkSamplers
+      );
+      chapterLinkLabels
+        .attr("transform", (d) => {
+          const point = chapterLinkLabelPoint(d, linkEndNode);
+          return `translate(${point.x},${point.y})`;
+        })
+        .style("opacity", (d) => (chapterLinkLabelVisible(d) ? 1 : 0));
+    }
   };
+  redrawGraphGeometry();
 
   simulation.on("tick", () => {
     if (focusFanActive) {
@@ -4427,7 +5638,12 @@ function createGraph(data) {
       redrawGraphGeometry();
       return;
     }
-    if (isLayeredLayout(layoutMode)) {
+    if (chapterView) {
+      data.nodes.forEach((d) => {
+        d.x = Math.max(28, Math.min(width - 28, d.x));
+        d.y = Math.max(48, Math.min(height - 48, d.y));
+      });
+    } else if (isLayeredLayout(layoutMode)) {
       data.nodes.forEach((d) => {
         const targetY = layeredY(d) + (d.focusYOffset || 0);
         d.y += (targetY - d.y) * 0.35;
@@ -4468,11 +5684,17 @@ function createGraph(data) {
           duration: 0,
           raise: true,
         });
+      } else if (chapterView) {
+        fitGraphNodesInView(data.nodes, width, height);
       }
     } catch (_) {
       /* ignore */
     }
   });
+
+  if (chapterView) {
+    requestAnimationFrame(() => fitGraphNodesInView(data.nodes, width, height));
+  }
 
   enrichLinkTooltips();
   updateLinkDepthModel(data.nodes, data.links);
@@ -5028,8 +6250,9 @@ function emphasizeGraph({
   // the selected person, people linked to them, and everyone else.
   const nodeOpacity = (d) => {
     if (!locked) return 1;
-    if (!keepNode(d.id)) return 0.16;
-    if (selectedId && d.id !== selectedId) return 0.72;
+    // Dimmed names and ages stay readable while the hovered pair stays in front.
+    if (!keepNode(d.id)) return 0.48;
+    if (selectedId && d.id !== selectedId) return 0.78;
     return 1;
   };
 
@@ -5070,6 +6293,9 @@ function emphasizeGraph({
     );
   }
 
+  chapterLinkShown = linkHot;
+  syncChapterLinkLabelVisibility();
+
   d3.selectAll(".link-hit")
     .classed("is-pair-highlight", (l) => pairHighlight && linkHot(l))
     .classed("is-depth-hidden", (l) => !linkVisible(l))
@@ -5082,37 +6308,46 @@ function emphasizeGraph({
     revealKeptLinks
   );
 
-  if (!raise) return;
-
-  // Preserve paint order: links → circles → labels (names always on top)
-  d3.select("g.links").raise();
-  d3.selectAll(".link")
-    .filter((l) => linkHot(l))
-    .raise();
-  d3.select("g.nodes").raise();
-
-  if (nodeIds) {
-    d3.selectAll(".node")
-      .filter((d) => keepNode(d.id) && d.id !== raiseId)
+  if (raise) {
+    // Preserve paint order: links → circles → labels (names always on top)
+    d3.select("g.links").raise();
+    d3.selectAll(".link")
+      .filter((l) => linkHot(l))
       .raise();
-    if (raiseId) {
+    d3.select("g.nodes").raise();
+
+    if (nodeIds) {
       d3.selectAll(".node")
-        .filter((d) => d.id === raiseId)
+        .filter((d) => keepNode(d.id) && d.id !== raiseId)
         .raise();
+      if (raiseId) {
+        d3.selectAll(".node")
+          .filter((d) => d.id === raiseId)
+          .raise();
+      }
+    }
+
+    d3.select("g.node-labels").raise();
+    if (nodeIds) {
+      d3.selectAll(".node-label-root")
+        .filter((d) => keepNode(d.id) && d.id !== raiseId)
+        .raise();
+      if (raiseId) {
+        d3.selectAll(".node-label-root")
+          .filter((d) => d.id === raiseId)
+          .raise();
+      }
     }
   }
 
+  // Relation hover raises the highlighted stroke. Keep every name and
+  // relation label above that stroke so the line never cuts the text.
+  raiseGraphFrontLayers();
+}
+
+function raiseGraphFrontLayers() {
   d3.select("g.node-labels").raise();
-  if (nodeIds) {
-    d3.selectAll(".node-label-root")
-      .filter((d) => keepNode(d.id) && d.id !== raiseId)
-      .raise();
-    if (raiseId) {
-      d3.selectAll(".node-label-root")
-        .filter((d) => d.id === raiseId)
-        .raise();
-    }
-  }
+  d3.select("g.chapter-link-labels").raise();
 }
 
 function cancelHoverRestore() {
@@ -5204,6 +6439,9 @@ function clearGraphEmphasis(duration = 160) {
   d3.selectAll(".link-hit").style("pointer-events", (l) =>
     isLinkInDepth(l) ? "stroke" : "none"
   );
+  chapterLinkShown = null;
+  syncChapterLinkLabelVisibility();
+  raiseGraphFrontLayers();
   d3.selectAll(".node circle, .node text")
     .interrupt()
     .transition()
@@ -5549,6 +6787,15 @@ function formatPlaceAfterDate(place) {
   if (lang === "fr" || lang === "es") return `, ${place}`;
   const at = window.t ? window.t("at") : "at";
   return ` ${at} ${place}`;
+}
+
+function linkifySheetPlace(place, personId) {
+  if (!place) return "?";
+  const linked = linkifyNarrativeText(place, personId);
+  const lang = window.getLang ? window.getLang() : "en";
+  if (lang === "fr" || lang === "es") return `, ${linked}`;
+  const at = window.t ? window.t("at") : "at";
+  return ` ${escapeHtmlGlobal(at)} ${linked}`;
 }
 
 function localizeNoteLine(note) {
@@ -6215,6 +7462,61 @@ function formatAssocPhraseHtml(subject, object, relationLabel, t) {
   );
 }
 
+function associationPairIsDirected(link, reverseLink) {
+  return Boolean(
+    link?.relation &&
+      reverseLink?.relation &&
+      chapterRolesDiffer(link.relation, reverseLink.relation)
+  );
+}
+
+function pluralizePairAspect(aspect, lang) {
+  const text = String(aspect || "").trim();
+  if (!text || /\b(et|and|y)\b/i.test(text)) return text;
+  const words = text.split(/\s+/);
+  const head = words[0];
+  if (/[sxz]$/i.test(head)) return text;
+  if (lang === "fr" && /al$/i.test(head)) words[0] = `${head.slice(0, -2)}aux`;
+  else if (lang === "fr" && /(eau|eu)$/i.test(head)) words[0] = `${head}x`;
+  else words[0] = `${head}s`;
+  if (lang === "fr") {
+    for (let index = 1; index < words.length; index += 1) {
+      if (!/[sxz]$/i.test(words[index]) && !/^(de|du|des|d’|d')$/i.test(words[index])) {
+        words[index] = `${words[index]}s`;
+      }
+    }
+  }
+  return words.join(" ");
+}
+
+function pluralizePairLabel(label, lang) {
+  return String(label || "")
+    .split(/\s*\/\s*/)
+    .map((part) => pluralizePairAspect(part, lang))
+    .filter(Boolean)
+    .join(" / ");
+}
+
+function sharedPairLabel(link, reverseLink) {
+  const links = [link, reverseLink].filter(Boolean);
+  const stored = chapterPairLabel(links);
+  const raw = stored || link?.relation || reverseLink?.relation || "";
+  const lang = typeof window.getLang === "function" ? window.getLang() : "fr";
+  return pluralizePairLabel(raw, lang);
+}
+
+function formatPairRelationPlain(nameA, nameB, label, t) {
+  if (!nameA || !nameB || !label) return "";
+  return `${nameA} ${t("pairAnd")} ${nameB} ${t("pairAre")} ${label}`;
+}
+
+function formatPairRelationHtml(nameA, nameB, label, t) {
+  if (!nameA || !nameB || !label) return "";
+  return `${escapeHtml(nameA)} ${escapeHtml(t("pairAnd"))} ${escapeHtml(nameB)} ${escapeHtml(
+    t("pairAre")
+  )} <strong class="rel-role">${escapeHtml(label)}</strong>`;
+}
+
 function renderRelationPhraseListHtml(phraseHtmls) {
   const items = (phraseHtmls || []).filter(Boolean);
   if (!items.length) return "";
@@ -6296,6 +7598,16 @@ function formatLinkRelationPhrases(link, reverseLink, source, target, t) {
   }
 
   const tr = window.translateRelation || ((r) => r);
+  if (!associationPairIsDirected(link, reverseLink)) {
+    const pair = formatPairRelationPlain(
+      source.name,
+      target.name,
+      sharedPairLabel(link, reverseLink),
+      t
+    );
+    if (pair) phrases.push(pair);
+    return phrases;
+  }
   if (link.relation) {
     const fwd = formatAssocPhrase(
       source.name,
@@ -6362,6 +7674,16 @@ function formatLinkRelationPhrasesHtml(link, reverseLink, source, target, t) {
   }
 
   const tr = window.translateRelation || ((r) => r);
+  if (!associationPairIsDirected(link, reverseLink)) {
+    const pair = formatPairRelationHtml(
+      source.name,
+      target.name,
+      sharedPairLabel(link, reverseLink),
+      t
+    );
+    if (pair) htmls.push(pair);
+    return htmls;
+  }
   if (link.relation) {
     const fwd = formatAssocPhraseHtml(
       source.name,
@@ -6634,14 +7956,22 @@ function renderAssocRelationsBody(person, t) {
       const rev = row.reverse?.relation
         ? tr(row.reverse.relation)
         : null;
-      const phrases = [
-        formatAssocPhrase(person.name, otherName, fwd, t),
-        formatAssocPhrase(otherName, person.name, rev, t),
-      ].filter(Boolean);
-      const phraseHtmls = [
-        formatAssocPhraseHtml(person.name, otherName, fwd, t),
-        formatAssocPhraseHtml(otherName, person.name, rev, t),
-      ].filter(Boolean);
+      const directed = Boolean(fwd && rev && chapterRolesDiffer(fwd, rev));
+      const pairLabel = directed
+        ? ""
+        : sharedPairLabel(row.forward || row.reverse, row.reverse || row.forward);
+      const phrases = directed
+        ? [
+            formatAssocPhrase(person.name, otherName, fwd, t),
+            formatAssocPhrase(otherName, person.name, rev, t),
+          ].filter(Boolean)
+        : [formatPairRelationPlain(person.name, otherName, pairLabel, t)].filter(Boolean);
+      const phraseHtmls = directed
+        ? [
+            formatAssocPhraseHtml(person.name, otherName, fwd, t),
+            formatAssocPhraseHtml(otherName, person.name, rev, t),
+          ].filter(Boolean)
+        : [formatPairRelationHtml(person.name, otherName, pairLabel, t)].filter(Boolean);
       const { notes, citations } = collectRelationEvidence(
         row.forward,
         row.reverse
@@ -6764,7 +8094,7 @@ function bindSheetRelationSearch(root) {
   input.addEventListener("input", apply);
 }
 
-function renderNotesBody(notes, t) {
+function renderNotesBody(notes, t, personId) {
   if (!notes?.length) {
     return `<p class="sheet-empty">${escapeHtml(t("noNotes"))}</p>`;
   }
@@ -6802,7 +8132,7 @@ function renderNotesBody(notes, t) {
 
     if (lead.length) {
       blocks.push(
-        `<p class="sheet-note-lead">${escapeHtml(lead.join(" "))}</p>`
+        `<p class="sheet-note-lead">${linkifyNarrativeText(lead.join(" "), personId)}</p>`
       );
     }
     if (attrs.length) {
@@ -6813,7 +8143,7 @@ function renderNotesBody(notes, t) {
               (a) => `
             <div class="sheet-attr">
               <dt>${escapeHtml(a.label)}</dt>
-              <dd>${escapeHtml(a.value || t("unknown"))}</dd>
+              <dd>${a.value ? linkifyNarrativeText(a.value, personId) : escapeHtml(t("unknown"))}</dd>
             </div>`
             )
             .join("")}
@@ -6867,19 +8197,21 @@ function renderPersonProfile(person) {
         <span class="sheet-fact-icon">${sheetIcon("birth")}</span>
         <div>
           <span class="sheet-fact-label">${escapeHtml(t("birth"))}</span>
-          <span class="sheet-fact-value">${escapeHtml(birthDate)}${escapeHtml(
-            formatPlaceAfterDate(person.birth?.place)
+          <span class="sheet-fact-value">${escapeHtml(birthDate)}${linkifySheetPlace(
+            person.birth?.place,
+            person.id
           )}</span>
         </div>
       </div>
       ${
-        person.death?.status
+        deathKnownOnGraph(person)
           ? `<div class="sheet-fact">
         <span class="sheet-fact-icon">${sheetIcon("death")}</span>
         <div>
           <span class="sheet-fact-label">${escapeHtml(t("death"))}</span>
-          <span class="sheet-fact-value">${escapeHtml(deathDate)}${escapeHtml(
-              formatPlaceAfterDate(person.death.place)
+          <span class="sheet-fact-value">${escapeHtml(deathDate)}${linkifySheetPlace(
+              person.death.place,
+              person.id
             )}</span>
         </div>
       </div>`
@@ -6891,7 +8223,7 @@ function renderPersonProfile(person) {
   const notesSection = renderSheetSection(
     "notes",
     t("notes"),
-    renderNotesBody(person.notes, t)
+    renderNotesBody(person.notes, t, person.id)
   );
 
   const eventsBody = events.length
@@ -6916,8 +8248,9 @@ function renderPersonProfile(person) {
               }
               ${
                 e.notes?.length
-                  ? `<p class="sheet-timeline-note">${escapeHtml(
-                      e.notes.join(" ")
+                  ? `<p class="sheet-timeline-note">${linkifyNarrativeText(
+                      e.notes.join(" "),
+                      person.id
                     )}</p>`
                   : ""
               }
@@ -6933,8 +8266,9 @@ function renderPersonProfile(person) {
     ? `<ul class="sheet-quotes sheet-quotes--evidence">${person.firstMentions
         .map(
           (q) =>
-            `<li><span class="sheet-quote-mark" aria-hidden="true">«</span><em>${escapeHtml(
-              stripQuoteMarks(q)
+            `<li><span class="sheet-quote-mark" aria-hidden="true">«</span><em>${linkifyNarrativeText(
+              stripQuoteMarks(q),
+              person.id
             )}</em></li>`
         )
         .join("")}</ul>`
@@ -6951,8 +8285,9 @@ function renderPersonProfile(person) {
     ? `<ul class="sheet-quotes">${quotes
         .map(
           (q) =>
-            `<li><span class="sheet-quote-mark" aria-hidden="true">«</span><em>${escapeHtml(
-              stripQuoteMarks(q)
+            `<li><span class="sheet-quote-mark" aria-hidden="true">«</span><em>${linkifyNarrativeText(
+              stripQuoteMarks(q),
+              person.id
             )}</em></li>`
         )
         .join("")}</ul>`
@@ -7405,8 +8740,35 @@ function showModalContent(nodeA, nodeB = null, relationInfo = null) {
   }
   modal._restoreModalWidth?.();
   bindSheetRelationJumps(content);
+  bindSheetEntityLinks(content);
   syncSheetNucleusButtons(content);
   syncFocusChip();
+}
+
+function bindSheetEntityLinks(root) {
+  if (!root || root.dataset.entityLinksBound) return;
+  root.dataset.entityLinksBound = "1";
+  root.addEventListener("click", (event) => {
+    const entity = event.target?.closest?.(".narrative-entity");
+    if (!entity || !root.contains(entity)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (entity.dataset.personId) {
+      const person =
+        (allNodes || []).find((item) => item.id === entity.dataset.personId) ||
+        narrativeRoster().find((item) => item.id === entity.dataset.personId);
+      if (!person) return;
+      showGraphLayoutForPerson();
+      focusNode(person);
+      showModalContent(person);
+      scheduleCenterGraphOnNode(person);
+      return;
+    }
+    if (entity.dataset.place) {
+      hideCharacterSheet({ refit: false });
+      showMapForPlace(entity.dataset.place);
+    }
+  });
 }
 
 /** Hide the character sheet without clearing graph focus / nucleus. */
@@ -7736,6 +9098,17 @@ function applySidecarToParsed(parsed, sidecar) {
       if (!node.death.date && extra.death_date) node.death.date = extra.death_date;
       if (!node.death.place && extra.death_place) node.death.place = extra.death_place;
     }
+    sidecarList(extra.aliases).forEach((alias) => {
+      const name = String(alias || "").trim();
+      if (!name) return;
+      if (!Array.isArray(node.nicknames)) node.nicknames = [];
+      if (node.nicknames.some((item) => String(item).toLowerCase() === name.toLowerCase())) {
+        return;
+      }
+      if (String(node.name || "").toLowerCase() === name.toLowerCase()) return;
+      node.nicknames.push(name);
+    });
+    if (node.nicknames?.length) node.nickname = node.nicknames.join(" · ");
     const opinions = extra.opinions || extra.political_opinions;
     if (extra.physical_traits && !noteHasLabel(node.notes, "Traits physiques")) {
       appendNoteLine(node, `Traits physiques : ${extra.physical_traits}`);
@@ -7786,6 +9159,13 @@ function applySidecarToParsed(parsed, sidecar) {
         return true;
       });
     }
+  });
+  sidecarList(sidecar.pair_labels).forEach((pair) => {
+    if (!pair?.label || !pair.a || !pair.b || !Array.isArray(parsed.links)) return;
+    const key = [barePersonId(pair.a), barePersonId(pair.b)].sort().join("|");
+    parsed.links.forEach((link) => {
+      if (chapterPairKey(link) === key) link.pairLabel = pair.label;
+    });
   });
   return parsed;
 }
@@ -8088,11 +9468,17 @@ function needleCoveredByLonger(hay, needle, longerNeedles) {
   return !hayHasNeedle(hayWithoutNeedles(hay, longer), needle);
 }
 
-function personScopeNeedles(node) {
+function personScopeNeedles(node, sidecar) {
   const blocked = new Set(["le roi", "roi de france", "la reine"]);
-  return [node?.name, node?.nickname, ...(node?.nicknames || [])]
+  const extra = sidecar ? sidecarPersonForNode(sidecar, node) : null;
+  return [
+    node?.name,
+    node?.nickname,
+    ...(node?.nicknames || []),
+    ...sidecarList(extra?.aliases),
+  ]
     .map((name) => foldPlaceName(name))
-    .filter((name) => name.length >= 5 && !blocked.has(name));
+    .filter((name) => name.length >= 4 && !blocked.has(name));
 }
 
 function narrativeScopeTexts(narrative) {
@@ -8110,23 +9496,19 @@ function narrativeScopeTexts(narrative) {
   return texts.filter(Boolean);
 }
 
-function collectScopePersonIds(sidecar, nodes, bookIndex, chapterIndex, scope) {
+function collectNarrativePersonIds(narrative, nodes) {
   const ids = new Set();
-  const hayParts = [];
-  sidecarChapterEntries(sidecar)
-    .filter((entry) =>
-      chapterEntryInReadingScope(entry, bookIndex, chapterIndex, scope)
-    )
-    .forEach((entry) => {
-      sidecarList(entry.narrative?.moments).forEach((moment) => {
-        sidecarList(moment?.characters).forEach((raw) => {
-          const id = resolveNarrativeCharacterId(raw, nodes);
-          if (id) ids.add(id);
-        });
-      });
-      hayParts.push(...narrativeScopeTexts(entry.narrative));
+  if (!narrative) return ids;
+  const hayParts = narrativeScopeTexts(narrative);
+  sidecarList(narrative.moments).forEach((moment) => {
+    sidecarList(moment?.characters).forEach((raw) => {
+      const id = resolveNarrativeCharacterId(raw, nodes);
+      if ((nodes || []).some((node) => node.id === id)) ids.add(id);
     });
-  const hay = foldPlaceName(hayParts.join(" \n "));
+    hayParts.push(moment?.label, moment?.summary, moment?.text, moment?.note);
+    sidecarList(moment?.characters).forEach((raw) => hayParts.push(raw));
+  });
+  const hay = foldPlaceName(hayParts.filter(Boolean).join(" \n "));
   const hits = [];
   (nodes || []).forEach((node) => {
     personScopeNeedles(node).forEach((name) => {
@@ -8140,9 +9522,43 @@ function collectScopePersonIds(sidecar, nodes, bookIndex, chapterIndex, scope) {
   return ids;
 }
 
+function collectScopePersonIds(sidecar, nodes, bookIndex, chapterIndex, scope) {
+  const ids = new Set();
+  const hayParts = [];
+  sidecarChapterEntries(sidecar)
+    .filter((entry) =>
+      chapterEntryInReadingScope(entry, bookIndex, chapterIndex, scope)
+    )
+    .forEach((entry) => {
+      sidecarList(entry.narrative?.moments).forEach((moment) => {
+        sidecarList(moment?.characters).forEach((raw) => {
+          const id = resolveNarrativeCharacterId(raw, nodes);
+          const hit = (nodes || []).find((node) => node.id === id);
+          if (hit) ids.add(hit.id);
+        });
+        hayParts.push(moment?.label, moment?.summary, moment?.text, moment?.note);
+        sidecarList(moment?.characters).forEach((raw) => hayParts.push(raw));
+      });
+      hayParts.push(entry.title, ...narrativeScopeTexts(entry.narrative));
+    });
+  const hay = foldPlaceName(hayParts.filter(Boolean).join(" \n "));
+  const hits = [];
+  (nodes || []).forEach((node) => {
+    personScopeNeedles(node, sidecar).forEach((name) => {
+      if (hayHasNeedle(hay, name)) hits.push({ id: node.id, needle: name });
+    });
+  });
+  const longer = hits.map((hit) => hit.needle);
+  hits.forEach((hit) => {
+    if (!needleCoveredByLonger(hay, hit.needle, longer)) ids.add(hit.id);
+  });
+  return ids;
+}
+
 function nodeVisibleForReadingScope(node, ctx) {
+  if (!isSidecarGateVisible(node.visibleFrom, ctx)) return false;
   const scope = readingScopeValue(graphFilters.scope);
-  if (scope === "series") return isSidecarGateVisible(node.visibleFrom, ctx);
+  if (scope === "series") return true;
   if (ctx?.personIds?.has(node.id)) return true;
   const gate = node.visibleFrom;
   if (!gate || typeof gate !== "object") return false;
@@ -8263,6 +9679,8 @@ document.addEventListener("DOMContentLoaded", function () {
   let importedFullLinks = null;
   let lastHorizonBook = 0;
   let lastHorizonChapter = 0;
+  let catalogFullNodes = null;
+  let catalogFullLinks = null;
 
   function cloneGraphLinks(links) {
     return (links || []).map((l) => ({
@@ -8288,6 +9706,7 @@ document.addEventListener("DOMContentLoaded", function () {
   }
 
   function applyChapterHorizon(bookIndex, chapterIndex) {
+    writeFiltersToDom();
     lastHorizonBook = Number(bookIndex || 0);
     lastHorizonChapter = Number(chapterIndex || 0);
     applyPlacesForReadingScope(lastHorizonBook, lastHorizonChapter);
@@ -8333,21 +9752,47 @@ document.addEventListener("DOMContentLoaded", function () {
     rebuildCurrentGraph();
   }
 
+  function applyCatalogChapterScope() {
+    writeFiltersToDom();
+    if (!catalogFullNodes) {
+      if (window.allNodes?.length) rebuildCurrentGraph();
+      return;
+    }
+    const scope = readingScopeValue(graphFilters.scope);
+    let visible = catalogFullNodes;
+    if (scope === "chapter") {
+      const ids = collectNarrativePersonIds(currentNarrative, catalogFullNodes);
+      if (ids.size) visible = catalogFullNodes.filter((node) => ids.has(node.id));
+    }
+    const idSet = new Set(visible.map((node) => node.id));
+    window.allNodes = visible.map((node) => ({ ...node }));
+    window.allLinks = cloneGraphLinks(catalogFullLinks).filter((link) => {
+      const source = typeof link.source === "object" ? link.source.id : link.source;
+      const target = typeof link.target === "object" ? link.target.id : link.target;
+      return idSet.has(source) && idSet.has(target);
+    });
+    rebuildCurrentGraph();
+  }
+
   window.reapplyReadingScope = function reapplyReadingScope() {
     if (importedFullNodes || activeSidecar) {
       applyChapterHorizon(lastHorizonBook, lastHorizonChapter);
       return;
     }
+    if (catalogFullNodes) {
+      applyCatalogChapterScope();
+      return;
+    }
     if (window.allNodes?.length) rebuildCurrentGraph();
   };
 
-  function applyParsedGraph(parsedData) {
+  function applyParsedGraph(parsedData, deferRebuild) {
     importedFullNodes = parsedData.nodes.map((n) => ({ ...n }));
     importedFullLinks = cloneGraphLinks(parsedData.links);
     stampLayoutAnchors(importedFullNodes, importedFullLinks);
     window.allNodes = importedFullNodes.map((n) => ({ ...n }));
     window.allLinks = cloneGraphLinks(importedFullLinks);
-    rebuildCurrentGraph();
+    if (!deferRebuild) rebuildCurrentGraph();
     enrichLinkTooltips();
   }
 
@@ -8362,7 +9807,9 @@ document.addEventListener("DOMContentLoaded", function () {
       Number(meta.bookIndex || 0),
       Number(meta.chapterIndex || 0)
     );
-    applyParsedGraph(parsedData);
+    const deferBook = Number(meta.bookIndex || 0);
+    const deferChapter = Number(meta.chapterIndex || 0);
+    applyParsedGraph(parsedData, Boolean(deferBook || deferChapter));
 
     const chapter = sidecar
       ? pickSidecarChapter(sidecar, meta.chapterIndex, meta.bookIndex)
@@ -8409,6 +9856,7 @@ document.addEventListener("DOMContentLoaded", function () {
     if (horizonBook || horizonChapter) {
       applyChapterHorizon(horizonBook, horizonChapter);
     }
+    writeFiltersToDom();
     setLibraryCollapsed(true);
   }
 
@@ -8586,11 +10034,20 @@ document.addEventListener("DOMContentLoaded", function () {
         : "";
       const canJump = Boolean(state.book_index || state.chapter_index);
       const onLive = canJump && isViewingLiveChapter(state);
+      const loading = Boolean(liveChapterLoading || state.snapshot_pending);
+      el.classList.toggle("is-loading", loading);
       html = `<span class="live-companion-dot" aria-hidden="true"></span>
       <span class="live-companion-status">${escapeHtml(pageLabel)}</span>
+      ${
+        loading
+          ? `<span class="live-companion-loading">${escapeHtml(
+              window.t("liveChapterLoading")
+            )}</span>`
+          : ""
+      }
       ${syncLabel ? `<span class="live-companion-meta">${escapeHtml(syncLabel)}</span>` : ""}
       ${
-        canJump && !onLive
+        canJump && !onLive && !loading
           ? `<button type="button" class="btn btn-primary live-go-chapter" id="liveGoChapter">${escapeHtml(
               window.t("liveGoToChapter")
             )}</button>`
@@ -9018,8 +10475,8 @@ document.addEventListener("DOMContentLoaded", function () {
         throw new Error("Received HTML instead of a .ged file");
       }
       const parsedData = parseGedcom(gedcomData);
-      window.allNodes = parsedData.nodes.map((n) => ({ ...n }));
-      window.allLinks = parsedData.links.map((l) => ({
+      catalogFullNodes = parsedData.nodes.map((n) => ({ ...n }));
+      catalogFullLinks = parsedData.links.map((l) => ({
         source: l.source,
         target: l.target,
         relation: l.relation,
@@ -9027,6 +10484,8 @@ document.addEventListener("DOMContentLoaded", function () {
         notes: l.notes,
         citations: l.citations,
       }));
+      window.allNodes = catalogFullNodes.map((n) => ({ ...n }));
+      window.allLinks = cloneGraphLinks(catalogFullLinks);
       rebuildCurrentGraph();
       enrichLinkTooltips();
       const catalogBook = (window.__catalogBooks || []).find((book) =>
@@ -9067,6 +10526,7 @@ document.addEventListener("DOMContentLoaded", function () {
         sequence,
         sequence.findIndex((entry) => normalizeFilePath(entry.file) === file)
       );
+      applyCatalogChapterScope();
       // Free the graph after picking a chapter (desktop + mobile)
       setLibraryCollapsed(true);
     } catch (error) {
@@ -9162,6 +10622,7 @@ document.addEventListener("DOMContentLoaded", function () {
 
   function refreshLocale() {
     window.applyStaticI18n();
+    syncMapLayoutToggle();
     if (isKoreaderMode()) {
       applyKoreaderModeChrome();
       setLibraryStatus(window.t("koreaderLibraryHint"));
@@ -9240,9 +10701,13 @@ document.addEventListener("DOMContentLoaded", function () {
     if (!pop || !toggle) return;
     pop.classList.toggle("is-hidden", !open);
     toggle.setAttribute("aria-expanded", open ? "true" : "false");
+    const library = document.getElementById("library");
     if (open) {
       setFiltersPopoverOpen(false);
       setSettingsPopoverOpen(false);
+      bringOverlayToFront(library);
+    } else if (document.getElementById("settingsPopover")?.classList.contains("is-hidden")) {
+      clearOverlayFront(library);
     }
   }
 
@@ -9252,9 +10717,13 @@ document.addEventListener("DOMContentLoaded", function () {
     if (!pop || !toggle) return;
     pop.classList.toggle("is-hidden", !open);
     toggle.setAttribute("aria-expanded", open ? "true" : "false");
+    const library = document.getElementById("library");
     if (open) {
       setFiltersPopoverOpen(false);
       setHelpPopoverOpen(false);
+      bringOverlayToFront(library);
+    } else if (document.getElementById("helpPopover")?.classList.contains("is-hidden")) {
+      clearOverlayFront(library);
     }
   }
 
@@ -9299,6 +10768,14 @@ document.addEventListener("DOMContentLoaded", function () {
       setLayoutMode(btn.dataset.layout);
       rebuildCurrentGraph();
     });
+  });
+  document.getElementById("mapLayoutToggle")?.addEventListener("click", () => {
+    if (getLayoutMode() === "map") {
+      setLayoutMode(lastGraphLayout || "genealogy");
+    } else {
+      setLayoutMode("map");
+    }
+    rebuildCurrentGraph();
   });
 
   let spreadTimer = null;
@@ -9419,6 +10896,9 @@ document.addEventListener("DOMContentLoaded", function () {
     legend.classList.toggle("is-collapsed", collapsed);
     toggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
     localStorage.setItem("cm_legend_collapsed", collapsed ? "1" : "0");
+    const chrome = document.querySelector(".graph-br-chrome");
+    if (collapsed) clearOverlayFront(chrome);
+    else bringOverlayToFront(chrome);
   }
 
   const narrowViewport = () =>
@@ -9984,6 +11464,7 @@ document.addEventListener("DOMContentLoaded", function () {
     document.getElementById("liveCompanion")?.addEventListener("click", (event) => {
       const btn = event.target.closest("#liveGoChapter");
       if (!btn || btn.disabled) return;
+      followLiveChapter = true;
       goToLiveChapter();
     });
     document.getElementById("placeBarMinimize")?.addEventListener("click", () => {
@@ -10006,72 +11487,173 @@ document.addEventListener("DOMContentLoaded", function () {
 
   let liveRevision = 0;
   let livePositionStamp = "";
-  async function startLiveCompanion() {
+  let livePullInFlight = null;
+  let liveChapterLoading = false;
+  let followLiveChapter = true;
+  let lastLiveChapterKey = "";
+  let lastLiveGedText = "";
+  let lastLiveSidecarText = "";
+
+  function liveChapterKey(state) {
+    return `${state?.book_index || 0}:${state?.chapter_index || 0}`;
+  }
+
+  function viewMatchesChapterKey(key) {
+    if (!key) return false;
+    const [book, chapter] = String(key).split(":");
+    const view = currentViewChapter();
+    return (
+      Number(view.book || 0) === Number(book || 0) &&
+      Number(view.chapter || 0) === Number(chapter || 0)
+    );
+  }
+
+  function liveFileUrl(token, state, name) {
+    return (
+      `/api/live/file?token=${encodeURIComponent(token)}` +
+      `&series=${encodeURIComponent(state.series_slug)}` +
+      `&name=${encodeURIComponent(name)}` +
+      `&_=${Date.now()}`
+    );
+  }
+
+  async function pullLiveCompanion(options = {}) {
+    const force = Boolean(options.force);
     const params = new URLSearchParams(window.location.search);
     const token = companionToken();
-    if (!token || params.get("live") !== "1") return;
-    setLiveCompanionBanner({ series_name: window.t("liveWaiting") });
-    const tick = async () => {
-      try {
-        const res = await fetch(`/api/live/state?token=${encodeURIComponent(token)}`, {
+    if (!token || params.get("live") !== "1") {
+      if (force) window.location.reload();
+      return false;
+    }
+    if (livePullInFlight) return livePullInFlight;
+    livePullInFlight = (async () => {
+      const res = await fetch(
+        `/api/live/state?token=${encodeURIComponent(token)}&_=${Date.now()}`,
+        { cache: "no-store" }
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const state = data.state;
+      if (!state) {
+        setLiveCompanionBanner({ series_name: window.t("liveWaiting") });
+        return false;
+      }
+      window.__liveState = state;
+      const chapterKey = liveChapterKey(state);
+      const chapterMoved = Boolean(lastLiveChapterKey && chapterKey !== lastLiveChapterKey);
+      const wasFollowing = !lastLiveChapterKey || viewMatchesChapterKey(lastLiveChapterKey);
+      if (chapterMoved) followLiveChapter = wasFollowing;
+      if ((chapterMoved || state.snapshot_pending) && followLiveChapter) {
+        liveChapterLoading = true;
+      }
+      setLiveCompanionBanner(state);
+      const revisionChanged = Boolean(state.revision && state.revision !== liveRevision);
+      if (force || revisionChanged) {
+        liveChapterLoading = true;
+        setLiveCompanionBanner(state);
+        liveRevision = state.revision || liveRevision;
+        const gedRes = await fetch(liveFileUrl(token, state, state.ged), {
           cache: "no-store",
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        const state = data.state;
-        if (!state) {
-          setLiveCompanionBanner({ series_name: window.t("liveWaiting") });
-          return;
-        }
-        window.__liveState = state;
-        setLiveCompanionBanner(state);
-        if (state.revision && state.revision !== liveRevision) {
-          liveRevision = state.revision;
-          const gedRes = await fetch(
-            `/api/live/file?token=${encodeURIComponent(token)}&series=${encodeURIComponent(
-              state.series_slug
-            )}&name=${encodeURIComponent(state.ged)}`
-          );
-          const ged = await gedRes.text();
-          let sidecar = null;
-          if (state.sidecar) {
-            const sideRes = await fetch(
-              `/api/live/file?token=${encodeURIComponent(token)}&series=${encodeURIComponent(
-                state.series_slug
-              )}&name=${encodeURIComponent(state.sidecar)}`
-            );
-            if (sideRes.ok) sidecar = normalizeSidecarPayload(await sideRes.json());
-          }
-          pendingSidecar = sidecar;
-          applyImportedGedcom(ged, {
-            fileName: state.ged,
-            sidecar,
-            bookTitle: state.series_name,
-            chapterLabel: window.t("chapterN", { n: state.chapter_index || "?" }),
-            chapterIndex: state.chapter_index,
-            bookIndex: state.book_index,
+        if (!gedRes.ok) throw new Error(`HTTP ${gedRes.status}`);
+        const ged = await gedRes.text();
+        let sidecar = null;
+        let sidecarText = "";
+        if (state.sidecar) {
+          const sideRes = await fetch(liveFileUrl(token, state, state.sidecar), {
+            cache: "no-store",
           });
-          lastLiveMomentKey = "";
-          applyLiveReadingPosition(state);
-          setLiveCompanionBanner(state);
-        } else {
-          const stamp = [
-            state.book_index || 0,
-            state.chapter_index || 0,
-            state.page || 0,
-            state.position_updated_at || "",
-          ].join(":");
-          if (stamp !== livePositionStamp) {
-            livePositionStamp = stamp;
-            applyLiveReadingPosition(state);
+          if (sideRes.ok) {
+            sidecarText = await sideRes.text();
+            sidecar = normalizeSidecarPayload(JSON.parse(sidecarText));
           }
         }
-        livePositionStamp = [
+        if (!force && ged === lastLiveGedText && sidecarText === lastLiveSidecarText) {
+          if (followLiveChapter) goToLiveChapter();
+          else applyLiveReadingPosition(state);
+          liveChapterLoading = Boolean(state.snapshot_pending);
+          setLiveCompanionBanner(state);
+          lastLiveChapterKey = chapterKey;
+          return true;
+        }
+        lastLiveGedText = ged;
+        lastLiveSidecarText = sidecarText;
+        pendingSidecar = sidecar;
+        applyImportedGedcom(ged, {
+          fileName: state.ged,
+          sidecar,
+          bookTitle: state.series_name,
+          chapterLabel: window.t("chapterN", { n: state.chapter_index || "?" }),
+          chapterIndex: state.chapter_index,
+          bookIndex: state.book_index,
+        });
+        lastLiveMomentKey = "";
+        if (followLiveChapter) goToLiveChapter();
+        else applyLiveReadingPosition(state);
+        liveChapterLoading = Boolean(state.snapshot_pending);
+        setLiveCompanionBanner(state);
+      } else {
+        const stamp = [
           state.book_index || 0,
           state.chapter_index || 0,
           state.page || 0,
           state.position_updated_at || "",
         ].join(":");
+        if (stamp !== livePositionStamp) {
+          livePositionStamp = stamp;
+          if (followLiveChapter && chapterMoved) goToLiveChapter();
+          else applyLiveReadingPosition(state);
+        }
+        if (!state.snapshot_pending && (!followLiveChapter || isViewingLiveChapter(state))) {
+          liveChapterLoading = false;
+        }
+        setLiveCompanionBanner(state);
+      }
+      lastLiveChapterKey = chapterKey;
+      livePositionStamp = [
+        state.book_index || 0,
+        state.chapter_index || 0,
+        state.page || 0,
+        state.position_updated_at || "",
+      ].join(":");
+      return true;
+    })();
+    try {
+      return await livePullInFlight;
+    } finally {
+      livePullInFlight = null;
+    }
+  }
+
+  async function refreshLiveCompanionFromButton() {
+    const button = document.getElementById("liveRefresh");
+    if (button) {
+      button.disabled = true;
+      button.classList.add("is-busy");
+    }
+    try {
+      await pullLiveCompanion({ force: true });
+    } catch (error) {
+      setLiveCompanionBanner({ series_name: error.message });
+    } finally {
+      if (button) {
+        button.disabled = false;
+        button.classList.remove("is-busy");
+      }
+    }
+  }
+
+  async function startLiveCompanion() {
+    const params = new URLSearchParams(window.location.search);
+    const token = companionToken();
+    document.getElementById("liveRefresh")?.addEventListener("click", () => {
+      refreshLiveCompanionFromButton();
+    });
+    if (!token || params.get("live") !== "1") return;
+    setLiveCompanionBanner({ series_name: window.t("liveWaiting") });
+    const tick = async () => {
+      try {
+        await pullLiveCompanion();
       } catch (error) {
         setLiveCompanionBanner({ series_name: error.message });
       }

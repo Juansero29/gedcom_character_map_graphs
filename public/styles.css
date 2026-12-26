@@ -129,6 +129,7 @@ a {
 
 .app-shell.library-collapsed .library {
   opacity: 0;
+  visibility: hidden;
   border-right-color: transparent;
   pointer-events: none;
 }
@@ -802,6 +803,27 @@ html[data-theme="dark"] .sheet-avatar {
   display: none;
 }
 
+.place-chrome-toggle.is-active {
+  color: var(--accent-hover);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: var(--accent-soft);
+}
+
+.live-refresh.is-busy i {
+  animation: live-refresh-spin 0.8s linear infinite;
+}
+
+.live-refresh:disabled {
+  cursor: progress;
+  opacity: 0.7;
+}
+
+@keyframes live-refresh-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .place-bar-min-label {
   display: none;
   overflow: hidden;
@@ -935,6 +957,21 @@ html[data-theme="dark"] .sheet-avatar {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
 }
 
+.live-companion.is-loading .live-companion-dot {
+  animation: live-companion-pulse 1s ease-in-out infinite;
+}
+
+.live-companion-loading {
+  color: var(--slate);
+  font-size: 0.76rem;
+}
+
+@keyframes live-companion-pulse {
+  0%,
+  100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+
 .live-companion-status,
 .live-companion-meta {
   color: var(--slate);
@@ -974,6 +1011,29 @@ body.koreader-mode .library-scroll {
   flex-direction: column;
 }
 
+.app-update-btn {
+  position: absolute;
+  top: 68px;
+  left: 50%;
+  z-index: 28;
+  transform: translateX(-50%);
+  max-width: calc(100% - 28px);
+  padding: 10px 16px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font: 700 14px/1.2 var(--font-body);
+  box-shadow: var(--shadow-soft);
+  cursor: pointer;
+}
+
+.app-update-btn[hidden] {
+  display: none;
+}
+
+/* Shown only when the open page is older than the served site. */
+
 .stage-topbar {
   position: absolute;
   top: 14px;
@@ -988,6 +1048,12 @@ body.koreader-mode .library-scroll {
 
 .stage-topbar > * {
   pointer-events: auto;
+}
+
+.stage-topbar.is-overlay-front,
+.graph-br-chrome.is-overlay-front,
+.library.is-overlay-front {
+  z-index: 80;
 }
 
 .layout-switch {
@@ -1121,6 +1187,31 @@ body.koreader-mode .library-scroll {
   font-size: 9.5px;
   font-weight: 600;
   fill: var(--slate);
+}
+
+.chapter-link-label-bg {
+  fill: var(--label-bg-strong, #fffdf8);
+  stroke: rgba(20, 25, 31, 0.22);
+  stroke-width: 0.8;
+  opacity: 1;
+}
+
+.chapter-link-label-text {
+  font-size: 13px;
+  font-weight: 700;
+  fill: var(--ink);
+  paint-order: stroke fill;
+}
+
+.chapter-link-labels {
+  pointer-events: none;
+}
+
+.node.is-dimmed .node-label,
+.node-label-root.is-dimmed .node-label,
+.node.is-dimmed .node-year,
+.node-label-root.is-dimmed .node-year {
+  fill: var(--ink-soft);
 }
 
 .node {
@@ -2014,6 +2105,11 @@ html[data-theme="dark"] .places-map .leaflet-tile-pane {
   color: #9a3412;
 }
 
+.person-sheet .narrative-entity {
+  text-decoration-style: wavy;
+  text-underline-offset: 3px;
+}
+
 .narrative-ticks {
   position: absolute;
   left: 8px;
@@ -2388,6 +2484,10 @@ html[data-theme="dark"] .places-map .leaflet-tile-pane {
 }
 
 @media (max-width: 900px) {
+  .app-update-btn {
+    top: calc(max(10px, env(safe-area-inset-top, 0px)) + 108px);
+  }
+
   .place-bar {
     top: calc(max(10px, env(safe-area-inset-top, 0px)) + 50px);
     left: max(10px, env(safe-area-inset-left, 0px));
@@ -3255,6 +3355,7 @@ body.is-resizing-cols {
 
 .link-tooltip,
 .tooltip {
+  z-index: 50;
   font-family: var(--font-body);
   font-size: 14px;
   border-radius: 10px;
@@ -3486,16 +3587,19 @@ body.is-resizing-cols {
     box-shadow: var(--shadow);
     opacity: 1;
     pointer-events: auto;
+    visibility: visible;
     z-index: 40;
   }
 
   .app-shell.library-collapsed .library {
     opacity: 1;
+    visibility: hidden;
   }
 
   .library.is-mobile-open {
     transform: none;
     pointer-events: auto;
+    visibility: visible;
   }
 
   .library-scrim {

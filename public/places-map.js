@@ -193,6 +193,43 @@
     return 12;
   }
 
+  function visibleMapInsets(map) {
+    const host = map.getContainer();
+    const box = host.getBoundingClientRect();
+    let top = 0;
+    let bottom = 0;
+    const chrome = [
+      document.querySelector("#graphContainer .place-bar:not(.is-hidden)"),
+      document.querySelector("#graphContainer .stage-topbar"),
+    ];
+    chrome.forEach((el) => {
+      if (!el || el.hidden) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.height < 2 || rect.bottom <= box.top || rect.top >= box.bottom) return;
+      top = Math.max(top, rect.bottom - box.top + 8);
+    });
+    const panel = document.getElementById("narrativePanel");
+    if (panel && !panel.classList.contains("is-hidden")) {
+      const face = panel.classList.contains("is-collapsed")
+        ? panel
+        : document.getElementById("narrativeBody") || panel;
+      const rect = face.getBoundingClientRect();
+      if (rect.height > 2) bottom = Math.max(bottom, box.bottom - rect.top + 8);
+    }
+    if (box.height - top - bottom < 80) return { top: 0, bottom: 0, box };
+    return { top, bottom, box };
+  }
+
+  function centerMapOn(map, lat, lon, zoom) {
+    map.setView([lat, lon], zoom, { animate: false });
+    const insets = visibleMapInsets(map);
+    const mapCenterY = insets.box.top + insets.box.height / 2;
+    const visibleCenterY = insets.box.top + insets.top + (insets.box.height - insets.top - insets.bottom) / 2;
+    const dy = mapCenterY - visibleCenterY;
+    // Instant pan: a Leaflet popup stops an in-flight pan animation and pulls the place back.
+    if (Math.abs(dy) > 1) map.panBy([0, dy], { animate: false });
+  }
+
   function render() {
     const map = ensureMap();
     if (!map || !state.layer) return;
@@ -227,7 +264,11 @@
         fillColor: isActive ? "#fb923c" : "#5eead4",
         fillOpacity: km ? 0.55 : 0.9,
       });
-      marker.bindPopup(popupHtml(place));
+      marker.bindPopup(popupHtml(place), { autoPan: false });
+      marker.on("click", () => {
+        if (state.focusPlace && state.focusPlace.name === place.name) return;
+        window.PlacesMap.focusPlace(place);
+      });
       marker.addTo(state.layer);
       state.markers.set(place.name, marker);
       bounds.push([lat, lon]);
@@ -278,16 +319,30 @@
     }
 
     map.invalidateSize();
+    const insets = visibleMapInsets(map);
     if (state.focusPlace) {
-      map.setView(
-        [Number(state.focusPlace.lat), Number(state.focusPlace.lon)],
+      centerMapOn(
+        map,
+        Number(state.focusPlace.lat),
+        Number(state.focusPlace.lon),
         Math.max(map.getZoom() || 6, focusZoom(state.focusPlace))
       );
       const marker = state.markers.get(state.focusPlace.name);
       if (marker) marker.openPopup();
-    } else if (active) map.setView([Number(active.lat), Number(active.lon)], Math.max(map.getZoom() || 6, 7));
-    else if (bounds.length) map.fitBounds(bounds, { padding: [28, 28], maxZoom: 8 });
-    else map.setView([46.6, 2.4], 5);
+    } else if (active) {
+      centerMapOn(
+        map,
+        Number(active.lat),
+        Number(active.lon),
+        Math.max(map.getZoom() || 6, 7)
+      );
+    } else if (bounds.length) {
+      map.fitBounds(bounds, {
+        paddingTopLeft: [28, Math.max(28, insets.top)],
+        paddingBottomRight: [28, Math.max(28, insets.bottom)],
+        maxZoom: 8,
+      });
+    } else map.setView([46.6, 2.4], 5);
   }
 
   function findPlace(text) {
