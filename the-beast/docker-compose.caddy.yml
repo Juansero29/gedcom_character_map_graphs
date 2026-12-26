@@ -1,0 +1,20 @@
+services:
+  caddy-proxy:
+    build:
+      context: .
+      dockerfile: caddy.Dockerfile
+    container_name: caddy-proxy
+    ports:
+      - "3443:443"
+    volumes:
+      - ./data/caddy:/data
+      - ./Caddyfile:/etc/caddy/Caddyfile
+    networks:
+      - companion-network
+    environment:
+      - DUCKDNS_TOKEN=6892c68f-a9ca-4a84-a1a8-057aee4501ce
+
+networks:
+  companion-network:
+    name: gedcom_character_map_graphs_default
+
