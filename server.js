@@ -112,7 +112,9 @@ app.post("/api/live/sync", (req, res) => {
       series_slug: slug,
       series_name: body.series_name || previous.series_name || slug,
       book_index: Number(body.book_index || previous.book_index || 0),
-      chapter_index: Number(body.chapter_index || previous.chapter_index || 0),
+      chapter_index: body.chapter_index == null || body.chapter_index === ""
+        ? Number(previous.chapter_index || 0)
+        : Number(body.chapter_index),
       page: Number(body.page || 0),
       ch_start_page: Number(body.ch_start_page || previous.ch_start_page || 0) || null,
       ch_end_page: Number(body.ch_end_page || previous.ch_end_page || 0) || null,
@@ -130,8 +132,8 @@ app.post("/api/live/sync", (req, res) => {
         Boolean(body.snapshot_pending) ||
         Number(body.book_index || previous.book_index || 0) !==
           Number(previous.book_index || 0) ||
-        Number(body.chapter_index || previous.chapter_index || 0) !==
-          Number(previous.chapter_index || 0),
+        Number(body.chapter_index ?? previous.chapter_index ?? 0) !==
+          Number(previous.chapter_index ?? 0),
     };
     fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(state, null, 2));
     fs.writeFileSync(path.join(DATA_DIR, "live", "latest.json"), JSON.stringify(state));
@@ -155,7 +157,7 @@ app.post("/api/live/sync", (req, res) => {
     series_slug: slug,
     series_name: body.series_name || slug,
     book_index: Number(body.book_index || 0),
-    chapter_index: Number(body.chapter_index || 0),
+    chapter_index: Number(body.chapter_index ?? 0),
     page: Number(body.page || 0),
     ch_start_page: Number(body.ch_start_page || 0) || null,
     ch_end_page: Number(body.ch_end_page || 0) || null,

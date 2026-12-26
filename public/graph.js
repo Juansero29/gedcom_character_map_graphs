@@ -16,6 +16,12 @@ let nodeDragMoved = false;
 /** Deferred single-click focus — cancelled when a dblclick activates the family nucleus. */
 let nodeClickTimer = null;
 const NODE_CLICK_DELAY_MS = 280;
+function shownChapter(n) {
+  if (n === 0 || n === "0") return 0;
+  if (n === null || n === undefined || n === "") return "?";
+  return n;
+}
+
 function getTheme() {
   return localStorage.getItem("cm_theme") === "dark" ? "dark" : "light";
 }
@@ -1363,10 +1369,13 @@ function kinshipRole(relation) {
     .replace(/[\u0300-\u036f]/g, "")
     .trim()
     .toLowerCase();
-  if (raw === "uncle" || raw === "oncle" || raw === "aunt" || raw === "tante") {
+  if (
+    raw === "uncle" || raw === "oncle" || raw === "aunt" || raw === "tante" ||
+    raw === "onkel" || raw === "tio" || raw === "tia" || raw === "zio" || raw === "zia"
+  ) {
     return "uncle";
   }
-  if (raw === "nephew" || raw === "neveu" || raw === "niece") return "nephew";
+  if (raw === "nephew" || raw === "neveu" || raw === "niece" || raw === "neffe" || raw === "nichte") return "nephew";
   if (
     raw === "grandparent" ||
     raw === "grandfather" ||
@@ -1374,7 +1383,15 @@ function kinshipRole(relation) {
     raw === "grand-pere" ||
     raw === "grand-mere" ||
     raw === "grandpere" ||
-    raw === "grandmere"
+    raw === "grandmere" ||
+    raw === "grand-parent" ||
+    raw === "grand parent" ||
+    raw === "grossvater" ||
+    raw === "grossmutter" ||
+    raw === "abuelo" ||
+    raw === "abuela" ||
+    raw === "nonno" ||
+    raw === "nonna"
   ) {
     return "grandparent";
   }
@@ -1385,7 +1402,9 @@ function kinshipRole(relation) {
     raw === "petit-fils" ||
     raw === "petite-fille" ||
     raw === "petit fils" ||
-    raw === "petite fille"
+    raw === "petite fille" ||
+    raw === "petit-enfant" ||
+    raw === "petit enfant"
   ) {
     return "grandchild";
   }
@@ -10219,7 +10238,7 @@ document.addEventListener("DOMContentLoaded", function () {
       fileName: gedName || fallbackName,
       sidecar,
       bookTitle: manifest.series_name || sidecar?.series_name || window.t("customFile"),
-      chapterLabel: chapterIndex
+      chapterLabel: chapterIndex || chapterIndex === 0
         ? window.t("chapterN", { n: chapterIndex })
         : gedName,
       chapterIndex,
@@ -10243,7 +10262,7 @@ document.addEventListener("DOMContentLoaded", function () {
   }
 
   function isViewingLiveChapter(state) {
-    if (!state?.book_index && !state?.chapter_index) return false;
+    if (state?.book_index == null && state?.chapter_index == null) return false;
     const view = currentViewChapter();
     return (
       Number(view.book || 0) === Number(state.book_index || 0) &&
@@ -10277,7 +10296,7 @@ document.addEventListener("DOMContentLoaded", function () {
         setGraphChrome({
           ...window.__nowPlaying,
           bookTitle: entry.bookTitle || window.__nowPlaying.bookTitle,
-          chapterLabel: window.t("chapterN", { n: entry.chapterIndex || "?" }),
+          chapterLabel: window.t("chapterN", { n: shownChapter(entry.chapterIndex) }),
           chapterTitle: entry.title || window.__nowPlaying.chapterTitle,
           bookIndex: entry.bookIndex,
           chapterIndex: entry.chapterIndex,
@@ -10316,12 +10335,12 @@ document.addEventListener("DOMContentLoaded", function () {
       applyPlaceChromeMode();
       return;
     }
-    if (state.series_slug || state.book_index || state.chapter_index) {
+    if (state.series_slug || state.book_index || state.chapter_index || state.chapter_index === 0) {
       window.__liveState = state;
     }
     el.classList.remove("is-hidden");
     let html = "";
-    if (!state.book_index && !state.chapter_index && !state.updated_at) {
+    if (state.book_index == null && state.chapter_index == null && !state.updated_at) {
       html = `<span class="live-companion-dot" aria-hidden="true"></span>
         <span class="live-companion-status">${escapeHtml(
           state.series_name || window.t("liveWaiting")
@@ -10332,7 +10351,7 @@ document.addEventListener("DOMContentLoaded", function () {
       const syncLabel = syncIso
         ? window.t("liveLastSync", { when: formatLiveSyncTime(syncIso) })
         : "";
-      const canJump = Boolean(state.book_index || state.chapter_index);
+      const canJump = state.book_index != null || state.chapter_index != null;
       const onLive = canJump && isViewingLiveChapter(state);
       const loading = Boolean(liveChapterLoading || state.snapshot_pending);
       el.classList.toggle("is-loading", loading);
@@ -11278,7 +11297,7 @@ document.addEventListener("DOMContentLoaded", function () {
   }
 
   function chapterOptionLabel(chapterIndex, title) {
-    const n = chapterIndex || "?";
+    const n = shownChapter(chapterIndex);
     if (title) return window.t("placeChapterOption", { n, title });
     return window.t("placeChapterOnly", { n });
   }
@@ -11435,7 +11454,7 @@ document.addEventListener("DOMContentLoaded", function () {
       label.textContent = entry
         ? window.t("narrativeChapterOf", {
             book: entry.bookIndex || "?",
-            chapter: entry.chapterIndex || "?",
+            chapter: shownChapter(entry.chapterIndex),
           })
         : "";
     }
@@ -11470,7 +11489,7 @@ document.addEventListener("DOMContentLoaded", function () {
         ...window.__nowPlaying,
         seriesTitle: entry.seriesTitle || window.__nowPlaying.seriesTitle,
         bookTitle: entry.bookTitle || window.__nowPlaying.bookTitle,
-        chapterLabel: window.t("chapterN", { n: entry.chapterIndex || "?" }),
+        chapterLabel: window.t("chapterN", { n: shownChapter(entry.chapterIndex) }),
         chapterTitle: entry.title || window.__nowPlaying.chapterTitle,
         bookIndex: entry.bookIndex,
         chapterIndex: entry.chapterIndex,
@@ -11585,8 +11604,8 @@ document.addEventListener("DOMContentLoaded", function () {
     select.innerHTML = entries
       .map((entry) => {
         const label = entry.title
-          ? `${entry.chapterIndex || "?"} · ${entry.title}`
-          : window.t("chapterN", { n: entry.chapterIndex || "?" });
+          ? `${shownChapter(entry.chapterIndex)} · ${entry.title}`
+          : window.t("chapterN", { n: shownChapter(entry.chapterIndex) });
         const value = `${entry.bookIndex || 0}:${entry.chapterIndex || 0}`;
         return `<option value="${escapeHtml(value)}">${escapeHtml(label)}</option>`;
       })
@@ -11619,7 +11638,7 @@ document.addEventListener("DOMContentLoaded", function () {
             (activeSidecar?.books || []).find(
               (book) => Number(book.index) === Number(entry.bookIndex)
             )?.title || window.__nowPlaying.bookTitle,
-          chapterLabel: window.t("chapterN", { n: entry.chapterIndex || "?" }),
+          chapterLabel: window.t("chapterN", { n: shownChapter(entry.chapterIndex) }),
           chapterTitle: entry.title || window.__nowPlaying.chapterTitle,
           bookIndex: entry.bookIndex,
           chapterIndex: entry.chapterIndex,
@@ -11999,7 +12018,7 @@ document.addEventListener("DOMContentLoaded", function () {
           fileName: state.ged,
           sidecar,
           bookTitle: state.series_name,
-          chapterLabel: window.t("chapterN", { n: state.chapter_index || "?" }),
+          chapterLabel: window.t("chapterN", { n: shownChapter(state.chapter_index) }),
           chapterIndex: state.chapter_index,
           bookIndex: state.book_index,
         });
