@@ -151,6 +151,10 @@ let graphDiameter = 0;
 /** Undirected adjacency for family links only (parent / spouse / sibling). */
 let familyAdj = new Map();
 let currentLinkDepth = 0;
+/** Full unfiltered node set from the last imported .ged (for nucleus override). */
+let importedFullNodes = null;
+/** Full unfiltered link set from the last imported .ged (for nucleus override). */
+let importedFullLinks = null;
 /** @type {"upto" | "exact" | "all"} */
 let currentLinkDepthMode = (() => {
   const raw = localStorage.getItem("cm_link_depth_mode");
@@ -2465,13 +2469,42 @@ function restoreFocusNeighborSpread({ animate = true } = {}) {
 function getFilteredGraphData() {
   const sourceNodes = window.allNodes || [];
   const sourceLinks = window.allLinks || [];
-  const nodes = sourceNodes.filter(nodeMatchesGraphFilters);
+  const fullNodes = importedFullNodes || sourceNodes;
+  const fullLinks = importedFullLinks || sourceLinks;
+  let nodes = sourceNodes.filter(nodeMatchesGraphFilters);
+
+  // When the family nucleus is active, force-include the focused character's
+  // spouse / parents / children / siblings even if the chapter filter hides them.
+  let nucleusIds = null;
+  if (focusScope === "nucleus" && lastFocusedNode) {
+    nucleusIds = familyNucleusIds(lastFocusedNode.id, nucleusKind, fullLinks);
+    const nucleusNodes = fullNodes.filter((n) => nucleusIds.has(n.id));
+    const existingIds = new Set(nodes.map((n) => n.id));
+    nucleusNodes.forEach((n) => {
+      if (!existingIds.has(n.id)) nodes.push(n);
+    });
+  }
+
   const ids = new Set(nodes.map((n) => n.id));
-  const links = sourceLinks.filter((l) => {
+  let links = sourceLinks.filter((l) => {
     const { sourceId, targetId } = linkEnds(l);
     if (!ids.has(sourceId) || !ids.has(targetId)) return false;
     return linkMatchesKindFilter(l);
   });
+
+  // Also force-include family links between nucleus members.
+  if (nucleusIds) {
+    const nucleusLinks = fullLinks.filter((l) => {
+      const { sourceId, targetId } = linkEnds(l);
+      return nucleusIds.has(sourceId) && nucleusIds.has(targetId) && l.type === "family";
+    });
+    const existingKeys = new Set(links.map((l) => chapterPairKey(l)));
+    nucleusLinks.forEach((l) => {
+      const key = chapterPairKey(l);
+      if (!existingKeys.has(key)) links.push(l);
+    });
+  }
+
   return { nodes, links };
 }
 
@@ -2996,11 +3029,11 @@ function resolveLabelPillOverlaps(nodes, getY, bandH = LABEL_PILL_BAND_H) {
         if (Math.abs(getY(b) - ay) > bandH) continue;
         if (bx - ax >= minDist) continue;
         const push = minDist - (bx - ax);
-        for (let k = j; k < sorted.length; k++) {
-          const n = sorted[k];
-          n.targetX = (n.targetX ?? n.x ?? 0) + push;
-          n.x = n.targetX;
-        }
+        // Move the overlapping node right; the next iteration re-sorts and
+        // catches any new overlaps it created. Pushing every node from j
+        // onward (old behaviour) made this O(n^3) per pass.
+        b.targetX = (b.targetX ?? b.x ?? 0) + push;
+        b.x = b.targetX;
         moved = true;
         break;
       }
@@ -6037,8 +6070,8 @@ function linkEnds(link) {
 }
 
 /**
- * Immediate family nucleus: ego + parents / children / siblings
- * (Parent / Sibling edges only — no spouses, no ASSO).
+ * Immediate family nucleus: ego + spouse / parents / children / siblings
+ * (Parent / Spouse / Sibling edges only — no ASSO).
  * @param {"all"|"parents"|"children"|"siblings"} kind
  */
 function familyNucleusIds(nodeId, kind = nucleusKind, links = allLinks) {
@@ -6046,10 +6079,16 @@ function familyNucleusIds(nodeId, kind = nucleusKind, links = allLinks) {
   const wantParents = kind === "all" || kind === "parents";
   const wantChildren = kind === "all" || kind === "children";
   const wantSiblings = kind === "all" || kind === "siblings";
+  const wantSpouse = kind === "all";
 
   links.forEach((link) => {
     if (link.type !== "family") return;
     const { sourceId, targetId } = linkEnds(link);
+    if (link.relation === "Spouse" && wantSpouse) {
+      if (sourceId === nodeId) ids.add(targetId);
+      if (targetId === nodeId) ids.add(sourceId);
+      return;
+    }
     if (link.relation === "Parent") {
       // source = parent, target = child
       if (wantParents && targetId === nodeId) ids.add(sourceId);
@@ -6073,7 +6112,7 @@ function makeNucleusLinkKeep(ids, kind = nucleusKind) {
       return link.relation === "Parent";
     }
     if (kind === "siblings") return link.relation === "Sibling";
-    return link.relation === "Parent" || link.relation === "Sibling";
+    return link.relation === "Parent" || link.relation === "Sibling" || link.relation === "Spouse";
   };
 }
 
@@ -8919,6 +8958,9 @@ function activateFamilyNucleus(personId, kind = "all") {
     kind === "parents" || kind === "children" || kind === "siblings"
       ? kind
       : "all";
+  // Rebuild so nucleus members (spouse / parents / children / siblings) are
+  // rendered even when the chapter filter would hide them.
+  rebuildCurrentGraph();
   emphasizeFamilyNucleus(personId, {
     raiseId: personId,
     duration: 220,
@@ -10086,8 +10128,6 @@ document.addEventListener("DOMContentLoaded", function () {
   let lastImportedGedName = null;
   let pendingSidecar = null;
   let activeSidecar = null;
-  let importedFullNodes = null;
-  let importedFullLinks = null;
   let lastHorizonBook = 0;
   let lastHorizonChapter = 0;
   let catalogFullNodes = null;
