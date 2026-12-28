@@ -3668,6 +3668,8 @@ function parseGedcom(data) {
               if (assoc) {
                 if (tag === "RELA") assoc.relation = value;
                 if (tag === "_LABL") assoc.label = value;
+                if (tag === "FROM") assoc.from = value;
+                if (tag === "TO") assoc.to = value;
                 if (tag === "NOTE") assoc.notes.push(value);
                 if (tag === "QUOT") {
                   assoc.citations.push(value);
@@ -3777,6 +3779,7 @@ function parseGedcom(data) {
         if (tag === "FROM") currentPair.a = value;
         else if (tag === "TO") currentPair.b = value;
         else if (tag === "LABL" || tag === "_LABL") currentPair.label = value;
+        else if (tag === "BETW" || tag === "_BETWEEN") currentPair.between = value;
       }
     }
   });
@@ -3839,6 +3842,8 @@ function parseGedcom(data) {
         source: node.id,
         target: assoc.person,
         relation: assoc.relation,
+        from: assoc.from,
+        to: assoc.to,
         label: assoc.label || "",
         type: "association",
         notes: assoc.notes || [],
@@ -3915,10 +3920,13 @@ function parseGedcom(data) {
   pairLabels.forEach((pair) => {
     if (!pair?.label || !pair.a || !pair.b) return;
     const key = [bareGedId(pair.a), bareGedId(pair.b)].sort().join("|");
-    links.forEach((link) => {
-      const ends = [bareGedId(link.source), bareGedId(link.target)].sort().join("|");
-      if (ends === key) link.pairLabel = pair.label;
-    });
+      links.forEach((link) => {
+        const ends = [bareGedId(link.source), bareGedId(link.target)].sort().join("|");
+        if (ends === key) {
+          link.pairLabel = pair.label;
+          link.between = pair.between;
+        }
+      });
   });
 
   return { nodes, links, pairLabels };
@@ -4436,6 +4444,7 @@ function chapterPairLabel(pairLinks) {
   (pairLinks || []).forEach((link) => {
     if (link.pairLabel) stored.push(link.pairLabel);
     if (link.label) stored.push(link.label);
+    if (link.between) stored.push(link.between);
   });
   const storedLabel = joinPairAspects(stored);
   if (storedLabel) return storedLabel;
@@ -7917,6 +7926,46 @@ function formatLinkRelationPhrases(link, reverseLink, source, target, t) {
   }
 
   const tr = window.translateRelation || ((r) => r);
+
+  const hasBetween = Boolean(link.between);
+  const hasFrom = Boolean(link.from);
+  const hasTo = Boolean(link.to);
+
+  // New explicit model: between / from / to
+  if (hasBetween || hasFrom || hasTo) {
+    if (link.between) {
+      const betweenPhrase = formatPairRelationPlain(
+        source.name,
+        target.name,
+        link.between,
+        t
+      );
+      if (betweenPhrase) phrases.push(betweenPhrase);
+    }
+    const fromLabel = link.from || link.relation;
+    if (fromLabel) {
+      const fwd = formatAssocPhrase(
+        source.name,
+        target.name,
+        tr(fromLabel),
+        t
+      );
+      if (fwd) phrases.push(fwd);
+    }
+    const toLabel = link.to || (reverseLink?.relation);
+    if (toLabel) {
+      const rev = formatAssocPhrase(
+        target.name,
+        source.name,
+        tr(toLabel),
+        t
+      );
+      if (rev) phrases.push(rev);
+    }
+    return phrases;
+  }
+
+  // Legacy fallback (no explicit between/from/to on the data)
   if (!associationPairIsDirected(link, reverseLink)) {
     const pair = formatPairRelationPlain(
       source.name,
@@ -7993,6 +8042,46 @@ function formatLinkRelationPhrasesHtml(link, reverseLink, source, target, t) {
   }
 
   const tr = window.translateRelation || ((r) => r);
+
+  const hasBetween = Boolean(link.between);
+  const hasFrom = Boolean(link.from);
+  const hasTo = Boolean(link.to);
+
+  // New explicit model: between / from / to
+  if (hasBetween || hasFrom || hasTo) {
+    if (link.between) {
+      const pair = formatPairRelationHtml(
+        source.name,
+        target.name,
+        link.between,
+        t
+      );
+      if (pair) htmls.push(pair);
+    }
+    const fromLabel = link.from || link.relation;
+    if (fromLabel) {
+      const fwd = formatAssocPhraseHtml(
+        source.name,
+        target.name,
+        tr(fromLabel),
+        t
+      );
+      if (fwd) htmls.push(fwd);
+    }
+    const toLabel = link.to || (reverseLink?.relation);
+    if (toLabel) {
+      const rev = formatAssocPhraseHtml(
+        target.name,
+        source.name,
+        tr(toLabel),
+        t
+      );
+      if (rev) htmls.push(rev);
+    }
+    return htmls;
+  }
+
+  // Legacy fallback (no explicit between/from/to on the data)
   if (!associationPairIsDirected(link, reverseLink)) {
     const pair = formatPairRelationHtml(
       source.name,
@@ -9483,7 +9572,10 @@ function applySidecarToParsed(parsed, sidecar) {
     if (!pair?.label || !pair.a || !pair.b || !Array.isArray(parsed.links)) return;
     const key = [barePersonId(pair.a), barePersonId(pair.b)].sort().join("|");
     parsed.links.forEach((link) => {
-      if (chapterPairKey(link) === key) link.pairLabel = pair.label;
+      if (chapterPairKey(link) === key) {
+        link.pairLabel = pair.label;
+        link.between = pair.between;
+      }
     });
   });
   return parsed;
