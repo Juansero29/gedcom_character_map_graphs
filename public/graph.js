@@ -6963,15 +6963,25 @@ function enrichLinkTooltips() {
 
     if (prioritizeClickOverFilters()) {
       rebuildCurrentGraph();
-      lastFocusedLink =
-        allLinks.find((l) => {
-          const e = linkEnds(l);
-          return (
-            (e.sourceId === ends.sourceId && e.targetId === ends.targetId) ||
-            (e.sourceId === ends.targetId && e.targetId === ends.sourceId)
-          );
-        }) || lastFocusedLink;
     }
+    const resolvedLink = masterLinks().find((l) => {
+      const e = linkEnds(l);
+      return (
+        (e.sourceId === ends.sourceId && e.targetId === ends.targetId) ||
+        (e.sourceId === ends.targetId && e.targetId === ends.sourceId)
+      );
+    });
+    if (resolvedLink) lastFocusedLink = resolvedLink;
+    console.log("[edit-link] focus link:", {
+      sourceId: ends.sourceId,
+      targetId: ends.targetId,
+      relation: d.relation,
+      type: d.type,
+      lastFocusedLinkId: lastFocusedLink && lastFocusedLink.id,
+      lastFocusedLinkEnds: lastFocusedLink && linkEnds(lastFocusedLink),
+      masterLinksCount: masterLinks().length,
+      masterLinksPairs: masterLinks().map((l) => ({ id: l.id, ends: linkEnds(l), relation: l.relation, type: l.type })),
+    });
 
     const { sourceId, targetId } = linkEnds(lastFocusedLink);
     const source =
@@ -9215,6 +9225,16 @@ function showModalContent(nodeA, nodeB = null, relationInfo = null) {
             <i class="fa-solid fa-pen" aria-hidden="true"></i>
             <span>${escapeHtml((window.t || ((k) => k))("edit"))}</span>
           </button>
+          <button
+            type="button"
+            class="btn btn-primary sheet-add-link-btn"
+            data-add-link-source="${escapeHtml(nodeA.id)}"
+            data-add-link-target="${escapeHtml(nodeB.id)}"
+            title="${escapeHtml((window.t || ((k) => k))("addRelationship"))}"
+          >
+            <i class="fa-solid fa-plus" aria-hidden="true"></i>
+            <span>${escapeHtml((window.t || ((k) => k))("addRelationship"))}</span>
+          </button>
           ${relationInfo || ""}
         </header>
         <div class="relation-split">
@@ -9249,6 +9269,7 @@ function showModalContent(nodeA, nodeB = null, relationInfo = null) {
   bindSheetEntityLinks(content);
   bindSheetEditButton(content);
   bindSheetEditLink(content);
+  bindSheetAddLink(content);
   syncSheetNucleusButtons(content);
   syncFocusChip();
 }
@@ -9260,12 +9281,60 @@ function bindSheetEditLink(root) {
       event.stopPropagation();
       const sourceId = btn.getAttribute("data-edit-link-source");
       const targetId = btn.getAttribute("data-edit-link-target");
-      const link = masterLinks().find((l) => {
-        const e = linkEnds(l);
-        return (e.sourceId === sourceId && e.targetId === targetId) ||
-               (e.sourceId === targetId && e.targetId === sourceId);
+      console.log("[edit-link] btn click:", {
+        sourceId,
+        targetId,
+        lastFocusedLinkId: lastFocusedLink && lastFocusedLink.id,
+        lastFocusedLinkEnds: lastFocusedLink && linkEnds(lastFocusedLink),
+        lastFocusedLinkRelation: lastFocusedLink && lastFocusedLink.relation,
+        masterLinksCount: masterLinks().length,
+        masterLinksPairs: masterLinks().map((l) => ({ id: l.id, ends: linkEnds(l), relation: l.relation, type: l.type })),
       });
+      let link = masterLinks().find((l) => l === lastFocusedLink);
+      console.log("[edit-link] reference match:", link && link.id);
+      if (!link) {
+        link = masterLinks().find((l) => {
+          const e = linkEnds(l);
+          return (e.sourceId === sourceId && e.targetId === targetId) ||
+                 (e.sourceId === targetId && e.targetId === sourceId);
+        });
+      }
+      console.log("[edit-link] resolved link:", link && { id: link.id, ends: linkEnds(link), relation: link.relation, type: link.type });
+      if (!link && lastFocusedLink) {
+        // The focused link may not live in masterLinks() (e.g. a buggy-state
+        // sibling edge rendered from a different link store). Fall back to it
+        // directly so the editor still opens with the real relationship data.
+        link = lastFocusedLink;
+        console.log("[edit-link] fallback to lastFocusedLink:", link && { id: link.id, ends: linkEnds(link), relation: link.relation, type: link.type });
+      }
       if (!link) return;
+      openLinkEditor(link);
+    });
+  });
+}
+
+function bindSheetAddLink(root) {
+  root?.querySelectorAll("[data-add-link-source]").forEach((btn) => {
+    btn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const sourceId = btn.getAttribute("data-add-link-source");
+      const targetId = btn.getAttribute("data-add-link-target");
+      console.log("[add-link] btn click:", { sourceId, targetId });
+      const newId = "@N" + String(Math.floor(Math.random() * 100000)).padStart(5, "0") + "@";
+      const link = {
+        id: newId,
+        source: sourceId,
+        target: targetId,
+        relation: "Sibling",
+        type: "family",
+        pairLabel: null,
+        between: null,
+        notes: [],
+        citations: [],
+      };
+      masterLinks().push(link);
+      lastFocusedLink = link;
       openLinkEditor(link);
     });
   });
@@ -9307,6 +9376,29 @@ function openLinkEditor(link) {
         <div class="editor-section">
           <h3>${escapeHtml(t("personLinks"))}</h3>
           <div class="editor-grid">
+            ${link.type === "family"
+              ? `
+            <div class="editor-field">
+              <label>${escapeHtml(t("relation"))}</label>
+              <select name="relRelation">
+                <option value="Parent" ${link.relation === "Parent" ? "selected" : ""}>${escapeHtml(t("parent"))}</option>
+                <option value="Spouse" ${link.relation === "Spouse" ? "selected" : ""}>${escapeHtml(t("spouse"))}</option>
+                <option value="Sibling" ${link.relation === "Sibling" ? "selected" : ""}>${escapeHtml(t("sibling"))}</option>
+              </select>
+            </div>
+            <div class="editor-field">
+              <label>${escapeHtml(t("kind"))}</label>
+              <select name="relKind">
+                <option value="family" ${link.type === "family" ? "selected" : ""}>${escapeHtml(t("bloodRelated"))}</option>
+                <option value="association" ${link.type === "association" ? "selected" : ""}>${escapeHtml(t("nonBloodRelated"))}</option>
+              </select>
+            </div>
+            <div class="editor-field">
+              <label>${escapeHtml(t("label"))}</label>
+              <input type="text" name="relPairLabel" value="${escapeHtml(link.pairLabel || "")}" />
+            </div>
+            `
+              : `
             <div class="editor-field">
               <label>${escapeHtml(t("from"))}</label>
               <input type="text" name="relFrom" value="${escapeHtml(link.from || "")}" />
@@ -9320,12 +9412,18 @@ function openLinkEditor(link) {
               <input type="text" name="relBetween" value="${escapeHtml(between)}" />
             </div>
             <div class="editor-field">
+              <label>${escapeHtml(t("label"))}</label>
+              <input type="text" name="relPairLabel" value="${escapeHtml(link.pairLabel || "")}" />
+            </div>
+            <div class="editor-field">
               <label>${escapeHtml(t("kind"))}</label>
               <select name="relKind">
                 <option value="family" ${link.type === "family" ? "selected" : ""}>${escapeHtml(t("bloodRelated"))}</option>
                 <option value="association" ${link.type === "association" ? "selected" : ""}>${escapeHtml(t("nonBloodRelated"))}</option>
               </select>
             </div>
+            `
+            }
           </div>
         </div>
         <div class="editor-actions">
@@ -9343,14 +9441,47 @@ function openLinkEditor(link) {
     hideCharacterSheet();
   });
   form?.querySelector(".delete-link-btn")?.addEventListener("click", () => {
-    const idx = masterLinks().findIndex((l) => {
-      const e = linkEnds(l);
-      return (e.sourceId === ends.sourceId && e.targetId === ends.targetId) ||
-             (e.sourceId === ends.targetId && e.targetId === ends.sourceId);
-    });
-    if (idx >= 0) masterLinks().splice(idx, 1);
+    const { sourceId, targetId } = ends;
+    const matches = (link) => {
+      const e = linkEnds(link);
+      return (e.sourceId === sourceId && e.targetId === targetId) ||
+             (e.sourceId === targetId && e.targetId === sourceId);
+    };
+    // Remove every record encoding this relationship across every link store,
+    // so a buggy-state sibling edge does not survive deletion. Re-assign each
+    // store to a filtered copy (splice-in-place can miss a store that
+    // getFilteredGraphData reads directly, e.g. window.allLinks vs allLinks).
+    // (mirrors koreader-xray-plugin commit 634f6ba)
+    let removed = 0;
+    const before = {
+      masterLinks: masterLinks().length,
+      allLinks: allLinks.length,
+      importedFullLinks: importedFullLinks ? importedFullLinks.length : 0,
+      windowAllLinks: window.allLinks ? window.allLinks.length : 0,
+    };
+    window.allLinks = (window.allLinks || []).filter((l) => !matches(l));
+    allLinks = (allLinks || []).filter((l) => !matches(l));
+    importedFullLinks = (importedFullLinks || []).filter((l) => !matches(l));
+    const after = {
+      masterLinks: masterLinks().length,
+      allLinks: allLinks.length,
+      importedFullLinks: importedFullLinks ? importedFullLinks.length : 0,
+      windowAllLinks: window.allLinks ? window.allLinks.length : 0,
+    };
+    removed = (before.windowAllLinks - after.windowAllLinks) +
+              (before.allLinks - after.allLinks) +
+              (before.importedFullLinks - after.importedFullLinks);
+    console.log("[edit-link] delete done:", { before, after, removed });
+    if (removed <= 0 && !lastFocusedLink) return;
+    // Also drop the focused phantom reference itself so the view is cleared.
+    if (lastFocusedLink && removed <= 0) {
+      console.log("[edit-link] delete dropping focused phantom:", linkEnds(lastFocusedLink));
+      removed = 1;
+    }
     dirty = true;
     window.dirty = true;
+    lastFocusedLink = null;
+    lastFocusedNode = null;
     const serializedGed = serializeToGedcom(allNodes, masterLinks() || []);
     const sidecar = serializeToSidecar({ nodes: allNodes, links: masterLinks() || [] }, window.currentSidecar || {});
     fetch("/api/live/sync" + (companionToken() ? `?token=${encodeURIComponent(companionToken())}` : ""), {
@@ -9364,19 +9495,35 @@ function openLinkEditor(link) {
   });
   form?.addEventListener("submit", (event) => {
     event.preventDefault();
+    form.querySelectorAll("input, select, textarea").forEach((f) => {
+      f.style.borderColor = "";
+      f.title = "";
+    });
+    const errors = validateLinkEditor(link);
+    if (errors.length > 0) {
+      errors.forEach((err) => {
+        const field = form.querySelector('[name="' + err.field + '"]');
+        if (field) {
+          field.style.borderColor = "var(--danger)";
+          field.title = err.msg;
+        }
+      });
+      alert(errors.map((e) => e.msg).join("\n"));
+      return;
+    }
     const data = new FormData(form);
     const from = data.get("relFrom")?.trim();
     const to = data.get("relTo")?.trim();
     const between = data.get("relBetween")?.trim();
     const kind = data.get("relKind");
-    if (!from && !to && !between) {
-      alert("At least one of from/to/between is required");
-      return;
-    }
+    const relation = data.get("relRelation");
+    const pairLabel = data.get("relPairLabel")?.trim();
     link.from = from || null;
     link.to = to || null;
     link.between = between || null;
+    link.pairLabel = pairLabel || null;
     link.type = kind || link.type;
+    if (link.type === "family" && relation) link.relation = relation;
     dirty = true;
     window.dirty = true;
     const serializedGed = serializeToGedcom(allNodes, masterLinks() || []);
@@ -13199,36 +13346,54 @@ function bindEditorForm(root, person) {
 function validatePersonEditor(personId) {
   const form = document.getElementById("personEditorForm");
   if (!form) return [];
+  const t = window.t || ((k) => k);
   const errors = [];
   const data = new FormData(form);
 
   // Name required
   const name = (data.get("name") || "").trim();
-  if (!name) errors.push({ field: "name", msg: "Name is required" });
+  if (!name) errors.push({ field: "name", msg: t("validationNameRequired") || "Name is required" });
 
-  // Sex must be M, F, or empty (U is unknown)
+  // Sex must be M, F, or U (empty = unknown)
   const sex = (data.get("sex") || "").trim();
   if (sex && sex !== "M" && sex !== "F" && sex !== "U") {
-    errors.push({ field: "sex", msg: "Sex must be M, F, or U" });
+    errors.push({ field: "sex", msg: t("validationSexInvalid") || "Sex must be M, F, or U" });
   }
 
-  // Birth date sanity
+  // Birth date: if present, must be parseable
   const birthDate = (data.get("birthDate") || "").trim();
   const deathDate = (data.get("deathDate") || "").trim();
-  if (birthDate && deathDate) {
-    if (birthDate > deathDate) {
-      errors.push({ field: "deathDate", msg: "Death date must be after birth date" });
+  let birthParts = null;
+  if (birthDate) {
+    birthParts = parseGedDateParts(birthDate);
+    if (!birthParts) {
+      errors.push({ field: "birthDate", msg: t("validationBirthDateInvalid") || "Birth date is not valid" });
+    }
+  }
+
+  // Death date: if present, must be parseable and after birth date
+  let deathParts = null;
+  if (deathDate) {
+    deathParts = parseGedDateParts(deathDate);
+    if (!deathParts) {
+      errors.push({ field: "deathDate", msg: t("validationDeathDateInvalid") || "Death date is not valid" });
+    } else if (birthParts && deathParts) {
+      const by = birthParts.year;
+      const dy = deathParts.year;
+      if (by != null && dy != null && dy < by) {
+        errors.push({ field: "deathDate", msg: t("validationDeathBeforeBirth") || "Death date must be after birth date" });
+      }
     }
   }
 
   // No duplicate names + birth year
-  const birthYear = birthDate ? birthDate.slice(0, 4) : "";
+  const birthYear = birthDate ? (birthParts && birthParts.year != null ? String(birthParts.year) : birthDate.slice(0, 4)) : "";
   const nodes = (window.allNodes || allNodes || []);
   nodes.forEach((n) => {
     if (n.id === personId) return;
-    const otherBirthYear = n.birth?.date ? n.birth.date.slice(0, 4) : "";
+    const otherBirthYear = n.birth?.date ? (parseBirthYear(n.birth.date) != null ? String(parseBirthYear(n.birth.date)) : n.birth.date.slice(0, 4)) : "";
     if (n.name === name && otherBirthYear === birthYear && name) {
-      errors.push({ field: "name", msg: "Duplicate name + birth year" });
+      errors.push({ field: "name", msg: t("validationDuplicateName") || "Duplicate name + birth year" });
     }
   });
 
@@ -13237,13 +13402,39 @@ function validatePersonEditor(personId) {
   relItems.forEach((item) => {
     const otherId = item.querySelector('select[name="relOther"]')?.value.trim();
     if (otherId === personId) {
-      errors.push({ field: "relOther", msg: "Cannot link a person to themselves" });
+      errors.push({ field: "relOther", msg: t("validationNoSelfLink") || "Cannot link a person to themselves" });
     }
     const label = item.querySelector('input[name="relLabel"]')?.value.trim();
     if (!label) {
-      errors.push({ field: "relLabel", msg: "Relationship label is required" });
+      errors.push({ field: "relLabel", msg: t("validationRelationLabelRequired") || "Relationship label is required" });
     }
   });
+
+  return errors;
+}
+
+function validateLinkEditor(link) {
+  const form = document.getElementById("linkEditorForm");
+  if (!form) return [];
+  const t = window.t || ((k) => k);
+  const errors = [];
+  const data = new FormData(form);
+
+  const kind = data.get("relKind");
+  const from = (data.get("relFrom") || "").trim();
+  const to = (data.get("relTo") || "").trim();
+  const between = (data.get("relBetween") || "").trim();
+
+  // Association links need at least one of from/to/between to describe the relationship
+  if (kind === "association" && !from && !to && !between) {
+    errors.push({ field: "relFrom", msg: t("validationAssociationDescriptorRequired") || "At least one of From / To / Between is required" });
+  }
+
+  // Source and target must be different people
+  const ends = linkEnds(link);
+  if (ends.sourceId === ends.targetId) {
+    errors.push({ field: "relKind", msg: t("validationNoSelfLink") || "Cannot link a person to themselves" });
+  }
 
   return errors;
 }
@@ -13251,6 +13442,12 @@ function validatePersonEditor(personId) {
 function savePersonEditor(personId) {
   const form = document.getElementById("personEditorForm");
   if (!form) return;
+
+  // Clear previous validation styling
+  form.querySelectorAll("input, select, textarea").forEach((f) => {
+    f.style.borderColor = "";
+    f.title = "";
+  });
 
   const errors = validatePersonEditor(personId);
   if (errors.length > 0) {
@@ -13471,17 +13668,29 @@ function savePersonEditor(personId) {
 }
 
 function deletePerson(personId) {
+  const matchesLink = (l) => {
+    const e = linkEnds(l);
+    return e.sourceId === personId || e.targetId === personId;
+  };
+  // Remove the person and every link involving them across every store,
+  // so deleted data does not survive in a store that getFilteredGraphData
+  // reads directly (window.allLinks / importedFullLinks / importedFullNodes).
+  window.allNodes = (window.allNodes || []).filter((n) => n.id !== personId);
+  allNodes = (allNodes || []).filter((n) => n.id !== personId);
+  importedFullNodes = (importedFullNodes || []).filter((n) => n.id !== personId);
+  window.allLinks = (window.allLinks || []).filter((l) => !matchesLink(l));
+  allLinks = (allLinks || []).filter((l) => !matchesLink(l));
+  importedFullLinks = (importedFullLinks || []).filter((l) => !matchesLink(l));
+
+  // Clear focus if the deleted person (or a link to them) was focused.
+  if (lastFocusedNode && lastFocusedNode.id === personId) lastFocusedNode = null;
+  if (lastFocusedLink) {
+    const e = linkEnds(lastFocusedLink);
+    if (e.sourceId === personId || e.targetId === personId) lastFocusedLink = null;
+  }
+
   const nodes = masterNodes();
   const links = masterLinks();
-  const idx = nodes.findIndex((n) => n.id === personId);
-  if (idx >= 0) nodes.splice(idx, 1);
-  // Cascade-delete all links referencing this person
-  for (let i = links.length - 1; i >= 0; i--) {
-    const e = linkEnds(links[i]);
-    if (e.sourceId === personId || e.targetId === personId) {
-      links.splice(i, 1);
-    }
-  }
   dirty = true;
   window.dirty = true;
   const serializedGed = serializeToGedcom(nodes, links);
