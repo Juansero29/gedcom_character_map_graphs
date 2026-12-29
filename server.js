@@ -331,6 +331,42 @@ app.get("/api/live/state", (req, res) => {
   res.json({ state: fresh });
 });
 
+app.get("/api/live/sync/updated", (req, res) => {
+  if (!requireToken(req, res)) return;
+  const slug = safeSlug(req.query.series_slug || req.query.series || "");
+  const dir = seriesDir(slug);
+  const state = readJson(path.join(dir, "state.json"), null);
+  if (!state) return res.status(404).json({ error: "not_found" });
+  const gedPath = path.join(dir, state.ged || `${slug}.ged`);
+  const sidePath = path.join(dir, state.sidecar || `${slug}.xray.json`);
+  if (!fs.existsSync(gedPath)) return res.status(404).json({ error: "missing_ged" });
+  const ged = fs.readFileSync(gedPath, "utf8");
+  let sidecar = null;
+  let sidecarRaw = null;
+  if (fs.existsSync(sidePath)) {
+    sidecarRaw = fs.readFileSync(sidePath);
+    try {
+      sidecar = JSON.parse(sidecarRaw.toString("utf8"));
+    } catch (_) {
+      sidecar = null;
+    }
+  }
+  const hash = require("crypto").createHash("sha256");
+  hash.update(ged, "utf8");
+  if (sidecarRaw) hash.update(sidecarRaw);
+  res.json({
+    ok: true,
+    series_slug: slug,
+    ged,
+    sidecar,
+    version: Number(state.revision || 0),
+    revision: Number(state.revision || 0),
+    content_hash: `sha256:${hash.digest("hex")}`,
+    version_source: state.version_source || "companion",
+    version_at: state.updated_at || new Date().toISOString(),
+  });
+});
+
 app.get("/api/live/file", (req, res) => {
   if (!requireToken(req, res)) return;
   const slug = safeSlug(req.query.series || "");
