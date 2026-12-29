@@ -4,6 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { execFile } = require("child_process");
 const { promisify } = require("util");
+const crypto = require("crypto");
 
 const execFileAsync = promisify(execFile);
 const app = express();
@@ -148,6 +149,10 @@ app.post("/api/live/sync", (req, res) => {
   const previousGed = fs.existsSync(gedPath) ? fs.readFileSync(gedPath, "utf8") : null;
   const previousSide = fs.existsSync(sidePath) ? fs.readFileSync(sidePath, "utf8") : null;
   const unchanged = previousGed === body.ged && previousSide === nextSide;
+  // Conflict detection: if companion has unpushed edits and content differs, mark conflict
+  const companionHasUnsynced = Boolean(previous.has_unsynced_edits);
+  const contentDiffers = previousGed !== null && previousGed !== body.ged;
+  const conflict = companionHasUnsynced && contentDiffers;
   if (!unchanged) {
     fs.writeFileSync(gedPath, body.ged);
     fs.writeFileSync(sidePath, nextSide);
@@ -176,10 +181,146 @@ app.post("/api/live/sync", (req, res) => {
       : new Date().toISOString(),
     position_updated_at: new Date().toISOString(),
     snapshot_pending: false,
+    conflict: conflict || Boolean(previous.conflict),
   };
   fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(state, null, 2));
   fs.writeFileSync(path.join(DATA_DIR, "live", "latest.json"), JSON.stringify(state));
   res.json({ ok: true, mode: "snapshot", state });
+});
+
+app.post("/api/live/write-ged-chapter", (req, res) => {
+  if (!requireToken(req, res)) return;
+  const body = req.body || {};
+  const filePath = body.path || "";
+  const ged = body.ged || "";
+  if (!filePath || !ged) {
+    return res.status(400).json({ error: "missing_path_or_ged" });
+  }
+  const gedDir = path.resolve(__dirname, "public", "ged");
+  const target = path.resolve(gedDir, filePath.replace(/^\/+/, ""));
+  if (!target.startsWith(gedDir + path.sep) && target !== gedDir) {
+    return res.status(403).json({ error: "path_outside_ged" });
+  }
+  if (!target.endsWith(".ged")) {
+    return res.status(400).json({ error: "not_a_ged_file" });
+  }
+  try {
+    fs.writeFileSync(target, ged, "utf8");
+    res.json({ ok: true, path: filePath });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/live/edit", (req, res) => {
+  if (!requireToken(req, res)) return;
+  const body = req.body || {};
+  const slug = safeSlug(body.series_slug || body.series_name || "series");
+  const dir = seriesDir(slug);
+  const gedName = `${slug}.ged`;
+  const sideName = `${slug}.xray.json`;
+  const gedPath = path.join(dir, gedName);
+  const sidePath = path.join(dir, sideName);
+  if (!body.ged || typeof body.ged !== "string") {
+    return res.status(400).json({ error: "missing_ged" });
+  }
+  const previous = readJson(path.join(dir, "state.json"), { revision: 0, version: 0, version_synced: 0 });
+  const nextSide = JSON.stringify(body.sidecar || {}, null, 2);
+  fs.writeFileSync(gedPath, body.ged);
+  fs.writeFileSync(sidePath, nextSide);
+  const newVersion = Number(previous.version || 0) + 1;
+  const state = {
+    ...previous,
+    format: "xray-character-map-bundle",
+    series_slug: slug,
+    series_name: body.series_name || previous.series_name || slug,
+    ged: gedName,
+    sidecar: sideName,
+    revision: Number(previous.revision || 0) + 1,
+    version: newVersion,
+    version_source: "companion",
+    version_at: new Date().toISOString(),
+    version_synced: previous.version_synced || 0,
+    updated_at: new Date().toISOString(),
+    position_updated_at: new Date().toISOString(),
+    snapshot_pending: false,
+    has_unsynced_edits: true,
+  };
+  fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(state, null, 2));
+  fs.writeFileSync(path.join(DATA_DIR, "live", "latest.json"), JSON.stringify(state));
+  res.json({ ok: true, state });
+});
+
+app.get("/api/live/edit/status", (req, res) => {
+  if (!requireToken(req, res)) return;
+  const slug = safeSlug(req.query.series_slug || req.query.series_name || "series");
+  const dir = seriesDir(slug);
+  const state = readJson(path.join(dir, "state.json"), null);
+  if (!state) return res.json({ has_unsynced_edits: false, version: 0, version_synced: 0 });
+  res.json({
+    has_unsynced_edits: Boolean(state.has_unsynced_edits),
+    version: Number(state.version || 0),
+    version_synced: Number(state.version_synced || 0),
+    version_source: state.version_source || null,
+    version_at: state.version_at || null,
+  });
+});
+
+app.get("/api/live/sync/updated", (req, res) => {
+  if (!requireToken(req, res)) return;
+  const slug = safeSlug(req.query.series_slug || req.query.series_name || "series");
+  const dir = seriesDir(slug);
+  const state = readJson(path.join(dir, "state.json"), null);
+  if (!state) return res.status(404).json({ error: "no_state" });
+  const gedPath = path.join(dir, state.ged || `${slug}.ged`);
+  const sidePath = path.join(dir, state.sidecar || `${slug}.xray.json`);
+  if (!fs.existsSync(gedPath)) return res.status(404).json({ error: "no_ged" });
+  const gedText = fs.readFileSync(gedPath, "utf8");
+  const sideText = fs.existsSync(sidePath) ? fs.readFileSync(sidePath, "utf8") : "";
+  const contentHash = crypto.createHash("sha256").update(gedText + sideText).digest("hex");
+  res.json({
+    ok: true,
+    series_slug: slug,
+    ged: gedText,
+    sidecar: sideText ? JSON.parse(sideText) : null,
+    version: Number(state.version || 0),
+    revision: Number(state.revision || 0),
+    content_hash: contentHash,
+    version_source: state.version_source || null,
+    version_at: state.version_at || null,
+  });
+});
+
+app.post("/api/live/resolve", (req, res) => {
+  if (!requireToken(req, res)) return;
+  const body = req.body || {};
+  const slug = safeSlug(body.series_slug || body.series_name || "series");
+  const dir = seriesDir(slug);
+  const state = readJson(path.join(dir, "state.json"), null);
+  if (!state) return res.status(404).json({ error: "no_state" });
+  const resolution = body.resolution;
+  if (resolution === "companion") {
+    // Keep companion version: mark as synced
+    state.conflict = false;
+    state.has_unsynced_edits = false;
+    state.version_synced = Number(state.version || 0);
+    state.version_source = "companion";
+    state.resolved_at = new Date().toISOString();
+    state.resolved_by = "companion";
+  } else if (resolution === "plugin") {
+    // Keep plugin version: accept plugin's, discard companion edits
+    state.conflict = false;
+    state.has_unsynced_edits = false;
+    state.version_synced = Number(state.version || 0);
+    state.version_source = "plugin";
+    state.resolved_at = new Date().toISOString();
+    state.resolved_by = "plugin";
+  } else {
+    return res.status(400).json({ error: "invalid_resolution" });
+  }
+  fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(state, null, 2));
+  fs.writeFileSync(path.join(DATA_DIR, "live", "latest.json"), JSON.stringify(state));
+  res.json({ ok: true, state });
 });
 
 app.get("/api/live/state", (req, res) => {
@@ -319,6 +460,47 @@ async function readTabletFile(device, filePath) {
   );
   return stdout;
 }
+
+app.post("/api/live/push-to-device", async (req, res) => {
+  if (!requireToken(req, res)) return;
+  const body = req.body || {};
+  const slug = safeSlug(body.series_slug || body.series_name || "series");
+  const dir = seriesDir(slug);
+  const state = readJson(path.join(dir, "state.json"), null);
+  if (!state) return res.status(404).json({ error: "no_state" });
+  const gedPath = path.join(dir, state.ged || `${slug}.ged`);
+  const sidePath = path.join(dir, state.sidecar || `${slug}.xray.json`);
+  if (!fs.existsSync(gedPath)) return res.status(404).json({ error: "no_ged" });
+
+  const device = await pickDevice();
+  if (!device) return res.status(404).json({ error: "no_device" });
+
+  const tabletFiles = await findTabletFiles(device);
+  if (!tabletFiles.length) return res.status(404).json({ error: "no_tablet_files" });
+
+  // Push to the first matching tablet file
+  const targetGed = tabletFiles[0];
+  const targetSide = sidecarPathForGed(targetGed);
+  const gedBuf = fs.readFileSync(gedPath);
+  const sideBuf = fs.existsSync(sidePath) ? fs.readFileSync(sidePath) : Buffer.from("{}");
+
+  // Write via adb push (temp file approach)
+  const tmpGed = path.join(DATA_DIR, "live", `push_${Date.now()}.ged`);
+  const tmpSide = path.join(DATA_DIR, "live", `push_${Date.now()}.xray.json`);
+  fs.writeFileSync(tmpGed, gedBuf);
+  fs.writeFileSync(tmpSide, sideBuf);
+
+  try {
+    await execFileAsync("adb", ["-s", device.serial, "push", tmpGed, targetGed], { timeout: 30000 });
+    await execFileAsync("adb", ["-s", device.serial, "push", tmpSide, targetSide], { timeout: 30000 });
+    res.json({ ok: true, device: device.serial, target: targetGed });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  } finally {
+    try { fs.unlinkSync(tmpGed); } catch (_) {}
+    try { fs.unlinkSync(tmpSide); } catch (_) {}
+  }
+});
 
 app.get("/ged", (req, res) => {
   const gedDir = path.join(__dirname, "public", "ged");

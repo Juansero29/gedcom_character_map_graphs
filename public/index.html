@@ -432,6 +432,28 @@
               </button>
               <button
                 type="button"
+                id="addPersonBtn"
+                class="place-chrome-toggle"
+                aria-label="Add person"
+                title="Add person"
+                onclick="addPerson()"
+              >
+                <i class="fa-solid fa-user-plus" aria-hidden="true"></i>
+              </button>
+              <button
+                type="button"
+                id="pushToDeviceBtn"
+                class="place-chrome-toggle"
+                aria-label="Push to device"
+                title="Push to device"
+                onclick="pushToDevice()"
+              >
+                <i class="fa-solid fa-mobile-screen-button" aria-hidden="true"></i>
+              </button>
+               <span id="dirtyIndicator" style="display:none; width:8px; height:8px; border-radius:50%; background:var(--danger); margin-left:4px;" title="Unsaved changes"></span>
+               <span id="syncStatusIndicator" style="display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--success); margin-left:4px;" title="Synced"></span>
+              <button
+                type="button"
                 id="placeChromeToggle"
                 class="place-chrome-toggle is-hidden"
                 data-i18n-aria="placeChromeShow"

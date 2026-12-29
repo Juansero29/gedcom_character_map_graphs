@@ -3928,3 +3928,264 @@ body.is-resizing-cols {
     padding: 6px 8px;
   }
 }
+
+
+/* Person editor */
+.person-editor .sheet-hero {
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  padding: 14px 16px;
+}
+.person-editor .sheet-hero-text h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.25rem;
+  font-weight: 650;
+  color: var(--ink);
+}
+.person-editor .sheet-aka {
+  font-size: 0.875rem;
+  color: var(--ink-soft);
+}
+.editor-section {
+  margin: 0 16px 16px 16px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.editor-section h3 {
+  margin: 0 0 12px 0;
+  font-size: 0.72rem;
+  font-weight: 750;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+.editor-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+}
+.editor-grid.full {
+  grid-template-columns: 1fr;
+}
+.editor-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.editor-field label {
+  font-size: 0.72rem;
+  font-weight: 750;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--slate);
+}
+.editor-field input,
+.editor-field select,
+.editor-field textarea {
+  width: 100%;
+  border: 1px solid var(--line);
+  background: var(--surface-raised);
+  border-radius: 12px;
+  padding: 10px 12px;
+  outline: none;
+  font-size: 0.92rem;
+  color: var(--ink);
+  font-family: inherit;
+}
+.editor-field input:focus,
+.editor-field select:focus,
+.editor-field textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.editor-field textarea {
+  resize: vertical;
+  min-height: 80px;
+}
+.editor-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.editor-item {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.editor-item-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.editor-item input,
+.editor-item textarea {
+  flex: 1;
+  min-width: 120px;
+  border: 1px solid var(--line);
+  background: var(--surface-raised);
+  border-radius: 12px;
+  padding: 8px 10px;
+  outline: none;
+  font-size: 0.92rem;
+  color: var(--ink);
+  font-family: inherit;
+}
+.editor-item input:focus,
+.editor-item textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.remove-item {
+  border: none;
+  background: transparent;
+  color: var(--danger);
+  cursor: pointer;
+  padding: 6px;
+  border-radius: 8px;
+  line-height: 1;
+}
+.remove-item:hover {
+  background: color-mix(in srgb, var(--danger) 12%, var(--lift));
+}
+.add-item {
+  margin-top: 8px;
+  align-self: flex-start;
+  cursor: pointer;
+  color: var(--accent);
+  font-size: 0.875rem;
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  border: none;
+  background: none;
+  padding: 0;
+}
+.add-item:hover {
+  color: var(--accent-hover);
+}
+.editor-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.cancel-editor {
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink-soft);
+  padding: 11px 16px;
+  border-radius: 12px;
+  cursor: pointer;
+  font-weight: 650;
+  font-size: 0.9rem;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.cancel-editor:hover {
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
+}
+.save-editor {
+  border: none;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 88%, white), var(--accent));
+  color: var(--on-accent);
+  padding: 11px 16px;
+  border-radius: 12px;
+  cursor: pointer;
+  font-weight: 650;
+  font-size: 0.9rem;
+  transition: background 0.2s;
+}
+.save-editor:hover {
+  background: var(--accent-hover);
+}
+.sheet-edit-btn {
+  border: none;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 88%, white), var(--accent));
+  color: var(--on-accent);
+  padding: 8px 12px;
+  border-radius: 12px;
+  cursor: pointer;
+  font-size: 0.85rem;
+  font-weight: 650;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: background 0.2s;
+}
+.sheet-edit-btn:hover {
+  background: var(--accent-hover);
+}
+
+/* Relationship editor items */
+.relationship-item {
+  gap: 6px;
+}
+.relationship-item select,
+.relationship-item input {
+  min-width: 100px;
+}
+.relationship-item .rel-other-select {
+  min-width: 150px;
+  flex: 1;
+}
+
+/* Editor action row with checkbox */
+.editor-action-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.72rem;
+  font-weight: 750;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--slate);
+  margin: 8px 16px 0 16px;
+  cursor: pointer;
+}
+.editor-action-row input[type="checkbox"] {
+  margin: 0;
+  accent-color: var(--accent);
+}
+.editor-action-row span {
+  user-select: none;
+}
+
+
+.btn-danger {
+  border: none;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--danger) 88%, white), var(--danger));
+  color: var(--on-accent);
+  padding: 11px 16px;
+  border-radius: 12px;
+  cursor: pointer;
+  font-weight: 650;
+  font-size: 0.9rem;
+  transition: background 0.2s;
+}
+.btn-danger:hover {
+  background: var(--danger);
+  opacity: 0.9;
+}
+
+.sheet-edit-link-btn {
+  border: none;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 88%, white), var(--accent));
+  color: var(--on-accent);
+  padding: 6px 12px;
+  border-radius: 12px;
+  cursor: pointer;
+  font-size: 0.85rem;
+  font-weight: 650;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: background 0.2s;
+}
+.sheet-edit-link-btn:hover {
+  background: var(--accent-hover);
+}

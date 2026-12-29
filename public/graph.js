@@ -1,5 +1,16 @@
 let allNodes = [];
+window.currentSidecar = {};
+let dirty = false;
+window.dirty = dirty;
+let autoSaveTimer = null;
 let allLinks = [];
+// Simple undo/redo stack (max 50 ops)
+const UndoStack = { past: [], future: [], max: 50 };
+function snapshotState() { return { nodes: JSON.parse(JSON.stringify(allNodes)), links: JSON.parse(JSON.stringify(allLinks)) }; }
+function pushUndo() { UndoStack.past.push(snapshotState()); if (UndoStack.past.length > UndoStack.max) UndoStack.past.shift(); UndoStack.future = []; }
+function undo() { if (!UndoStack.past.length) return; UndoStack.future.push(snapshotState()); const prev = UndoStack.past.pop(); allNodes = prev.nodes; allLinks = prev.links; if (window.allNodes) window.allNodes = allNodes; if (window.allLinks) window.allLinks = allLinks; if (typeof rebuildCurrentGraph === "function") rebuildCurrentGraph(); }
+function redo() { if (!UndoStack.future.length) return; UndoStack.past.push(snapshotState()); const next = UndoStack.future.pop(); allNodes = next.nodes; allLinks = next.links; if (window.allNodes) window.allNodes = allNodes; if (window.allLinks) window.allLinks = allLinks; if (typeof rebuildCurrentGraph === "function") rebuildCurrentGraph(); }
+document.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); if (e.shiftKey) redo(); else undo(); } });
 let simulation;
 let lastFocusedNode = null;
 let lastFocusedLink = null;
@@ -155,6 +166,8 @@ let currentLinkDepth = 0;
 let importedFullNodes = null;
 /** Full unfiltered link set from the last imported .ged (for nucleus override). */
 let importedFullLinks = null;
+/** Cache for node label width measurements (avoids re-measuring same text). */
+let labelWidthCache = null;
 /** @type {"upto" | "exact" | "all"} */
 let currentLinkDepthMode = (() => {
   const raw = localStorage.getItem("cm_link_depth_mode");
@@ -163,6 +176,8 @@ let currentLinkDepthMode = (() => {
 })();
 let currentNarrative = null;
 let currentNarrativeTime = null;
+/** Throttle for link hover previews — avoids queuing transitions on rapid mouse movement. */
+let linkHoverThrottle = { key: null, at: 0 };
 /** Character ids highlighted for the active narrative event (`@I…@`). */
 let activeNarrativeCast = null;
 /** @type {{ query: string, sex: "all"|"M"|"F", birthAfter: number|null, birthBefore: number|null, vitality: "all"|"living"|"deceased", bookEvidence: boolean, linkKind: "all"|"blood"|"other", scope: "chapter"|"volume"|"series" }} */
@@ -2973,6 +2988,11 @@ function getLabelMeasureCtx() {
 
 /** Full label pill width (name + secondary line + padding). */
 function estimateNodeLabelWidth(node) {
+  if (!node) return 48;
+  if (!labelWidthCache) labelWidthCache = new Map();
+  const key = String(node.id || "");
+  const cached = labelWidthCache.get(key);
+  if (cached != null) return cached;
   const ctx = getLabelMeasureCtx();
   if (!ctx) {
     return Math.max(96, 28 + Math.min(String(node?.name || "").length, 32) * 7.2);
@@ -2986,8 +3006,9 @@ function estimateNodeLabelWidth(node) {
   const nameW = ctx.measureText(name).width;
   ctx.font = '600 9.5px "IBM Plex Sans", "Segoe UI", sans-serif';
   const secW = ctx.measureText(secondary).width;
-  // padX 5 each side in resizeNodeLabelBackground + small safety
-  return Math.ceil(Math.max(nameW, secW) + 18);
+  const width = Math.ceil(Math.max(nameW, secW) + 18);
+  labelWidthCache.set(key, width);
+  return width;
 }
 
 function estimateNodeLabelHalfWidth(node) {
@@ -3011,7 +3032,8 @@ const LAYER_LABEL_BAND_H = 150;
 function resolveLabelPillOverlaps(nodes, getY, bandH = LABEL_PILL_BAND_H) {
   if (!nodes?.length) return;
   const GAP = LABEL_PILL_GAP;
-  for (let iter = 0; iter < 10; iter++) {
+  // Max 4 passes — most layouts stabilize in 1-2; extra passes are wasted CPU.
+  for (let iter = 0; iter < 4; iter++) {
     const sorted = [...nodes].sort(
       (a, b) => (a.targetX ?? a.x ?? 0) - (b.targetX ?? b.x ?? 0)
     );
@@ -3029,9 +3051,6 @@ function resolveLabelPillOverlaps(nodes, getY, bandH = LABEL_PILL_BAND_H) {
         if (Math.abs(getY(b) - ay) > bandH) continue;
         if (bx - ax >= minDist) continue;
         const push = minDist - (bx - ax);
-        // Move the overlapping node right; the next iteration re-sorts and
-        // catches any new overlaps it created. Pushing every node from j
-        // onward (old behaviour) made this O(n^3) per pass.
         b.targetX = (b.targetX ?? b.x ?? 0) + push;
         b.x = b.targetX;
         moved = true;
@@ -5023,6 +5042,7 @@ function fitGraphNodesInView(nodes, width, height) {
 }
 
 function createGraph(data) {
+  labelWidthCache = null;
   const svg = d3.select("#graphContainer > svg");
   const { width, height } = getGraphSize();
   const layoutMode = getLayoutMode();
@@ -6250,7 +6270,16 @@ function placeTooltipAtPointer(tooltip, event, { above = false } = {}) {
 function makeHoverStarLinkKeep(nodeId) {
   return (link) => {
     const { sourceId, targetId } = linkEnds(link);
-    return sourceId === nodeId || targetId === nodeId;
+    if (sourceId !== nodeId && targetId !== nodeId) return false;
+    if (link.type === "family") {
+      if (graphFilters.linkKind === "other") return false;
+    } else if (
+      graphFilters.linkKind !== "all" &&
+      graphFilters.linkKind !== "other"
+    ) {
+      // blood default: still show ego ASSO on hover preview
+    }
+    return true;
   };
 }
 
@@ -6326,6 +6355,11 @@ function applyLinkHoverPreview(d, tooltip, event) {
   // relation flyouts come from hovering other nodes only — otherwise leaving
   // a neighbor immediately re-enters a link-hit and the flyout sticks.
   if (lastFocusedNode && !lastFocusedLink) return false;
+  const key = `${linkEnds(d).sourceId}→${linkEnds(d).targetId}`;
+  const now = Date.now();
+  if (linkHoverThrottle.key === key && now - linkHoverThrottle.at < 60) return false;
+  linkHoverThrottle.key = key;
+  linkHoverThrottle.at = now;
   cancelHoverRestore();
   const { sourceId, targetId } = linkEnds(d);
   const source = allNodes.find((n) => n.id === sourceId);
@@ -6776,7 +6810,8 @@ function emphasizeFocusedNode(
   if (focusScope === "nucleus") {
     emphasizeFamilyNucleus(nodeId, { raiseId, duration, raise });
   } else {
-    emphasizeNeighborhood(nodeId, { raiseId, duration, raise });
+    // Highlight only immediate neighbors/edges (star), never the whole depth ball.
+    emphasizeHoverStar(nodeId, { raiseId, duration, raise });
   }
 }
 
@@ -8602,6 +8637,8 @@ function renderNotesBody(notes, t, personId) {
   return blocks.join("") || `<p class="sheet-empty">${escapeHtml(t("noNotes"))}</p>`;
 }
 
+let editingPersonId = null;
+
 function renderPersonProfile(person) {
   const t = window.t || ((k) => k);
   const birthDate = person.birth?.date
@@ -8787,6 +8824,15 @@ function renderPersonProfile(person) {
         </div>
       </header>
       <div class="sheet-actions">
+        <button
+          type="button"
+          class="btn btn-primary sheet-edit-btn"
+          data-edit-person="${escapeHtml(person.id)}"
+          title="Edit"
+        >
+          <i class="fa-solid fa-pen" aria-hidden="true"></i>
+          <span>Edit</span>
+        </button>
         <button
           type="button"
           class="btn btn-ghost sheet-nucleus-btn${nucleusActive ? " is-active" : ""}"
@@ -9159,6 +9205,16 @@ function showModalContent(nodeA, nodeB = null, relationInfo = null) {
           <div class="relation-header-kicker">${escapeHtml(
             (window.t || ((k) => k))("relation")
           )}</div>
+          <button
+            type="button"
+            class="btn btn-primary sheet-edit-link-btn"
+            data-edit-link-source="${escapeHtml(linkEnds(lastFocusedLink).sourceId)}"
+            data-edit-link-target="${escapeHtml(linkEnds(lastFocusedLink).targetId)}"
+            title="${escapeHtml((window.t || ((k) => k))("edit"))}"
+          >
+            <i class="fa-solid fa-pen" aria-hidden="true"></i>
+            <span>${escapeHtml((window.t || ((k) => k))("edit"))}</span>
+          </button>
           ${relationInfo || ""}
         </header>
         <div class="relation-split">
@@ -9191,8 +9247,167 @@ function showModalContent(nodeA, nodeB = null, relationInfo = null) {
   modal._restoreModalWidth?.();
   bindSheetRelationJumps(content);
   bindSheetEntityLinks(content);
+  bindSheetEditButton(content);
+  bindSheetEditLink(content);
   syncSheetNucleusButtons(content);
   syncFocusChip();
+}
+
+function bindSheetEditLink(root) {
+  root?.querySelectorAll("[data-edit-link-source]").forEach((btn) => {
+    btn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const sourceId = btn.getAttribute("data-edit-link-source");
+      const targetId = btn.getAttribute("data-edit-link-target");
+      const link = masterLinks().find((l) => {
+        const e = linkEnds(l);
+        return (e.sourceId === sourceId && e.targetId === targetId) ||
+               (e.sourceId === targetId && e.targetId === sourceId);
+      });
+      if (!link) return;
+      openLinkEditor(link);
+    });
+  });
+}
+
+function openLinkEditor(link) {
+  const t = window.t || ((k) => k);
+  if (isEditLocked()) {
+    alert((window.t || ((k) => k))("editLockedOtherTab"));
+    return;
+  }
+  if (!acquireEditLock()) {
+    alert((window.t || ((k) => k))("editLockFailed"));
+    return;
+  }
+  const ends = linkEnds(link);
+  const sourceId = ends.sourceId;
+  const targetId = ends.targetId;
+  const source = allNodes.find((n) => n.id === sourceId);
+  const target = allNodes.find((n) => n.id === targetId);
+  const pairLabel = link.pairLabel || "";
+  const between = link.between || "";
+  const kind = link.kind || link.type || "";
+  const isSource = true; // always show as source→target
+
+  const modal = document.getElementById("modalContainer");
+  const content = document.getElementById("modalContent");
+  modal.classList.remove("hidden");
+  document.body.style.overflow = "hidden";
+  content.innerHTML = `
+    <article class="person-editor">
+      <header class="sheet-hero">
+        <div class="sheet-hero-text">
+          <h2 class="sheet-name">${escapeHtml(source?.name || sourceId)} ↔ ${escapeHtml(target?.name || targetId)}</h2>
+          <span class="sheet-aka">${escapeHtml(t("edit"))} ${escapeHtml(t("personLinks"))}</span>
+        </div>
+      </header>
+      <form id="linkEditorForm">
+        <div class="editor-section">
+          <h3>${escapeHtml(t("personLinks"))}</h3>
+          <div class="editor-grid">
+            <div class="editor-field">
+              <label>${escapeHtml(t("from"))}</label>
+              <input type="text" name="relFrom" value="${escapeHtml(link.from || "")}" />
+            </div>
+            <div class="editor-field">
+              <label>${escapeHtml(t("to"))}</label>
+              <input type="text" name="relTo" value="${escapeHtml(link.to || "")}" />
+            </div>
+            <div class="editor-field">
+              <label>${escapeHtml(t("between"))}</label>
+              <input type="text" name="relBetween" value="${escapeHtml(between)}" />
+            </div>
+            <div class="editor-field">
+              <label>${escapeHtml(t("kind"))}</label>
+              <select name="relKind">
+                <option value="family" ${link.type === "family" ? "selected" : ""}>${escapeHtml(t("bloodRelated"))}</option>
+                <option value="association" ${link.type === "association" ? "selected" : ""}>${escapeHtml(t("nonBloodRelated"))}</option>
+              </select>
+            </div>
+          </div>
+        </div>
+        <div class="editor-actions">
+          <button type="button" class="btn-ghost cancel-editor">${escapeHtml(t("cancel"))}</button>
+          <button type="button" class="btn-danger delete-link-btn">${escapeHtml(t("delete"))}</button>
+          <button type="submit" class="btn btn-primary save-editor">${escapeHtml(t("save"))}</button>
+        </div>
+      </form>
+    </article>
+  `;
+
+  const form = document.getElementById("linkEditorForm");
+  form?.querySelector(".cancel-editor")?.addEventListener("click", () => {
+    releaseEditLock();
+    hideCharacterSheet();
+  });
+  form?.querySelector(".delete-link-btn")?.addEventListener("click", () => {
+    const idx = masterLinks().findIndex((l) => {
+      const e = linkEnds(l);
+      return (e.sourceId === ends.sourceId && e.targetId === ends.targetId) ||
+             (e.sourceId === ends.targetId && e.targetId === ends.sourceId);
+    });
+    if (idx >= 0) masterLinks().splice(idx, 1);
+    dirty = true;
+    window.dirty = true;
+    const serializedGed = serializeToGedcom(allNodes, masterLinks() || []);
+    const sidecar = serializeToSidecar({ nodes: allNodes, links: masterLinks() || [] }, window.currentSidecar || {});
+    fetch("/api/live/sync" + (companionToken() ? `?token=${encodeURIComponent(companionToken())}` : ""), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ged: serializedGed, sidecar: sidecar })
+    }).then(() => {
+      rebuildCurrentGraph();
+      hideCharacterSheet();
+    });
+  });
+  form?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const data = new FormData(form);
+    const from = data.get("relFrom")?.trim();
+    const to = data.get("relTo")?.trim();
+    const between = data.get("relBetween")?.trim();
+    const kind = data.get("relKind");
+    if (!from && !to && !between) {
+      alert("At least one of from/to/between is required");
+      return;
+    }
+    link.from = from || null;
+    link.to = to || null;
+    link.between = between || null;
+    link.type = kind || link.type;
+    dirty = true;
+    window.dirty = true;
+    const serializedGed = serializeToGedcom(allNodes, masterLinks() || []);
+    const sidecar = serializeToSidecar({ nodes: allNodes, links: masterLinks() || [] }, window.currentSidecar || {});
+    fetch("/api/live/sync" + (companionToken() ? `?token=${encodeURIComponent(companionToken())}` : ""), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ged: serializedGed, sidecar: sidecar })
+    }).then(() => {
+      dirty = false;
+      window.dirty = false;
+      rebuildCurrentGraph();
+      hideCharacterSheet();
+    });
+  });
+}
+
+function bindSheetEditButton(root) {
+  root?.querySelectorAll("[data-edit-person]").forEach((btn) => {
+    btn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const id = btn.getAttribute("data-edit-person");
+      const person =
+        allNodes.find((n) => n.id === id) ||
+        (window.allNodes || []).find((n) => n.id === id) ||
+        lastFocusedNode;
+      if (!person || person.id !== id) return;
+      openPersonEditor(person);
+    });
+  });
 }
 
 function bindSheetEntityLinks(root) {
@@ -12265,3 +12480,1255 @@ window.parseGedcom = parseGedcom;
 window.createGraph = createGraph;
 window.formatName = formatName;
 window.clearGraphSelection = clearGraphSelection;
+function serializeToGedcom(nodes, links) {
+  const lines = [];
+  const source = "X-Ray Companion";
+
+  lines.push("0 HEAD");
+  lines.push("1 SOUR " + source);
+  lines.push("1 GEDC");
+  lines.push("2 VERS 5.5");
+  lines.push("1 CHAR UTF-8");
+  lines.push("");
+
+  const peopleIds = (nodes || []).map((n) => n.id).sort((a, b) => String(a).localeCompare(String(b)));
+  const nodeById = new Map((nodes || []).map((n) => [n.id, n]));
+
+  // Reconstruct families from links
+  const spouseMap = new Map();
+  const parentMap = new Map();
+  const childrenMap = new Map();
+
+  for (const link of (links || [])) {
+    if (link.type !== "family") continue;
+    const sid = typeof link.source === "object" ? link.source.id : link.source;
+    const tid = typeof link.target === "object" ? link.target.id : link.target;
+    if (link.relation === "Spouse") {
+      spouseMap.set(sid, tid);
+      spouseMap.set(tid, sid);
+    } else if (link.relation === "Parent") {
+      if (!parentMap.has(tid)) parentMap.set(tid, new Set());
+      parentMap.get(tid).add(sid);
+      if (!childrenMap.has(sid)) childrenMap.set(sid, new Set());
+      childrenMap.get(sid).add(tid);
+    }
+  }
+
+  const families = new Map();
+  const famsOf = new Map();
+  const famcOf = new Map();
+  let famCounter = 0;
+
+  const addFam = (husb, wife) => {
+    famCounter++;
+    const fid = "@F" + famCounter + "@";
+    families.set(fid, { husb: husb || null, wife: wife || null, children: new Set() });
+    if (husb) { if (!famsOf.has(husb)) famsOf.set(husb, new Set()); famsOf.get(husb).add(fid); }
+    if (wife) { if (!famsOf.has(wife)) famsOf.set(wife, new Set()); famsOf.get(wife).add(fid); }
+    return fid;
+  };
+
+  const processedSpouse = new Set();
+  for (const [id, spouseId] of spouseMap) {
+    if (processedSpouse.has(id)) continue;
+    processedSpouse.add(id);
+    processedSpouse.add(spouseId);
+    const nodeA = nodeById.get(id);
+    const nodeB = nodeById.get(spouseId);
+    let husb = null, wife = null;
+    if (nodeA?.sex === "M" && nodeB?.sex !== "M") { husb = id; wife = spouseId; }
+    else if (nodeB?.sex === "M" && nodeA?.sex !== "M") { husb = spouseId; wife = id; }
+    else { husb = id; wife = spouseId; }
+    addFam(husb, wife);
+  }
+
+  for (const [parentId] of childrenMap) {
+    let hasFam = false;
+    for (const [, fam] of families) {
+      if (fam.husb === parentId || fam.wife === parentId) { hasFam = true; break; }
+    }
+    if (!hasFam) {
+      const node = nodeById.get(parentId);
+      if (node?.sex === "F") addFam(null, parentId);
+      else addFam(parentId, null);
+    }
+  }
+
+  for (const [childId, parentIds] of parentMap) {
+    let assigned = false;
+    for (const [fid, fam] of families) {
+      if (parentIds.has(fam.husb) || parentIds.has(fam.wife)) {
+        fam.children.add(childId);
+        if (!famcOf.has(childId)) famcOf.set(childId, new Set());
+        famcOf.get(childId).add(fid);
+        assigned = true;
+        break;
+      }
+    }
+    if (!assigned) {
+      const parentId = [...parentIds][0];
+      const node = nodeById.get(parentId);
+      const fid = node?.sex === "F" ? addFam(null, parentId) : addFam(parentId, null);
+      families.get(fid).children.add(childId);
+      if (!famcOf.has(childId)) famcOf.set(childId, new Set());
+      famcOf.get(childId).add(fid);
+    }
+  }
+
+  // Reconstruct pairLabels from links
+  const pairMap = new Map();
+  for (const link of (links || [])) {
+    if (link.between || link.pairLabel) {
+      const sid = typeof link.source === "object" ? link.source.id : link.source;
+      const tid = typeof link.target === "object" ? link.target.id : link.target;
+      const key = [sid, tid].sort().join("|");
+      if (!pairMap.has(key)) {
+        pairMap.set(key, { a: sid, b: tid, label: link.pairLabel || link.label || "", between: link.between || null });
+      } else {
+        const existing = pairMap.get(key);
+        if (!existing.label && (link.pairLabel || link.label)) existing.label = link.pairLabel || link.label;
+        if (!existing.between && link.between) existing.between = link.between;
+      }
+    }
+  }
+  const pairLabels = [...pairMap.values()].filter((p) => p.label);
+
+  // Emit INDI records
+  for (const id of peopleIds) {
+    const p = nodeById.get(id);
+    if (!p) continue;
+
+    lines.push("0 " + id + " INDI");
+    lines.push("1 NAME " + formatGedcomName(p.name));
+
+    if (Array.isArray(p.nicknames)) {
+      for (const alias of p.nicknames) {
+        if (alias && String(alias).trim()) {
+          lines.push("2 NICK " + escapeGedcom(String(alias).trim()));
+        }
+      }
+    }
+
+    if (p.sex === "M" || p.sex === "F" || p.sex === "U") {
+      lines.push("1 SEX " + p.sex);
+    }
+
+    if (p.birth) {
+      lines.push("1 BIRT");
+      if (p.birth.date) lines.push("2 DATE " + escapeGedcom(p.birth.date));
+      if (p.birth.place) lines.push("2 PLAC " + escapeGedcom(p.birth.place));
+    }
+
+    if (p.death) {
+      lines.push("1 DEAT");
+      if (p.death.date) lines.push("2 DATE " + escapeGedcom(p.death.date));
+      if (p.death.place) lines.push("2 PLAC " + escapeGedcom(p.death.place));
+    }
+
+    if (p.occupation) {
+      lines.push("1 OCCU " + escapeGedcom(p.occupation));
+    }
+
+    if (Array.isArray(p.firstMentions)) {
+      for (const fm of p.firstMentions) {
+        if (fm) {
+          lines.push("1 QUOT " + quoteText(fm));
+          lines.push("2 TYPE First mention");
+        }
+      }
+    }
+
+    if (Array.isArray(p.notes) && p.notes.length > 0) {
+      writeHeadedText(lines, 1, "NOTE", p.notes.join("\n"));
+    }
+
+    if (Array.isArray(p.quotes)) {
+      for (const q of p.quotes) {
+        if (q) lines.push("1 QUOT " + quoteText(q));
+      }
+    }
+
+    if (Array.isArray(p.events)) {
+      for (const ev of p.events) {
+        if (!ev) continue;
+        lines.push("1 EVEN" + (ev.value ? " " + escapeGedcom(ev.value) : ""));
+        if (ev.type) lines.push("2 TYPE " + escapeGedcom(ev.type));
+        if (ev.date) lines.push("2 DATE " + escapeGedcom(ev.date));
+        if (ev.place) lines.push("2 PLAC " + escapeGedcom(ev.place));
+        if (Array.isArray(ev.notes) && ev.notes.length > 0) {
+          writeHeadedText(lines, 2, "NOTE", ev.notes.join("\n"));
+        }
+        if (ev.quote) lines.push("2 QUOT " + quoteText(ev.quote));
+      }
+    }
+
+    const assoLinks = (links || []).filter((l) => {
+      const sid = typeof l.source === "object" ? l.source.id : l.source;
+      return l.type === "association" && sid === id;
+    });
+    for (const asso of assoLinks) {
+      const tid = typeof asso.target === "object" ? asso.target.id : asso.target;
+      lines.push("1 ASSO " + tid);
+      lines.push("2 RELA " + escapeGedcom(asso.relation || "Associated"));
+      if (asso.from) lines.push("2 FROM " + escapeGedcom(asso.from));
+      if (asso.to) lines.push("2 TO " + escapeGedcom(asso.to));
+      if (asso.between) lines.push("2 BETW " + escapeGedcom(asso.between));
+      if (asso.label) lines.push("2 _LABL " + escapeGedcom(asso.label));
+      if (Array.isArray(asso.notes)) {
+        for (const note of asso.notes) {
+          if (note) writeHeadedText(lines, 2, "NOTE", note);
+        }
+      }
+      if (Array.isArray(asso.citations)) {
+        for (const cite of asso.citations) {
+          if (cite) lines.push("2 QUOT " + quoteText(cite));
+        }
+      }
+    }
+
+    const fams = famsOf.get(id);
+    if (fams) {
+      for (const fid of fams) lines.push("1 FAMS " + fid);
+    }
+    const famc = famcOf.get(id);
+    if (famc) {
+      for (const fid of famc) lines.push("1 FAMC " + fid);
+    }
+
+    lines.push("");
+  }
+
+  // Emit FAM records
+  const famIds = [...families.keys()].sort((a, b) => String(a).localeCompare(String(b)));
+  for (const fid of famIds) {
+    const fam = families.get(fid);
+    lines.push("0 " + fid + " FAM");
+    if (fam.husb) lines.push("1 HUSB " + fam.husb);
+    if (fam.wife) lines.push("1 WIFE " + fam.wife);
+    for (const childId of fam.children) {
+      lines.push("1 CHIL " + childId);
+    }
+    lines.push("");
+  }
+
+  // Emit _PAIR records
+  let pairIndex = 0;
+  for (const pair of pairLabels) {
+    if (!pair.a || !pair.b || !pair.label) continue;
+    pairIndex++;
+    const pid = "@P" + String(pairIndex).padStart(4, "0") + "@";
+    lines.push("0 " + pid + " _PAIR");
+    lines.push("1 FROM " + pair.a);
+    lines.push("1 TO " + pair.b);
+    if (pair.between) lines.push("1 BETW " + escapeGedcom(pair.between));
+    lines.push("1 LABL " + escapeGedcom(pair.label));
+    lines.push("");
+  }
+
+  lines.push("0 TRLR");
+  lines.push("");
+
+  return lines.join("\n");
+}
+
+function formatGedcomName(name) {
+  name = String(name || "").trim();
+  if (!name) return "Unknown //";
+  if (name.includes("/")) return name;
+  const parts = name.split(/\s+/);
+  if (parts.length >= 2) {
+    const last = parts.pop();
+    return parts.join(" ") + " /" + last + "/";
+  }
+  return name + " //";
+}
+
+function escapeGedcom(s) {
+  return String(s || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+}
+
+function quoteText(s) {
+  s = escapeGedcom(s).replace(/(?<!\\)"/g, "'");
+  s = s.replace(/\n/g, " ");
+  return '"' + s + '"';
+}
+
+function writeHeadedText(lines, level, tag, text) {
+  const parts = String(text || "").split("\n");
+  lines.push(level + " " + tag + " " + (parts[0] || ""));
+  for (let i = 1; i < parts.length; i++) {
+    lines.push((level + 1) + " CONT " + parts[i]);
+  }
+}
+
+window.serializeToGedcom = serializeToGedcom;
+
+function serializeToSidecar(parsed, sidecar) {
+  if (!sidecar || typeof sidecar !== "object") return sidecar;
+  const out = JSON.parse(JSON.stringify(sidecar));
+  if (!out.people) out.people = {};
+  const nodes = parsed?.nodes || [];
+  nodes.forEach((node) => {
+    const bare = (node.id || "").replace(/^@|@$/g, "");
+    const existing = out.people[bare] || out.people[node.id] || {};
+    const person = { ...existing };
+    person.name = node.name || person.name || "";
+    if (node.occupation) person.occupation = node.occupation;
+    if (node.sex) person.gender = node.sex === "M" ? "Male" : node.sex === "F" ? "Female" : person.gender;
+    if (node.birth?.date) person.birth_date = node.birth.date;
+    if (node.birth?.place) person.birth_place = node.birth.place;
+    if (node.death?.date) person.death_date = node.death.date;
+    if (node.death?.place) person.death_place = node.death.place;
+    if (Array.isArray(node.nicknames) && node.nicknames.length) person.aliases = node.nicknames.slice();
+    if (Array.isArray(node.quotes) && node.quotes.length) person.quotes = node.quotes.slice();
+    if (Array.isArray(node.events) && node.events.length) {
+      person.events = {};
+      node.events.forEach((ev, i) => {
+        person.events[i] = {
+          value: ev.value || "",
+          type: ev.type || null,
+          date: ev.date || null,
+          place: ev.place || null,
+          notes: Array.isArray(ev.notes) ? ev.notes.slice() : [],
+        };
+      });
+    }
+    if (node.visibleFrom) person.visible_from = node.visibleFrom;
+    if (Array.isArray(node.firstMentions) && node.firstMentions.length) {
+      person.first_mention = node.firstMentions[0];
+    }
+    // preserve traits/role/opinions from notes
+    (node.notes || []).forEach((line) => {
+      const m = String(line || "").match(/^(Traits physiques|Traits mentaux|Rôle|Opinions|Actions décisives principales)\s*:\s*(.*)$/i);
+      if (!m) return;
+      const key = m[1].toLowerCase();
+      const val = m[2].trim();
+      if (key.startsWith("traits physiques")) person.physical_traits = val;
+      else if (key.startsWith("traits mentaux")) person.mental_traits = val;
+      else if (key === "rôle") person.role = val;
+      else if (key === "opinions") { person.opinions = val; person.political_opinions = val; }
+      else if (key.startsWith("actions")) person.decisive_actions = val;
+    });
+    out.people[bare] = person;
+  });
+  // Update pair_labels from links
+  if (Array.isArray(parsed?.links)) {
+    const labels = [];
+    parsed.links.forEach((link) => {
+      if (!link?.pairLabel) return;
+      const a = (link.source || link.from || "").replace(/^@|@$/g, "");
+      const b = (link.target || link.to || "").replace(/^@|@$/g, "");
+      if (!a || !b) return;
+      labels.push({ a, b, label: link.pairLabel, between: link.between || null });
+    });
+    // dedupe
+    const seen = new Set();
+    out.pair_labels = labels.filter((pl) => {
+      const key = [pl.a, pl.b].sort().join("|") + "::" + pl.label;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+  out.exported_at = new Date().toISOString();
+  return out;
+}
+
+window.serializeToSidecar = serializeToSidecar;
+
+function renderRelationshipsEditor(person, t) {
+  const links = (masterLinks() || []).filter(
+    (l) => linkEnds(l).sourceId === person.id || linkEnds(l).targetId === person.id
+  );
+  if (!links.length) return `<p class="sheet-empty">${escapeHtml(t("noRelationships"))}</p>`;
+
+  return links
+    .map((link) => {
+      const ends = linkEnds(link);
+      const otherId = ends.sourceId === person.id ? ends.targetId : ends.sourceId;
+      const other = allNodes.find((n) => n.id === otherId);
+      const isSource = ends.sourceId === person.id;
+      const pairLabel = link.pairLabel || "";
+      const between = link.between || "";
+      const kind = link.kind || "";
+      const label = link.label || "";
+      return `
+        <div class="editor-item editor-item-row relationship-item" data-link-id="${escapeHtml(link.id || "")}" data-link-other="${escapeHtml(otherId)}">
+          <select name="relOther" class="rel-other-select">${renderPersonOptions(otherId)}</select>
+          <input type="text" name="relLabel" value="${escapeHtml(pairLabel)}" placeholder="${escapeHtml(t("label"))}" />
+          <input type="text" name="relBetween" value="${escapeHtml(between)}" placeholder="${escapeHtml(t("between"))}" />
+          <input type="text" name="relKind" value="${escapeHtml(kind)}" placeholder="${escapeHtml(t("kind"))}" />
+          <select name="relDir">
+            <option value="out" ${isSource ? "selected" : ""}>${escapeHtml(t("outgoing"))}</option>
+            <option value="in" ${!isSource ? "selected" : ""}>${escapeHtml(t("incoming"))}</option>
+          </select>
+          <button type="button" class="btn-ghost remove-item"><i class="fa-solid fa-trash"></i></button>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderPersonOptions(selectedId) {
+  return (allNodes || [])
+    .map((n) => `<option value="${escapeHtml(n.id)}" ${n.id === selectedId ? "selected" : ""}>${escapeHtml(n.name || n.id)}</option>`)
+    .join("");
+}
+
+const EDIT_LOCK_KEY = "cm_edit_lock";
+const EDIT_LOCK_TTL = 30000;
+const EDIT_LOCK_REFRESH = 10000;
+let editLockTabId = Math.random().toString(36).slice(2);
+let editLockInterval = null;
+
+function acquireEditLock() {
+  try {
+    const raw = localStorage.getItem(EDIT_LOCK_KEY);
+    if (raw) {
+      const lock = JSON.parse(raw);
+      if (lock.tabId !== editLockTabId && Date.now() - lock.timestamp < EDIT_LOCK_TTL) {
+        return false; // another tab holds the lock
+      }
+    }
+    localStorage.setItem(EDIT_LOCK_KEY, JSON.stringify({ tabId: editLockTabId, timestamp: Date.now() }));
+    if (editLockInterval) clearInterval(editLockInterval);
+    editLockInterval = setInterval(() => {
+      try {
+        const raw = localStorage.getItem(EDIT_LOCK_KEY);
+        if (raw) {
+          const lock = JSON.parse(raw);
+          if (lock.tabId === editLockTabId) {
+            localStorage.setItem(EDIT_LOCK_KEY, JSON.stringify({ tabId: editLockTabId, timestamp: Date.now() }));
+          }
+        }
+      } catch (e) {}
+    }, EDIT_LOCK_REFRESH);
+    return true;
+  } catch (e) {
+    return true;
+  }
+}
+
+function releaseEditLock() {
+  try {
+    const raw = localStorage.getItem(EDIT_LOCK_KEY);
+    if (raw) {
+      const lock = JSON.parse(raw);
+      if (lock.tabId === editLockTabId) {
+        localStorage.removeItem(EDIT_LOCK_KEY);
+      }
+    }
+  } catch (e) {}
+  if (editLockInterval) {
+    clearInterval(editLockInterval);
+    editLockInterval = null;
+  }
+}
+
+function isEditLocked() {
+  try {
+    const raw = localStorage.getItem(EDIT_LOCK_KEY);
+    if (!raw) return false;
+    const lock = JSON.parse(raw);
+    return lock.tabId !== editLockTabId && Date.now() - lock.timestamp < EDIT_LOCK_TTL;
+  } catch (e) {
+    return false;
+  }
+}
+
+// Cross-tab listener
+window.addEventListener("storage", (event) => {
+  if (event.key === EDIT_LOCK_KEY && event.newValue) {
+    try {
+      const lock = JSON.parse(event.newValue);
+      if (lock.tabId !== editLockTabId) {
+        // Another tab acquired the lock
+        if (editingPersonId) {
+          alert((window.t || ((k) => k))("editLockTaken"));
+          editingPersonId = null;
+          hideCharacterSheet();
+        }
+      }
+    } catch (e) {}
+  }
+});
+
+// Release lock on tab close
+window.addEventListener("beforeunload", () => {
+  releaseEditLock();
+});
+
+function openPersonEditor(person) {
+  const t = window.t || ((k) => k);
+  if (isEditLocked()) {
+    alert((window.t || ((k) => k))("editLockedOtherTab"));
+    return;
+  }
+  if (!acquireEditLock()) {
+    alert((window.t || ((k) => k))("editLockFailed"));
+    return;
+  }
+  editingPersonId = person.id;
+
+  const sexLabel = person.sex === "M" ? "M" : person.sex === "F" ? "F" : person.sex || "";
+  const birthDate = person.birth?.date ? formatDateForUi(person.birth.date) : "";
+  const birthPlace = person.birth?.place || "";
+  const deathDate = person.death?.date ? formatDateForUi(person.death.date) : "";
+  const deathPlace = person.death?.place || "";
+  const aliases = Array.isArray(person.nicknames) ? person.nicknames.slice() : [];
+  const quotes = Array.isArray(person.quotes) ? person.quotes.slice() : [];
+  const events = Array.isArray(person.events) ? person.events.slice() : [];
+  const notes = Array.isArray(person.notes) ? person.notes.slice() : [];
+
+  const modal = document.getElementById("modalContainer");
+  const content = document.getElementById("modalContent");
+  modal.classList.remove("hidden");
+  document.body.style.overflow = "hidden";
+  content.innerHTML = `
+    <article class="person-editor">
+      <header class="sheet-hero">
+        <div class="sheet-hero-text">
+          <h2 class="sheet-name">${escapeHtml(person.name)}</h2>
+          <span class="sheet-aka">${escapeHtml(t("edit"))}</span>
+        </div>
+      </header>
+      <form id="personEditorForm">
+        <div class="editor-section">
+          <h3>${escapeHtml(t("identity"))}</h3>
+          <div class="editor-grid">
+            <div class="editor-field">
+              <label>${escapeHtml(t("name"))}</label>
+              <input type="text" name="name" value="${escapeHtml(person.name || "")}" required />
+            </div>
+            <div class="editor-field">
+              <label>${escapeHtml(t("sex"))}</label>
+              <select name="sex">
+                <option value="">--</option>
+                <option value="M" ${sexLabel === "M" ? "selected" : ""}>M</option>
+                <option value="F" ${sexLabel === "F" ? "selected" : ""}>F</option>
+                <option value="U" ${!sexLabel || sexLabel === "U" ? "selected" : ""}>U</option>
+              </select>
+            </div>
+            <div class="editor-field">
+              <label>${escapeHtml(t("birthDate"))}</label>
+              <input type="text" name="birthDate" value="${escapeHtml(birthDate)}" placeholder="${escapeHtml(t("birthDatePlaceholder"))}" />
+            </div>
+            <div class="editor-field">
+              <label>${escapeHtml(t("birthPlace"))}</label>
+              <input type="text" name="birthPlace" value="${escapeHtml(birthPlace)}" />
+            </div>
+            <div class="editor-field">
+              <label>${escapeHtml(t("deathDate"))}</label>
+              <input type="text" name="deathDate" value="${escapeHtml(deathDate)}" placeholder="${escapeHtml(t("deathDatePlaceholder"))}" />
+            </div>
+            <div class="editor-field">
+              <label>${escapeHtml(t("deathPlace"))}</label>
+              <input type="text" name="deathPlace" value="${escapeHtml(deathPlace)}" />
+            </div>
+            <div class="editor-field">
+              <label>${escapeHtml(t("occupation"))}</label>
+              <input type="text" name="occupation" value="${escapeHtml(person.occupation || "")}" />
+            </div>
+            <div class="editor-field">
+              <label>${escapeHtml(t("alive"))}</label>
+              <select name="deathStatus">
+                <option value="alive" ${!person.death?.date ? "selected" : ""}>${escapeHtml(t("alive"))}</option>
+                <option value="deceased" ${person.death?.date ? "selected" : ""}>${escapeHtml(t("deceased"))}</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="editor-section">
+          <h3>${escapeHtml(t("aliases"))}</h3>
+          <div class="editor-list" id="editorAliases">
+            ${aliases.map((a) => `<div class="editor-item"><input type="text" value="${escapeHtml(a)}" /><button type="button" class="btn-ghost remove-item"><i class="fa-solid fa-trash"></i></button></div>`).join("")}
+          </div>
+          <button type="button" class="btn-ghost add-item" data-list="aliases">${escapeHtml(t("addAlias"))}</button>
+        </div>
+
+        <div class="editor-section">
+          <h3>${escapeHtml(t("quotes"))}</h3>
+          <div class="editor-list" id="editorQuotes">
+            ${quotes.map((q) => `<div class="editor-item"><textarea name="quotes">${escapeHtml(q)}</textarea><button type="button" class="btn-ghost remove-item"><i class="fa-solid fa-trash"></i></button></div>`).join("")}
+          </div>
+          <button type="button" class="btn-ghost add-item" data-list="quotes">${escapeHtml(t("addQuote"))}</button>
+        </div>
+
+        <div class="editor-section">
+          <h3>${escapeHtml(t("events"))}</h3>
+          <div class="editor-list" id="editorEvents">
+            ${events.map((ev) => `<div class="editor-item"><div class="editor-item-row"><input type="text" name="eventType" value="${escapeHtml(ev.type || "")}" placeholder="${escapeHtml(t("type"))}" /><input type="text" name="eventDate" value="${escapeHtml(ev.date || "")}" placeholder="${escapeHtml(t("date"))}" /><input type="text" name="eventPlace" value="${escapeHtml(ev.place || "")}" placeholder="${escapeHtml(t("place"))}" /><textarea name="eventNote">${escapeHtml(Array.isArray(ev.notes) ? ev.notes.join("\n") : "")}</textarea><button type="button" class="btn-ghost remove-item"><i class="fa-solid fa-trash"></i></button></div></div>`).join("")}
+          </div>
+          <button type="button" class="btn-ghost add-item" data-list="events">${escapeHtml(t("addEvent"))}</button>
+        </div>
+
+        <div class="editor-section">
+          <h3>${escapeHtml(t("traits"))}</h3>
+          <div class="editor-grid">
+            <div class="editor-field full">
+              <label>${escapeHtml(t("traitsPhysical"))}</label>
+              <textarea name="physicalTraits">${escapeHtml(person.notes.find(n => n.toLowerCase().startsWith("traits physiques :") ? n.substring(n.indexOf(":")+1).trim() : "") || "")}</textarea>
+            </div>
+            <div class="editor-field full">
+              <label>${escapeHtml(t("traitsMental"))}</label>
+              <textarea name="mentalTraits">${escapeHtml(person.notes.find(n => n.toLowerCase().startsWith("traits mentaux :") ? n.substring(n.indexOf(":")+1).trim() : "") || "")}</textarea>
+            </div>
+            <div class="editor-field full">
+              <label>${escapeHtml(t("role"))}</label>
+              <textarea name="role">${escapeHtml(person.notes.find(n => n.toLowerCase().startsWith("r\u00f4le :") ? n.substring(n.indexOf(":")+1).trim() : "") || "")}</textarea>
+            </div>
+            <div class="editor-field full">
+              <label>${escapeHtml(t("opinions"))}</label>
+              <textarea name="opinions">${escapeHtml(person.notes.find(n => n.toLowerCase().startsWith("opinions :") ? n.substring(n.indexOf(":")+1).trim() : "") || "")}</textarea>
+            </div>
+            <div class="editor-field full">
+              <label>${escapeHtml(t("decisiveActions"))}</label>
+              <textarea name="decisiveActions">${escapeHtml(person.notes.find(n => n.toLowerCase().startsWith("actions d\u00e9cisives principales :") ? n.substring(n.indexOf(":")+1).trim() : "") || "")}</textarea>
+            </div>
+          </div>
+        </div>
+
+        <div class="editor-section">
+          <h3>${escapeHtml(t("firstMentions"))}</h3>
+          <div class="editor-list" id="editorFirstMentions">
+            ${(person.firstMentions || []).map((fm) => `<div class="editor-item"><textarea name="firstMentions">${escapeHtml(fm)}</textarea><button type="button" class="btn-ghost remove-item"><i class="fa-solid fa-trash"></i></button></div>`).join("")}
+          </div>
+          <button type="button" class="btn-ghost add-item" data-list="firstMentions">${escapeHtml(t("addFirstMention"))}</button>
+        </div>
+
+        <div class="editor-section">
+          <h3>${escapeHtml(t("visibleFrom"))}</h3>
+          <div class="editor-grid">
+            <div class="editor-field">
+              <label>${escapeHtml(t("bookIndex"))}</label>
+              <input type="number" name="visibleBookIndex" value="${escapeHtml(person.visibleFrom?.book_index ?? "")}" />
+            </div>
+            <div class="editor-field">
+              <label>${escapeHtml(t("chapterIndex"))}</label>
+              <input type="number" name="visibleChapterIndex" value="${escapeHtml(person.visibleFrom?.chapter_index ?? "")}" />
+            </div>
+            <div class="editor-field">
+              <label>${escapeHtml(t("pageHint"))}</label>
+              <input type="number" name="visiblePageHint" value="${escapeHtml(person.visibleFrom?.page_hint ?? "")}" />
+            </div>
+            <div class="editor-field">
+              <label>${escapeHtml(t("chapterPct"))}</label>
+              <input type="number" step="0.0001" name="visibleChapterPct" value="${escapeHtml(person.visibleFrom?.chapter_pct ?? "")}" />
+            </div>
+            <div class="editor-field">
+              <label>${escapeHtml(t("chStartPage"))}</label>
+              <input type="number" name="visibleChStartPage" value="${escapeHtml(person.visibleFrom?.ch_start_page ?? "")}" />
+            </div>
+            <div class="editor-field">
+              <label>${escapeHtml(t("chEndPage"))}</label>
+              <input type="number" name="visibleChEndPage" value="${escapeHtml(person.visibleFrom?.ch_end_page ?? "")}" />
+            </div>
+          </div>
+        </div>
+
+        <div class="editor-section">
+          <h3>${escapeHtml(t("personLinks"))}</h3>
+
+        <div class="editor-actions">
+          <label class="editor-action-row">
+            <input type="checkbox" name="applyAcrossSeries" id="applyAcrossSeries" />
+            <span>${escapeHtml(t("applyAcrossSeries"))}</span>
+          </label>
+          <button type="button" class="btn-ghost cancel-editor">${escapeHtml(t("cancel"))}</button>
+          <button type="button" class="btn-danger delete-person-btn">${escapeHtml(t("deletePerson"))}</button>
+          <button type="submit" class="btn btn-primary save-editor">${escapeHtml(t("save"))}</button>
+        </div>
+      </form>
+    </article>
+  `;
+
+  bindEditorForm(content, person);
+}
+
+function bindEditorForm(root, person) {
+  const form = root.querySelector("#personEditorForm");
+  if (!form) return;
+
+  // Add item handlers
+  root.querySelectorAll(".add-item").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const listName = btn.getAttribute("data-list");
+      const listEl = root.querySelector(`#editor${listName[0].toUpperCase() + listName.slice(1)}`);
+      if (!listEl) return;
+      const item = document.createElement("div");
+      item.className = "editor-item";
+      item.innerHTML = listName === "relationship"
+        ? `<div class="editor-item editor-item-row relationship-item"><select name="relOther">${renderPersonOptions("")}</select><input type="text" name="relLabel" placeholder="${escapeHtml(t("label"))}" /><input type="text" name="relBetween" placeholder="${escapeHtml(t("between"))}" /><input type="text" name="relKind" placeholder="${escapeHtml(t("kind"))}" /><select name="relDir"><option value="out">${escapeHtml(t("outgoing"))}</option><option value="in">${escapeHtml(t("incoming"))}</option></select><button type="button" class="btn-ghost remove-item"><i class="fa-solid fa-trash"></i></button></div>`
+        : listName === "quotes" || listName === "aliases" || listName === "events" || listName === "firstMentions"
+        ? listName === "events"
+          ? `<div class="editor-item-row"><input type="text" name="eventType" placeholder="${escapeHtml(t("type"))}" /><input type="text" name="eventDate" placeholder="${escapeHtml(t("date"))}" /><input type="text" name="eventPlace" placeholder="${escapeHtml(t("place"))}" /><textarea name="eventNote"></textarea><button type="button" class="btn-ghost remove-item"><i class="fa-solid fa-trash"></i></button></div>`
+          : `<textarea name="${listName}"></textarea><button type="button" class="btn-ghost remove-item"><i class="fa-solid fa-trash"></i></button>`
+        : `<input type="text" /><button type="button" class="btn-ghost remove-item"><i class="fa-solid fa-trash"></i></button>`;
+      listEl.appendChild(item);
+    });
+  });
+
+  // Remove item handlers
+  root.querySelectorAll(".remove-item").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      btn.closest(".editor-item").remove();
+    });
+  });
+
+  // Delete person
+  root.querySelector(".delete-person-btn")?.addEventListener("click", () => {
+    if (!confirm(t("confirmDeletePerson"))) return;
+    deletePerson(person.id);
+  });
+
+  // Cancel
+  root.querySelector(".cancel-editor")?.addEventListener("click", () => {
+    editingPersonId = null;
+    releaseEditLock();
+    hideCharacterSheet();
+  });
+
+  // Save
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    savePersonEditor(person.id);
+  });
+}
+
+function validatePersonEditor(personId) {
+  const form = document.getElementById("personEditorForm");
+  if (!form) return [];
+  const errors = [];
+  const data = new FormData(form);
+
+  // Name required
+  const name = (data.get("name") || "").trim();
+  if (!name) errors.push({ field: "name", msg: "Name is required" });
+
+  // Sex must be M, F, or empty (U is unknown)
+  const sex = (data.get("sex") || "").trim();
+  if (sex && sex !== "M" && sex !== "F" && sex !== "U") {
+    errors.push({ field: "sex", msg: "Sex must be M, F, or U" });
+  }
+
+  // Birth date sanity
+  const birthDate = (data.get("birthDate") || "").trim();
+  const deathDate = (data.get("deathDate") || "").trim();
+  if (birthDate && deathDate) {
+    if (birthDate > deathDate) {
+      errors.push({ field: "deathDate", msg: "Death date must be after birth date" });
+    }
+  }
+
+  // No duplicate names + birth year
+  const birthYear = birthDate ? birthDate.slice(0, 4) : "";
+  const nodes = (window.allNodes || allNodes || []);
+  nodes.forEach((n) => {
+    if (n.id === personId) return;
+    const otherBirthYear = n.birth?.date ? n.birth.date.slice(0, 4) : "";
+    if (n.name === name && otherBirthYear === birthYear && name) {
+      errors.push({ field: "name", msg: "Duplicate name + birth year" });
+    }
+  });
+
+  // Relationship: source != target
+  const relItems = form.querySelectorAll(".relationship-item");
+  relItems.forEach((item) => {
+    const otherId = item.querySelector('select[name="relOther"]')?.value.trim();
+    if (otherId === personId) {
+      errors.push({ field: "relOther", msg: "Cannot link a person to themselves" });
+    }
+    const label = item.querySelector('input[name="relLabel"]')?.value.trim();
+    if (!label) {
+      errors.push({ field: "relLabel", msg: "Relationship label is required" });
+    }
+  });
+
+  return errors;
+}
+
+function savePersonEditor(personId) {
+  const form = document.getElementById("personEditorForm");
+  if (!form) return;
+
+  const errors = validatePersonEditor(personId);
+  if (errors.length > 0) {
+    errors.forEach((err) => {
+      const field = form.querySelector('[name="' + err.field + '"]');
+      if (field) {
+        field.style.borderColor = "var(--danger)";
+        field.title = err.msg;
+      }
+    });
+    alert(errors.map((e) => e.msg).join("\n"));
+    return;
+  }
+
+  const data = new FormData(form);
+
+  const person = allNodes.find((n) => n.id === personId);
+  if (!person) return;
+
+  // Identity
+  person.name = data.get("name") || person.name;
+  person.sex = data.get("sex") || null;
+  person.birth = person.birth || { date: null, place: null };
+  person.birth.date = data.get("birthDate") || null;
+  person.birth.place = data.get("birthPlace") || null;
+  person.death = person.death || { date: null, place: null, status: true };
+  person.death.date = data.get("deathDate") || null;
+  person.death.place = data.get("deathPlace") || null;
+  person.occupation = data.get("occupation") || null;
+  person.death.status = data.get("deathStatus") === "alive" ? false : true;
+
+  // Aliases
+  const aliasInputs = form.querySelectorAll('input[name="aliases"]');
+  person.nicknames = Array.from(aliasInputs).map((i) => i.value.trim()).filter(Boolean);
+  person.nickname = person.nicknames.length ? person.nicknames.join(" · ") : null;
+
+  // Quotes
+  const quoteTextareas = form.querySelectorAll('textarea[name="quotes"]');
+  person.quotes = Array.from(quoteTextareas).map((t) => t.value.trim()).filter(Boolean);
+
+  // Events
+  const eventRows = form.querySelectorAll(".editor-item-row");
+  person.events = [];
+  eventRows.forEach((row) => {
+    const type = row.querySelector('input[name="eventType"]')?.value.trim();
+    const date = row.querySelector('input[name="eventDate"]')?.value.trim();
+    const place = row.querySelector('input[name="eventPlace"]')?.value.trim();
+    const note = row.querySelector('textarea[name="eventNote"]')?.value.trim();
+    if (!type && !date && !place && !note) return;
+    person.events.push({ value: "", type: type || null, date: date || null, place: place || null, notes: note ? [note] : [] });
+  });
+
+  // Traits/notes from textareas
+  const setNote = (label, name) => {
+    const val = form.querySelector(`textarea[name="${name}"]`)?.value.trim();
+    const idx = person.notes.findIndex((n) => String(n).toLowerCase().startsWith(label.toLowerCase()));
+    const line = label + " : " + val;
+    if (val) {
+      if (idx >= 0) person.notes[idx] = line;
+      else person.notes.push(line);
+    } else if (idx >= 0) {
+      person.notes.splice(idx, 1);
+    }
+  };
+  setNote("traits physiques", "physicalTraits");
+  setNote("traits mentaux", "mentalTraits");
+  setNote("r\u00f4le", "role");
+  setNote("opinions", "opinions");
+  setNote("actions d\u00e9cisives principales", "decisiveActions");
+
+  // Relationships
+  const relItems = form.querySelectorAll(".relationship-item");
+  const seenLinkIds = new Set();
+  relItems.forEach((item) => {
+    const linkId = item.getAttribute("data-link-id") || "";
+    const otherId = item.querySelector('select[name="relOther"]')?.value.trim();
+    const label = item.querySelector('input[name="relLabel"]')?.value.trim();
+    const between = item.querySelector('input[name="relBetween"]')?.value.trim();
+    const kind = item.querySelector('input[name="relKind"]')?.value.trim();
+    const dir = item.querySelector('select[name="relDir"]')?.value || "out";
+
+    if (!otherId) return;
+
+    const isNew = !linkId || linkId.startsWith("new-");
+    if (isNew) {
+      const newId = "@N" + String(Math.floor(Math.random() * 100000)).padStart(5, "0") + "@";
+      masterLinks().push({
+        id: newId,
+        source: dir === "out" ? personId : otherId,
+        target: dir === "out" ? otherId : personId,
+        pairLabel: label || null,
+        between: between || null,
+        kind: kind || null,
+        label: label || null,
+      });
+    } else {
+      seenLinkIds.add(linkId);
+      const link = allLinks.find((l) => l.id === linkId);
+      if (link) {
+        const ends = linkEnds(link);
+        const isSource = ends.sourceId === personId;
+        link.source = dir === "out" ? personId : otherId;
+        link.target = dir === "out" ? otherId : personId;
+        link.pairLabel = label || null;
+        link.between = between || null;
+        link.kind = kind || null;
+        link.label = label || null;
+      }
+    }
+  });
+
+  // Remove deleted links
+  relItems.forEach((item) => {
+    const linkId = item.getAttribute("data-link-id") || "";
+    if (linkId && !seenLinkIds.has(linkId)) {
+      const idx = masterLinks().findIndex((l) => l.id === linkId);
+      if (idx >= 0) masterLinks().splice(idx, 1);
+    }
+  });
+
+  // First mentions
+  const firstMentionTextareas = form.querySelectorAll('textarea[name="firstMentions"]');
+  person.firstMentions = Array.from(firstMentionTextareas).map((t) => t.value.trim()).filter(Boolean);
+
+  // Visible from
+  const bookIndex = form.querySelector('input[name="visibleBookIndex"]')?.value.trim();
+  const chapterIndex = form.querySelector('input[name="visibleChapterIndex"]')?.value.trim();
+  const pageHint = form.querySelector('input[name="visiblePageHint"]')?.value.trim();
+  const chapterPct = form.querySelector('input[name="visibleChapterPct"]')?.value.trim();
+  const chStartPage = form.querySelector('input[name="visibleChStartPage"]')?.value.trim();
+  const chEndPage = form.querySelector('input[name="visibleChEndPage"]')?.value.trim();
+  if (bookIndex || chapterIndex || pageHint || chapterPct || chStartPage || chEndPage) {
+    person.visibleFrom = {
+      book_index: bookIndex ? Number(bookIndex) : null,
+      chapter_index: chapterIndex ? Number(chapterIndex) : null,
+      page_hint: pageHint ? Number(pageHint) : null,
+      chapter_pct: chapterPct ? Number(chapterPct) : null,
+      ch_start_page: chStartPage ? Number(chStartPage) : null,
+      ch_end_page: chEndPage ? Number(chEndPage) : null,
+    };
+  } else {
+    person.visibleFrom = null;
+  }
+
+  dirty = true;
+  window.dirty = true;
+  // Serialize and sync current chapter
+  const applyAcross = form.querySelector('input[name="applyAcrossSeries"]')?.checked === true;
+  const currentGedFile = lastImportedGedName || "";
+  const currentDir = currentGedFile ? currentGedFile.split("/").slice(0, -1).join("/") : "";
+
+  const serializedGed = serializeToGedcom(allNodes, masterLinks() || []);
+  const sidecar = serializeToSidecar({ nodes: allNodes, links: masterLinks() || [] }, window.currentSidecar || {});
+  const syncBody = { ged: serializedGed, sidecar: sidecar };
+
+  const doSync = (gedText, seriesSlug, fileLabel) => {
+    const token = companionToken();
+    return fetch("/api/live/sync" + (token ? `?token=${encodeURIComponent(token)}` : ""), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...syncBody, ged: gedText, series_slug: seriesSlug || "series" })
+    });
+  };
+
+  doSync(serializedGed, null, currentGedFile).then(async () => {
+    if (!applyAcross) {
+      editingPersonId = null;
+      rebuildCurrentGraph();
+      hideCharacterSheet();
+      return;
+    }
+
+    // Apply the same edits across all chapter files in the same book directory
+    try {
+      const listRes = await fetch("/ged");
+      const gedFiles = await listRes.json();
+      const chapterFiles = (gedFiles || []).filter((f) => {
+        const norm = f.startsWith("/ged/") ? f : "/ged/" + f.replace(/^\/+/, "");
+        return norm.startsWith(currentDir + "/") && norm !== currentGedFile;
+      });
+
+      for (const chFile of chapterFiles) {
+        const norm = chFile.startsWith("/ged/") ? chFile : "/ged/" + chFile.replace(/^\/+/, "");
+        const res = await fetch(resolveAppUrl(norm));
+        if (!res.ok) continue;
+        const gedText = await res.text();
+        const parsed = parseGedcom(gedText);
+        const targetPerson = parsed.nodes.find((n) => n.id === personId);
+        if (!targetPerson) continue;
+
+        // Apply the same field changes
+        targetPerson.name = person.name;
+        targetPerson.sex = person.sex;
+        targetPerson.birth = person.birth ? { ...person.birth } : null;
+        targetPerson.death = person.death ? { ...person.death } : null;
+        targetPerson.occupation = person.occupation;
+        targetPerson.nicknames = person.nicknames ? [...person.nicknames] : null;
+        targetPerson.nickname = person.nickname;
+        targetPerson.quotes = person.quotes ? [...person.quotes] : null;
+        targetPerson.events = person.events ? [...person.events.map((e) => ({ ...e }))] : null;
+        targetPerson.notes = person.notes ? [...person.notes] : null;
+
+        const chSerialized = serializeToGedcom(parsed.nodes, parsed.links || []);
+        await fetch("/api/live/write-ged-chapter" + (companionToken() ? `?token=${encodeURIComponent(companionToken())}` : ""), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: norm, ged: chSerialized })
+        });
+      }
+    } catch (err) {
+      console.error("Cross-series apply failed:", err);
+    }
+
+    editingPersonId = null;
+    rebuildCurrentGraph();
+    hideCharacterSheet();
+  });
+}
+
+function deletePerson(personId) {
+  const nodes = masterNodes();
+  const links = masterLinks();
+  const idx = nodes.findIndex((n) => n.id === personId);
+  if (idx >= 0) nodes.splice(idx, 1);
+  // Cascade-delete all links referencing this person
+  for (let i = links.length - 1; i >= 0; i--) {
+    const e = linkEnds(links[i]);
+    if (e.sourceId === personId || e.targetId === personId) {
+      links.splice(i, 1);
+    }
+  }
+  dirty = true;
+  window.dirty = true;
+  const serializedGed = serializeToGedcom(nodes, links);
+  const sidecar = serializeToSidecar({ nodes, links }, window.currentSidecar || {});
+  fetch("/api/live/sync" + (companionToken() ? `?token=${encodeURIComponent(companionToken())}` : ""), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ged: serializedGed, sidecar: sidecar })
+  }).then(() => {
+    dirty = false;
+    window.dirty = false;
+    releaseEditLock();
+    rebuildCurrentGraph();
+    hideCharacterSheet();
+  });
+}
+
+function addPerson() {
+  const nodes = masterNodes();
+  // Generate new ID
+  const ids = nodes.map((n) => n.id).filter((id) => /^@I\d+@$/.test(id));
+  let maxNum = 0;
+  ids.forEach((id) => {
+    const m = id.match(/^@I(\d+)@$/);
+    if (m) maxNum = Math.max(maxNum, Number(m[1]));
+  });
+  const newId = "@I" + String(maxNum + 1).padStart(4, "0") + "@";
+  const newPerson = {
+    id: newId,
+    name: "New Person",
+    sex: null,
+    birth: null,
+    death: null,
+    occupation: null,
+    nicknames: [],
+    nickname: null,
+    quotes: [],
+    events: [],
+    notes: [],
+    firstMentions: [],
+    visibleFrom: null,
+    associations: [],
+  };
+  nodes.push(newPerson);
+  dirty = true;
+  window.dirty = true;
+  openPersonEditor(newPerson);
+}
+
+function masterNodes() {
+  return window.allNodes?.length ? window.allNodes : allNodes;
+}
+
+// Dirty flag visual indicator + beforeunload warning
+window.addEventListener("beforeunload", (event) => {
+  if (dirty) {
+    event.preventDefault();
+    event.returnValue = "";
+  }
+});
+
+// Update visual indicator when dirty state changes
+const _origDirtySetter = Object.getOwnPropertyDescriptor(window, "dirty");
+// Poll for dirty state changes to update UI
+setInterval(() => {
+  const indicator = document.getElementById("dirtyIndicator");
+  if (indicator) {
+    indicator.style.display = dirty ? "inline-block" : "none";
+  }
+  const sync = document.getElementById("syncStatusIndicator");
+  if (sync) {
+    if (window._conflictActive) {
+      sync.style.background = "var(--danger)";
+      sync.title = "Conflict";
+    } else if (dirty) {
+      sync.style.background = "var(--warning, #f59e0b)";
+      sync.title = "Unsaved changes";
+    } else {
+      sync.style.background = "var(--success)";
+      sync.title = "Synced";
+    }
+  }
+}, 500);
+
+async function pushEditToServer() {
+  if (!dirty) return;
+  const serializedGed = serializeToGedcom(allNodes, masterLinks() || []);
+  const sidecar = serializeToSidecar({ nodes: allNodes, links: masterLinks() || [] }, window.currentSidecar || {});
+  try {
+    const res = await fetch("/api/live/edit" + (companionToken() ? `?token=${encodeURIComponent(companionToken())}` : ""), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ged: serializedGed, sidecar: sidecar, series_slug: "series" })
+    });
+    if (res.ok) {
+      dirty = false;
+      window.dirty = false;
+    }
+  } catch (e) {
+    console.error("Auto-save failed:", e);
+  }
+}
+
+function scheduleAutoSave() {
+  if (autoSaveTimer) clearTimeout(autoSaveTimer);
+  autoSaveTimer = setTimeout(() => {
+    pushEditToServer();
+  }, 30000);
+}
+
+async function loadServerEdits() {
+  try {
+    const res = await fetch("/api/live/edit/status?series_slug=series");
+    if (!res.ok) return;
+    const status = await res.json();
+    if (status.has_unsynced_edits) {
+      // Load the server's .ged
+      const gedRes = await fetch("/ged/series.ged", { cache: "no-store" });
+      if (gedRes.ok) {
+        const gedText = await gedRes.text();
+        const parsed = parseGedcom(gedText);
+        allNodes = parsed.nodes;
+        allLinks = parsed.links;
+        window.allNodes = allNodes;
+        window.allLinks = parsed.links;
+        rebuildCurrentGraph();
+      }
+    }
+  } catch (e) {
+    console.error("Load server edits failed:", e);
+  }
+}
+
+// Schedule auto-save whenever dirty becomes true
+const _origDirtyCheck = setInterval(() => {
+  if (dirty && !autoSaveTimer) {
+    scheduleAutoSave();
+  }
+}, 1000);
+
+async function pushToDevice() {
+  const t = window.t || ((k) => k);
+  try {
+    const res = await fetch("/api/live/push-to-device" + (companionToken() ? `?token=${encodeURIComponent(companionToken())}` : ""), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ series_slug: "series" })
+    });
+    const data = await res.json();
+    if (data.ok) {
+      alert(t("pushToDeviceSuccess") || "Pushed to device successfully");
+    } else {
+      alert(t("pushToDeviceFailed") || "Push failed: " + (data.error || "unknown"));
+    }
+  } catch (e) {
+    alert(t("pushToDeviceFailed") || "Push failed: " + e.message);
+  }
+}
+
+window.pushToDevice = pushToDevice;
+
+async function checkConflict() {
+  try {
+    const token = companionToken();
+    const url = token
+      ? `/api/live/state?token=${encodeURIComponent(token)}`
+      : "/api/live/state";
+    const res = await fetch(url, { cache: "no-store" });
+    if (!res.ok) return;
+    const data = await res.json();
+    const state = data.state;
+    window._conflictActive = Boolean(state && state.conflict);
+    if (state && state.conflict) {
+      showConflictModal(state);
+    }
+  } catch (e) {
+    console.error("Conflict check failed:", e);
+  }
+}
+
+function showConflictModal(state) {
+  const t = window.t || ((k) => k);
+  const modal = document.getElementById("modalContainer");
+  const content = document.getElementById("modalContent");
+  modal.classList.remove("hidden");
+  document.body.style.overflow = "hidden";
+  content.innerHTML = `
+    <article class="person-editor">
+      <header class="sheet-hero">
+        <div class="sheet-hero-text">
+          <h2 class="sheet-name">${escapeHtml(t("conflictTitle"))}</h2>
+          <span class="sheet-aka">${escapeHtml(t("conflictSubtitle"))}</span>
+        </div>
+      </header>
+      <div class="editor-section">
+        <p style="margin:0 0 12px 0; color:var(--ink-soft); font-size:0.9rem;">
+          ${escapeHtml(t("conflictCompanion"))}: v${state.version || 0}, ${escapeHtml(state.version_at || "")}
+        </p>
+        <p style="margin:0 0 12px 0; color:var(--ink-soft); font-size:0.9rem;">
+          ${escapeHtml(t("conflictPlugin"))}: v${state.version_synced || 0}
+        </p>
+      </div>
+      <div class="editor-actions">
+        <button type="button" class="btn btn-primary" id="keepCompanionBtn">${escapeHtml(t("keepCompanion"))}</button>
+        <button type="button" class="btn-ghost" id="keepPluginBtn">${escapeHtml(t("keepPlugin"))}</button>
+      </div>
+    </article>
+  `;
+
+  document.getElementById("keepCompanionBtn")?.addEventListener("click", () => resolveConflict("companion"));
+  document.getElementById("keepPluginBtn")?.addEventListener("click", () => resolveConflict("plugin"));
+}
+
+async function resolveConflict(resolution) {
+  try {
+    const res = await fetch("/api/live/resolve" + (companionToken() ? `?token=${encodeURIComponent(companionToken())}` : ""), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ resolution, series_slug: "series" })
+    });
+    if (res.ok) {
+      if (resolution === "plugin") {
+        // Reload from server
+        const gedRes = await fetch("/ged/series.ged", { cache: "no-store" });
+        if (gedRes.ok) {
+          const gedText = await gedRes.text();
+          const parsed = parseGedcom(gedText);
+          allNodes = parsed.nodes;
+          allLinks = parsed.links;
+          window.allNodes = allNodes;
+          window.allLinks = parsed.links;
+          rebuildCurrentGraph();
+        }
+      }
+      hideCharacterSheet();
+    }
+  } catch (e) {
+    console.error("Resolve conflict failed:", e);
+  }
+}
+
+// Poll for conflicts every 15s
+setInterval(checkConflict, 15000);
+
+window.checkConflict = checkConflict;
+window.resolveConflict = resolveConflict;
+
+window.openPersonEditor = openPersonEditor;
+window.deletePerson = deletePerson;
+window.addPerson = addPerson;
