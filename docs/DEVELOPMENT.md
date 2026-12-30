@@ -14,6 +14,7 @@ xray-companion/
 │   ├── index.html     # SPA shell
 │   ├── graph.js       # ALL frontend logic: GEDCOM parse, graph layout, d3 rendering, UI
 │   ├── i18n.js        # translations
+│   ├── kinship.js     # family relations: who, how many steps, through whom
 │   ├── styles.css
 │   └── places-map.js
 ├── data/              # persisted at runtime: companion.json, live/ state
@@ -72,6 +73,16 @@ Key functions:
 - `activateFamilyNucleus` (`graph.js:8914`) — sets `focusScope = "nucleus"` and re-renders
 
 **Bug fixed in this session**: `Spouse` links were excluded from both functions, so husbands/wives never appeared in the nucleus. Always include `Spouse` for `kind === "all"`.
+
+### Family depth (Filters panel)
+
+`public/kinship.js` (no DOM, tested by `tests/kinship.test.js`) answers who is related to whom and through whom. `kinSelection()` in `graph.js` applies the panel's settings to the selected person.
+
+- A step is a parent, child or sibling. Husbands and wives count only with "Count marriages too".
+- Steps are counted in `familyTree`: everyone known **at the chapter being viewed**, never later people. Results are limited to the people of the current view.
+- Someone outside the view who links two relatives is drawn dashed (`node.kinBridge`). `syncDrawnPeople()` redraws when the selection needs other people.
+- Depth 1 is the person's own links, as a plain click shows. With nobody selected the setting changes nothing.
+- A click (mouse) or long press (touch) also calls `showFamilyCore()`: parents, siblings, spouses and children join the graph through `familyGuests` and stay until `setFamilyTree()` runs again (filter, chapter or book change). It waits `NODE_CLICK_DELAY_MS`, so a double-click still isolates the nucleus.
 
 ## 6. Chapter-scoped reading (spoiler prevention)
 

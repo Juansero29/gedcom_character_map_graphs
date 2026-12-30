@@ -1685,6 +1685,30 @@ body.live-companion-mode #libraryStatus {
   gap: 6px;
 }
 
+.filters-hint {
+  margin: 0;
+  color: var(--slate);
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
+/* Someone who is not in the chapter, drawn only because the family goes through them */
+.node.is-kin-bridge circle:not(.node-hit) {
+  fill-opacity: 0.18;
+  stroke: var(--slate);
+  stroke-width: 1.6;
+  stroke-dasharray: 3 3;
+}
+
+.node-label-root.is-kin-bridge .node-label {
+  fill: var(--slate);
+  font-style: italic;
+}
+
+.node-label-root.is-kin-bridge .node-label-bg {
+  stroke-dasharray: 3 3;
+}
+
 .filters-chips--depth {
   margin-bottom: 2px;
 }
@@ -2625,6 +2649,16 @@ html[data-theme="dark"] .places-map .leaflet-tile-pane {
 
 .legend-dot--f {
   background: var(--node-f);
+}
+
+.legend-list li[hidden] {
+  display: none;
+}
+
+.legend-dot--bridge {
+  border: 1.5px dashed var(--slate);
+  background: transparent;
+  box-shadow: none;
 }
 
 .legend-line {

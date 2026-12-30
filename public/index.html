@@ -23,7 +23,7 @@
       href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css"
     />
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-    <link rel="stylesheet" href="styles.css?v=20261230f" />
+    <link rel="stylesheet" href="styles.css?v=20261230g" />
     <script>
       (function () {
         try {
@@ -222,20 +222,17 @@
                 <h3 data-i18n="helpSectionGraph">Graph</h3>
                 <ul class="help-list">
                   <li data-i18n="helpClick">
-                    Click a character to focus their neighborhood. Use the chip to
-                    open their profile.
+                    Click a character to see their links and bring in their close family. The family stays until you change a filter or chapter.
                   </li>
                   <li data-i18n="helpDblClick">
-                    Double-click for the family nucleus (parents, children,
-                    siblings). Double-click again to return to the neighborhood.
+                    Double-click to see only the family nucleus (parents, children, siblings). Double-click again to return.
                   </li>
                   <li data-i18n="helpHover">
                     Hover a character to preview links. While focused, hover another
                     to see the path between them.
                   </li>
                   <li data-i18n="helpTouch">
-                    On touch: tap = focus; long-press = preview; pinch or drag =
-                    pan and zoom.
+                    On touch: tap = select; long-press = preview, then bring in the close family; pinch or drag = pan and zoom.
                   </li>
                   <li data-i18n="helpZoom">
                     Use + / − (bottom right) or scroll/pinch to zoom. Drag the
@@ -547,8 +544,8 @@
                     title="Link depth"
                   >
                     <span class="filters-label">
-                      <span data-i18n="linkDepth">Depth</span>
-                      <span id="linkDepthValue" class="filters-inline-value">0 / 0</span>
+                      <span data-i18n="linkDepth">Family depth</span>
+                      <span id="linkDepthValue" class="filters-inline-value"></span>
                     </span>
                     <div
                       class="filters-chips filters-chips--depth"
@@ -571,19 +568,25 @@
                       </label>
                       <label class="filters-chip">
                         <input type="radio" name="linkDepthMode" value="all" />
-                        <span data-i18n="linkDepthModeAll">All blood</span>
+                        <span data-i18n="linkDepthModeAll">All</span>
                       </label>
                     </div>
                     <input
                       type="range"
                       id="linkDepthSlider"
-                      min="0"
+                      min="1"
                       max="1"
                       step="1"
                       value="1"
-                      aria-valuemin="0"
+                      aria-valuemin="1"
                       aria-valuemax="1"
+                      aria-describedby="kinHint"
                     />
+                    <label class="filters-check">
+                      <input type="checkbox" id="kinMarriages" />
+                      <span data-i18n="kinMarriages">Count marriages too</span>
+                    </label>
+                    <p id="kinHint" class="filters-hint" aria-live="polite"></p>
                   </div>
 
                   <fieldset class="filters-fieldset">
@@ -981,6 +984,10 @@
                       <span class="legend-swatch legend-cross" aria-hidden="true">✝</span>
                       <span data-i18n="legendDeceased">Deceased</span>
                     </li>
+                    <li id="legendKinBridge" hidden>
+                      <span class="legend-swatch legend-dot legend-dot--bridge" aria-hidden="true"></span>
+                      <span data-i18n="legendKinBridge">Family, not in this chapter</span>
+                    </li>
                   </ul>
                   <ul class="legend-list" id="legendMapList" hidden>
                     <li>
@@ -1042,10 +1049,11 @@
 
     <script src="https://d3js.org/d3.v6.min.js"></script>
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-    <script src="i18n.js?v=20261230e"></script>
+    <script src="i18n.js?v=20261230g"></script>
     <script src="places-map.js?v=20261228a"></script>
     <script src="ged-patch.js?v=20261230c"></script>
-    <script src="graph.js?v=20261230f"></script>
+    <script src="kinship.js?v=20261230a"></script>
+    <script src="graph.js?v=20261230i"></script>
     <script src="person-editor.js?v=20261230c"></script>
     <script src="sync-dialog.js?v=20261230d"></script>
     <script>

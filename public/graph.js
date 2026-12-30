@@ -155,23 +155,25 @@ let currentHorizontalSpread = (() => {
   const raw = Number(localStorage.getItem("cm_h_spread"));
   return Number.isFinite(raw) ? Math.min(3.5, Math.max(1, raw)) : 2;
 })();
-/** Diameter of the undirected *family* graph (longest kinship shortest path). */
-let graphDiameter = 0;
-/** Undirected adjacency for family links only (parent / spouse / sibling). */
-let familyAdj = new Map();
-let currentLinkDepth = 0;
+/**
+ * Family depth of the selected person. Steps are counted in the whole tree known at the
+ * chapter being viewed, so an ancestor missing from the chapter still links two of its people.
+ */
+let familyTree = { nodes: [], links: [] };
+let familyIndexCache = null;
+let kinCache = { key: "", value: null };
+/** Family brought in by clicking people. Stays until a filter, the chapter or the book changes. */
+const familyGuests = new Set();
+let kinDepth = Math.max(1, Math.floor(Number(localStorage.getItem("cm_kin_depth"))) || 1);
+/** @type {"upto" | "exact" | "all"} */
+let kinMode = ["exact", "all"].find((mode) => mode === localStorage.getItem("cm_kin_mode")) || "upto";
+let kinMarriages = localStorage.getItem("cm_kin_marriages") === "1";
 /** Full unfiltered node set from the last imported .ged (for nucleus override). */
 let importedFullNodes = null;
 /** Full unfiltered link set from the last imported .ged (for nucleus override). */
 let importedFullLinks = null;
 /** Cache for node label width measurements (avoids re-measuring same text). */
 let labelWidthCache = null;
-/** @type {"upto" | "exact" | "all"} */
-let currentLinkDepthMode = (() => {
-  const raw = localStorage.getItem("cm_link_depth_mode");
-  if (raw === "exact" || raw === "all") return raw;
-  return "upto";
-})();
 let currentNarrative = null;
 let currentNarrativeTime = null;
 /** Throttle for link hover previews — avoids queuing transitions on rapid mouse movement. */
@@ -1606,389 +1608,150 @@ function setHorizontalSpread(value) {
   return currentHorizontalSpread;
 }
 
-function buildFamilyAdj(nodes, links) {
-  const adj = new Map();
-  nodes.forEach((n) => adj.set(n.id, []));
-  links.forEach((link) => {
-    if (link.type !== "family") return;
-    const { sourceId, targetId } = linkEnds(link);
-    if (!adj.has(sourceId) || !adj.has(targetId) || sourceId === targetId)
-      return;
-    adj.get(sourceId).push(targetId);
-    adj.get(targetId).push(sourceId);
+function setFamilyTree(nodes, links) {
+  familyTree = { nodes: nodes || [], links: links || [] };
+  familyIndexCache = null;
+  kinCache = { key: "", value: null };
+  familyGuests.clear();
+}
+
+/** Keep someone's parents, siblings, spouses and children on the graph, chapter or not. */
+function inviteFamilyCore(personId) {
+  if (graphFilters.linkKind === "other") return;
+  const known = new Set(familyTree.nodes.map((n) => n.id));
+  familyNucleusIds(personId, "all", familyTree.links).forEach((id) => {
+    if (known.has(id)) familyGuests.add(id);
   });
-  return adj;
 }
 
-function bfsDistances(adj, start) {
-  const dist = new Map([[start, 0]]);
-  const queue = [start];
-  for (let i = 0; i < queue.length; i++) {
-    const u = queue[i];
-    const du = dist.get(u);
-    for (const v of adj.get(u) || []) {
-      if (dist.has(v)) continue;
-      dist.set(v, du + 1);
-      queue.push(v);
-    }
+/** The family links behind every kinship question, with the longest ways they hold. */
+function familyIndex() {
+  if (!familyIndexCache) {
+    const tree = Kinship.index(familyTree.nodes, familyTree.links);
+    familyIndexCache = { tree, longest: [Kinship.longest(tree), Kinship.longest(tree, true)] };
   }
-  return dist;
+  return familyIndexCache;
+}
+
+function kinDepthMax() {
+  return Math.max(1, familyIndex().longest[kinMarriages ? 1 : 0]);
+}
+
+/** Up to 1 step is what a selection shows anyway: the person's own links. */
+function isDirectKinOnly() {
+  return kinMode !== "all" && Math.min(kinDepth, kinDepthMax()) <= 1;
 }
 
 /**
- * Family-graph diameter = max kinship degree (longest shortest path on FAM links).
- * Used as the upper bound of the depth slider.
+ * Relatives of the selected person to draw, or null when only their own links count.
+ * @returns {{relatives: Set, ids: Set, bridges: Set, edges: Set} | null}
  */
-function computeLinkDepthModel(nodes, links) {
-  const adj = buildFamilyAdj(nodes, links);
-  const seen = new Set();
-  let diameter = 0;
-
-  for (const node of nodes) {
-    if (seen.has(node.id)) continue;
-    const component = [];
-    const q = [node.id];
-    seen.add(node.id);
-    while (q.length) {
-      const u = q.shift();
-      component.push(u);
-      for (const v of adj.get(u) || []) {
-        if (seen.has(v)) continue;
-        seen.add(v);
-        q.push(v);
-      }
-    }
-
-    for (const u of component) {
-      const dist = bfsDistances(adj, u);
-      for (const v of component) {
-        diameter = Math.max(diameter, dist.get(v) ?? 0);
-      }
-    }
-  }
-
-  return { diameter, familyAdj: adj };
-}
-
-function readStoredLinkDepthPref() {
-  const raw = localStorage.getItem("cm_link_depth");
-  if (raw == null || raw === "max") return { mode: "max" };
-  const n = Number(raw);
-  if (Number.isFinite(n) && n >= 0) return { mode: "value", value: Math.floor(n) };
-  return { mode: "max" };
-}
-
-function persistLinkDepth(depth, diameter) {
-  if (diameter <= 0 || depth >= diameter) {
-    localStorage.setItem("cm_link_depth", "max");
-  } else {
-    localStorage.setItem("cm_link_depth", String(depth));
-  }
-}
-
-function familyEdgeKey(a, b) {
-  return a < b ? `${a}::${b}` : `${b}::${a}`;
-}
-
-/** Cache for exact-degree edge sets (invalidated when familyAdj / depth changes). */
-let exactDegreeEdgeCache = { key: "", edges: new Set(), nodes: new Set() };
-
-function invalidateExactDegreeCache() {
-  exactDegreeEdgeCache = { key: "", edges: new Set(), nodes: new Set() };
-  familyBallCache = { key: "", ids: new Set() };
-}
-
-/** Last kinship ball — isLinkInDepth asks for the same one for every link. */
-let familyBallCache = { key: "", ids: new Set() };
-
-/**
- * Family edges that lie on a shortest path of length exactly `depth`
- * from `egoId` to some relative (degree-`depth` kinship).
- * If `egoId` is null, use every possible ego (global exact filter).
- */
-function computeExactDegreePathSet(depth, egoId = null) {
-  const edges = new Set();
-  const nodes = new Set();
-  if (depth <= 0 || !familyAdj.size) return { edges, nodes };
-
-  const egos = egoId
-    ? familyAdj.has(egoId)
-      ? [egoId]
-      : []
-    : [...familyAdj.keys()];
-
-  for (const start of egos) {
-    const dist = bfsDistances(familyAdj, start);
-    const targets = [];
-    for (const [id, d] of dist) {
-      if (d === depth) targets.push(id);
-    }
-    if (!targets.length) continue;
-
-    nodes.add(start);
-    for (const t of targets) {
-      nodes.add(t);
-      const stack = [t];
-      const seen = new Set([t]);
-      while (stack.length) {
-        const v = stack.pop();
-        const dv = dist.get(v) ?? 0;
-        if (dv <= 0) continue;
-        for (const u of familyAdj.get(v) || []) {
-          if (dist.get(u) !== dv - 1) continue;
-          edges.add(familyEdgeKey(u, v));
-          nodes.add(u);
-          if (!seen.has(u)) {
-            seen.add(u);
-            stack.push(u);
-          }
-        }
-      }
-    }
-  }
-  return { edges, nodes };
-}
-
-function getExactDegreePathSet(
-  depth = currentLinkDepth,
-  egoId = null
-) {
-  const key = `${depth}|${egoId || "*"}|${familyAdj.size}`;
-  if (exactDegreeEdgeCache.key !== key) {
-    exactDegreeEdgeCache = {
+function kinSelection() {
+  const ego = lastFocusedNode?.id;
+  if (!ego || focusScope === "nucleus" || graphFilters.linkKind === "other") return null;
+  // A person reached through the family tree may not belong to the chapter
+  const visitor = Boolean(lastFocusedNode.kinBridge);
+  if (!visitor && isDirectKinOnly()) return null;
+  const cast = new Set((window.allNodes || []).filter(nodeMatchesGraphFilters).map((n) => n.id));
+  if (!visitor && !cast.has(ego)) return null;
+  const depth = Math.min(kinDepth, kinDepthMax());
+  const key = [ego, visitor, kinMode, depth, kinMarriages, [...cast].join()].join("|");
+  if (kinCache.key !== key) {
+    kinCache = {
       key,
-      ...computeExactDegreePathSet(depth, egoId),
+      value: Kinship.select(familyIndex().tree, ego, { mode: kinMode, depth, marriages: kinMarriages, cast }),
     };
   }
-  return exactDegreeEdgeCache;
+  return kinCache.value;
 }
 
-/**
- * Family nodes within `depth` hops (1 = child/spouse/sibling, 2 = grandchild…).
- * The returned set is cached: callers must not mutate it.
- */
-function nodesWithinFamilyDepth(nodeId, depth = currentLinkDepth) {
-  const key = `${depth}|${nodeId}`;
-  if (familyBallCache.key === key) return familyBallCache.ids;
-  const ids = new Set([nodeId]);
-  familyBallCache = { key, ids };
-  if (depth <= 0 || !familyAdj.has(nodeId)) return ids;
-  const dist = bfsDistances(familyAdj, nodeId);
-  for (const [id, d] of dist) {
-    if (d <= depth) ids.add(id);
-  }
-  return ids;
+function linkPairKey(link) {
+  const { sourceId, targetId } = linkEnds(link);
+  return Kinship.edgeKey(sourceId, targetId);
 }
 
-/** Every node that participates in at least one blood/family edge. */
-function allBloodNodeIds() {
-  const ids = new Set();
-  for (const [u, vs] of familyAdj) {
-    if (!vs?.length) continue;
-    ids.add(u);
-    vs.forEach((v) => ids.add(v));
-  }
+/** Links to light up for the selected person: their own, and the ways to their relatives. */
+function makeKinLinkKeep(nodeId, kin) {
+  const own = kinMode === "exact" && !isDirectKinOnly() ? () => false : makeHoverStarLinkKeep(nodeId);
+  return (link) =>
+    own(link) ||
+    // The chapter view draws one line per pair, whichever link stands for it
+    (kin.edges.has(linkPairKey(link)) && (link._chapterPairLinks || [link]).some((l) => l.type === "family"));
+}
+
+function kinNodeIds(nodeId, kin) {
+  const ids = new Set(kin.ids);
+  if (kinMode !== "exact" || isDirectKinOnly()) hoverStarNodeIds(nodeId).forEach((id) => ids.add(id));
   return ids;
 }
 
 /**
- * Keep predicate for focus/hover at a given depth.
- * - all: every blood/family edge (any degree); no ASSO
- * - upto: family edges inside the ball (degree ≤ depth) + direct ASSO if depth ≥ 1
- * - exact: family edges on a shortest path of length exactly `depth` (+ ASSO only at 1)
+ * Draw the people a selection brings in from outside the chapter, and remove those of the last one.
+ * @returns {boolean} true when the graph was rebuilt
  */
-function makeFocusLinkKeep(
-  nodeId,
-  depth = currentLinkDepth,
-  mode = currentLinkDepthMode
-) {
-  if (mode === "all") {
-    return (link) => {
-      if (link.type === "family") return true;
-      // Direct ASSO of the focused character (filter may still hide them)
-      const { sourceId, targetId } = linkEnds(link);
-      return sourceId === nodeId || targetId === nodeId;
-    };
-  }
-  if (depth <= 0) return () => false;
-
-  if (mode === "exact") {
-    const { edges } = getExactDegreePathSet(depth, nodeId);
-    return (link) => {
-      const { sourceId, targetId } = linkEnds(link);
-      if (link.type !== "family") {
-        return (
-          depth === 1 && (sourceId === nodeId || targetId === nodeId)
-        );
-      }
-      return edges.has(familyEdgeKey(sourceId, targetId));
-    };
-  }
-
-  const famIds = nodesWithinFamilyDepth(nodeId, depth);
-  return (link) => {
-    const { sourceId, targetId } = linkEnds(link);
-    if (link.type === "family") {
-      return famIds.has(sourceId) && famIds.has(targetId);
-    }
-    return sourceId === nodeId || targetId === nodeId;
-  };
-}
-
-/** Focus/hover node set: ego + endpoints of kept links (+ full ball in upto mode). */
-function focusNeighborhoodIds(
-  nodeId,
-  depth = currentLinkDepth,
-  mode = currentLinkDepthMode
-) {
-  const ids = new Set([nodeId]);
-
-  if (mode === "all") {
-    allBloodNodeIds().forEach((id) => ids.add(id));
-    return ids;
-  }
-  if (depth <= 0) return ids;
-
-  if (mode === "exact") {
-    const { nodes } = getExactDegreePathSet(depth, nodeId);
-    nodes.forEach((id) => ids.add(id));
-    if (depth === 1) {
-      allLinks.forEach((link) => {
-        if (link.type === "family") return;
-        const { sourceId, targetId } = linkEnds(link);
-        if (sourceId === nodeId) ids.add(targetId);
-        if (targetId === nodeId) ids.add(sourceId);
-      });
-    }
-    return ids;
-  }
-
-  nodesWithinFamilyDepth(nodeId, depth).forEach((id) => ids.add(id));
-  allLinks.forEach((link) => {
-    if (link.type === "family") return;
-    const { sourceId, targetId } = linkEnds(link);
-    if (sourceId === nodeId) ids.add(targetId);
-    if (targetId === nodeId) ids.add(sourceId);
-  });
-  return ids;
-}
-
-/** Ego for kinship-depth filtering: pinned character, else hovered character. */
-function depthEgoId() {
-  if (lastFocusedNode?.id) return lastFocusedNode.id;
-  if (activeHover?.kind === "node") return activeHover.id;
-  return null;
-}
-
-/**
- * Depth 0 → hide all links (except mode "all").
- * all → every blood/family edge, any degree (ASSO hidden).
- * upto + ego → kinship ball (degree ≤ depth) + direct ASSO.
- * exact + ego → only geodesics of length exactly `depth` from ego.
- * exact without ego → geodesics of length exactly `depth` anywhere in the family graph.
- * upto without ego → show every link (depth applies once a character is focused).
- */
-function isLinkInDepth(
-  link,
-  depth = currentLinkDepth,
-  mode = currentLinkDepthMode
-) {
-  // Blood-default: hide ASSO until filter says otherwise or a node is focused
-  if (!isAssocVisible(link)) return false;
-  if (graphFilters.linkKind === "other" && link.type === "family") return false;
-  // Chapter view shows every known relation among the chapter cast.
-  if (readingScopeValue(graphFilters.scope) === "chapter") return true;
-
-  if (mode === "all") {
-    if (link.type === "family") return true;
-    // ASSO already passed isAssocVisible (filter all/other, or focused ego)
-    return true;
-  }
-  if (depth <= 0) return false;
-  const ego = depthEgoId();
-  if (ego) return makeFocusLinkKeep(ego, depth, mode)(link);
-
-  if (mode === "exact") {
-    if (link.type !== "family") return depth === 1;
-    const { edges } = getExactDegreePathSet(depth, null);
-    const { sourceId, targetId } = linkEnds(link);
-    return edges.has(familyEdgeKey(sourceId, targetId));
-  }
+function syncDrawnPeople() {
+  if (getLayoutMode() === "map" || !window.allNodes?.length) return false;
+  const people = (nodes) => (nodes || []).map((n) => n.id + (n.kinBridge ? "*" : "")).sort().join();
+  if (people(allNodes) === people(getFilteredGraphData().nodes)) return false;
+  rebuildCurrentGraph();
   return true;
 }
 
-function applyLinkDepthVisibility() {
-  d3.selectAll(".link, .link-hit").classed(
-    "is-depth-hidden",
-    (l) => !isLinkInDepth(l)
-  );
+function isLinkInDepth(link) {
+  // Blood-default: hide ASSO until filter says otherwise or a node is focused
+  if (!isAssocVisible(link)) return false;
+  return !(graphFilters.linkKind === "other" && link.type === "family");
 }
 
-function syncLinkDepthControl() {
+function syncKinControl() {
   const t = window.t || ((k) => k);
+  const max = kinDepthMax();
+  const depth = Math.min(kinDepth, max);
   const slider = document.getElementById("linkDepthSlider");
-  const readout = document.getElementById("linkDepthValue");
-  const allMode = currentLinkDepthMode === "all";
   if (slider) {
-    slider.max = String(graphDiameter);
-    slider.value = String(currentLinkDepth);
-    slider.setAttribute("aria-valuemax", String(graphDiameter));
-    slider.disabled = allMode;
-    slider.classList.toggle("is-disabled", allMode);
+    slider.max = String(max);
+    slider.value = String(depth);
+    slider.setAttribute("aria-valuemax", String(max));
+    slider.disabled = kinMode === "all" || max <= 1;
+    slider.classList.toggle("is-disabled", slider.disabled);
   }
+  const readout = document.getElementById("linkDepthValue");
   if (readout) {
-    if (allMode) {
-      readout.textContent = `${t("linkDepthModeAllShort")} / ${graphDiameter}`;
-    } else {
-      const modeLabel =
-        currentLinkDepthMode === "exact"
-          ? t("linkDepthModeExactShort")
-          : t("linkDepthModeUptoShort");
-      readout.textContent = `${modeLabel} ${currentLinkDepth} / ${graphDiameter}`;
-    }
+    const label = { upto: "linkDepthModeUptoShort", exact: "linkDepthModeExactShort", all: "linkDepthModeAllShort" }[kinMode];
+    readout.textContent = kinMode === "all" ? t(label) : `${t(label)} ${depth} / ${max}`;
   }
   document.querySelectorAll('input[name="linkDepthMode"]').forEach((el) => {
-    el.checked = el.value === currentLinkDepthMode;
+    el.checked = el.value === kinMode;
   });
-}
+  const marriages = document.getElementById("kinMarriages");
+  if (marriages) marriages.checked = kinMarriages;
 
-function setLinkDepthMode(mode, { persist = true } = {}) {
-  currentLinkDepthMode =
-    mode === "exact" || mode === "all" ? mode : "upto";
-  if (persist) {
-    localStorage.setItem("cm_link_depth_mode", currentLinkDepthMode);
+  const kin = kinSelection();
+  const hint = document.getElementById("kinHint");
+  if (hint) {
+    if (!lastFocusedNode) hint.textContent = t("kinHintSelect");
+    else if (graphFilters.linkKind === "other") hint.textContent = t("kinHintOther");
+    else if (!kin) hint.textContent = t("kinHintDirect", { name: lastFocusedNode.name });
+    else {
+      hint.textContent =
+        t(kin.relatives.size === 1 ? "kinFoundOne" : "kinFound", { n: kin.relatives.size }) +
+        (kin.bridges.size ? ` ${t("kinBridges", { n: kin.bridges.size })}` : "");
+    }
   }
-  syncLinkDepthControl();
-  applyLinkDepthVisibility();
-  restorePersistentEmphasis();
-  return currentLinkDepthMode;
+  const legend = document.getElementById("legendKinBridge");
+  if (legend) legend.hidden = !(allNodes || []).some((n) => n.kinBridge);
 }
 
-function setLinkDepth(value, { persist = true } = {}) {
-  const n = Number(value);
-  currentLinkDepth = Number.isFinite(n)
-    ? Math.max(0, Math.min(graphDiameter, Math.floor(n)))
-    : graphDiameter;
-  if (persist) persistLinkDepth(currentLinkDepth, graphDiameter);
-  syncLinkDepthControl();
-  applyLinkDepthVisibility();
-  restorePersistentEmphasis();
-  return currentLinkDepth;
-}
-
-function updateLinkDepthModel(nodes, links) {
-  const model = computeLinkDepthModel(nodes, links);
-  graphDiameter = model.diameter;
-  familyAdj = model.familyAdj;
-  invalidateExactDegreeCache();
-  const pref = readStoredLinkDepthPref();
-  if (pref.mode === "max") {
-    currentLinkDepth = graphDiameter;
-  } else {
-    currentLinkDepth = Math.max(0, Math.min(graphDiameter, pref.value));
-  }
-  syncLinkDepthControl();
-  applyLinkDepthVisibility();
+function changeKin({ depth = kinDepth, mode = kinMode, marriages = kinMarriages } = {}) {
+  kinDepth = Math.max(1, Math.floor(Number(depth)) || 1);
+  kinMode = mode === "exact" || mode === "all" ? mode : "upto";
+  kinMarriages = Boolean(marriages);
+  localStorage.setItem("cm_kin_depth", String(kinDepth));
+  localStorage.setItem("cm_kin_mode", kinMode);
+  localStorage.setItem("cm_kin_marriages", kinMarriages ? "1" : "0");
+  if (lastFocusedNode && !syncDrawnPeople()) restorePersistentEmphasis();
+  syncKinControl();
+  syncFocusChip();
 }
 
 function parseFilterYear(value) {
@@ -2019,6 +1782,10 @@ function hasActiveGraphFilters() {
 }
 
 function clearGraphFiltersState() {
+  kinDepth = 1;
+  kinMode = "upto";
+  kinMarriages = false;
+  ["cm_kin_depth", "cm_kin_mode", "cm_kin_marriages"].forEach((key) => localStorage.removeItem(key));
   graphFilters = {
     query: "",
     sex: "all",
@@ -2032,17 +1799,6 @@ function clearGraphFiltersState() {
   writeFiltersToDom();
   persistGraphFilters();
   syncFiltersBadge();
-}
-
-/** Prefer depth = 1 (upto) so a click can reveal immediate neighbors. */
-function setDepthToDirectNeighbors() {
-  currentLinkDepthMode = "upto";
-  localStorage.setItem("cm_link_depth_mode", "upto");
-  // Persist a concrete "1" (not "max") so a later rebuild with a larger
-  // family diameter does not reopen the whole tree.
-  localStorage.setItem("cm_link_depth", "1");
-  currentLinkDepth = graphDiameter > 0 ? Math.min(1, graphDiameter) : 0;
-  syncLinkDepthControl();
 }
 
 /**
@@ -2634,8 +2390,8 @@ function restoreFocusNeighborSpread({ animate = true } = {}) {
 function getFilteredGraphData() {
   const sourceNodes = window.allNodes || [];
   const sourceLinks = window.allLinks || [];
-  const fullNodes = importedFullNodes || sourceNodes;
-  const fullLinks = importedFullLinks || sourceLinks;
+  const fullNodes = familyTree.nodes.length ? familyTree.nodes : sourceNodes;
+  const fullLinks = familyTree.nodes.length ? familyTree.links : sourceLinks;
   let nodes = sourceNodes.filter(nodeMatchesGraphFilters);
 
   // When the family nucleus is active, force-include the focused character's
@@ -2650,7 +2406,17 @@ function getFilteredGraphData() {
     });
   }
 
+  const kin = kinSelection();
   const ids = new Set(nodes.map((n) => n.id));
+  const outsiders = new Set();
+  [...familyGuests, ...(kin?.bridges || [])].forEach((id) => {
+    const person = !ids.has(id) && familyTree.nodes.find((n) => n.id === id);
+    if (!person) return;
+    ids.add(id);
+    outsiders.add(id);
+    nodes.push({ ...person, kinBridge: true });
+  });
+
   let links = sourceLinks.filter((l) => {
     const { sourceId, targetId } = linkEnds(l);
     if (!ids.has(sourceId) || !ids.has(targetId)) return false;
@@ -2667,6 +2433,17 @@ function getFilteredGraphData() {
     nucleusLinks.forEach((l) => {
       const key = chapterPairKey(l);
       if (!existingKeys.has(key)) links.push(l);
+    });
+  }
+
+  // The family links of the people who are not in the chapter
+  if (outsiders.size) {
+    const settled = (id) => !outsiders.has(id) || familyGuests.has(id);
+    familyTree.links.forEach((l) => {
+      const { sourceId, targetId } = linkEnds(l);
+      if (l.type !== "family" || !ids.has(sourceId) || !ids.has(targetId)) return;
+      if (!outsiders.has(sourceId) && !outsiders.has(targetId)) return;
+      if ((settled(sourceId) && settled(targetId)) || kin?.edges.has(linkPairKey(l))) links.push(l);
     });
   }
 
@@ -2817,6 +2594,9 @@ function rebuildCurrentGraph() {
   }
   window.PlacesMap?.hide();
   if (!window.allNodes?.length) return;
+  if (!familyTree.nodes.length) setFamilyTree(window.allNodes, window.allLinks);
+  // A fan still opening would drag the new graph to the places of the old one
+  d3.selection().interrupt("focus-fan");
   const focusedId = lastFocusedNode?.id || null;
   const focusedLink = lastFocusedLink
     ? {
@@ -4675,9 +4455,7 @@ function chapterPairLabel(pairLinks) {
   (pairLinks || []).forEach((link) => {
     const ends = linkEnds(link);
     const lookup = (id, end) =>
-      (typeof end === "object" && end?.name ? end : null) ||
-      (window.allNodes || allNodes || []).find((node) => node.id === id) ||
-      null;
+      (typeof end === "object" && end?.name ? end : null) || nodeById(id);
     const src = lookup(ends.sourceId, link.source);
     const tgt = lookup(ends.targetId, link.target);
     if (link.type === "family") {
@@ -4726,9 +4504,7 @@ function chapterRelationSentences(link) {
   const t = window.t || ((key) => key);
   const ends = linkEnds(link);
   const lookup = (id, end) =>
-    (typeof end === "object" && end?.name ? end : null) ||
-    (window.allNodes || allNodes || []).find((node) => node.id === id) ||
-    null;
+    (typeof end === "object" && end?.name ? end : null) || nodeById(id);
   const src = lookup(ends.sourceId, link.source);
   const tgt = lookup(ends.targetId, link.target);
   const sourceName = src?.name || "";
@@ -6046,9 +5822,12 @@ function createGraph(data) {
       touchMoved = false;
 
       if (wasLong) {
-        // Hold = hover while pressed; release clears like mouseleave
+        // Hold = hover while pressed; release brings in the person's family core
         event.preventDefault();
         clearHoverPreview(tooltip);
+        cancelHoverRestore();
+        focusNode(d);
+        showFamilyCore(d.id);
         touchSuppressClick = true;
         setTimeout(() => {
           touchSuppressClick = false;
@@ -6095,23 +5874,30 @@ function createGraph(data) {
     }
     event.stopPropagation();
 
-    const runFocus = () => {
+    const runFocus = (options) => {
       nodeClickTimer = null;
       cancelHoverRestore();
-      focusNode(d);
+      focusNode(d, options);
     };
 
     // Already on this node: defer so a quick second click can become nucleus
     // without focusNode() resetting focusScope to "depth" first.
     if (lastFocusedNode?.id === d.id) {
       clearTimeout(nodeClickTimer);
-      nodeClickTimer = setTimeout(runFocus, NODE_CLICK_DELAY_MS);
+      nodeClickTimer = setTimeout(() => {
+        runFocus();
+        showFamilyCore(d.id);
+      }, NODE_CLICK_DELAY_MS);
       return;
     }
 
     clearTimeout(nodeClickTimer);
-    nodeClickTimer = null;
-    runFocus();
+    runFocus({ redraw: false });
+    // New people move the graph: wait, or the second click of a double-click would miss
+    nodeClickTimer = setTimeout(() => {
+      nodeClickTimer = null;
+      showFamilyCore(d.id);
+    }, NODE_CLICK_DELAY_MS);
   });
 
   // Double-click → family nucleus (parents / children / siblings) on the graph
@@ -6133,6 +5919,7 @@ function createGraph(data) {
         (window.allNodes || []).find((n) => n.id === d.id) ||
         d;
       hideCharacterSheet({ refit: false });
+      syncDrawnPeople();
       emphasizeFocusedNode(d.id, {
         raiseId: d.id,
         duration: 200,
@@ -6262,7 +6049,9 @@ function createGraph(data) {
   }
 
   enrichLinkTooltips();
-  updateLinkDepthModel(data.nodes, data.links);
+  node.classed("is-kin-bridge", (d) => Boolean(d.kinBridge));
+  labelRoot.classed("is-kin-bridge", (d) => Boolean(d.kinBridge));
+  syncKinControl();
   if (isSelectionPinned()) restorePersistentEmphasis();
 }
 
@@ -6322,7 +6111,8 @@ function makeNucleusLinkKeep(ids, kind = nucleusKind) {
 
 function neighborIdsFor(nodeId) {
   if (focusScope === "nucleus") return familyNucleusIds(nodeId);
-  return focusNeighborhoodIds(nodeId, currentLinkDepth);
+  const kin = kinSelection();
+  return kin ? kinNodeIds(nodeId, kin) : hoverStarNodeIds(nodeId);
 }
 
 function focusedLinkKeep(nodeId) {
@@ -6330,7 +6120,8 @@ function focusedLinkKeep(nodeId) {
     const ids = familyNucleusIds(nodeId);
     return makeNucleusLinkKeep(ids);
   }
-  return makeFocusLinkKeep(nodeId, currentLinkDepth);
+  const kin = kinSelection();
+  return kin ? makeKinLinkKeep(nodeId, kin) : makeHoverStarLinkKeep(nodeId);
 }
 
 function isSelectionPinned() {
@@ -6709,9 +6500,7 @@ function applyPinnedNodePairHover(focusedId, hoveredNode, tooltip, event) {
   const blood = describeBloodRelation(
     focusedId,
     hoveredId,
-    t,
-    familyAdj,
-    allLinks
+    t
   );
   if (blood?.path?.length >= 2) {
     activeHover = { kind: "pair", ids: [focusedId, hoveredId] };
@@ -6922,10 +6711,24 @@ function emphasizeFocusedNode(
 ) {
   if (focusScope === "nucleus") {
     emphasizeFamilyNucleus(nodeId, { raiseId, duration, raise });
-  } else {
-    // Highlight only immediate neighbors/edges (star), never the whole depth ball.
-    emphasizeHoverStar(nodeId, { raiseId, duration, raise });
+    return;
   }
+  const kin = lastFocusedNode?.id === nodeId ? kinSelection() : null;
+  if (!kin) {
+    // Only this person's own links
+    emphasizeHoverStar(nodeId, { raiseId, duration, raise });
+    return;
+  }
+  emphasizeGraph({
+    nodeIds: kinNodeIds(nodeId, kin),
+    linkKeep: makeKinLinkKeep(nodeId, kin),
+    egoId: nodeId,
+    raiseId,
+    duration,
+    raise,
+    revealKeptLinks: true,
+    snapLinks: true,
+  });
 }
 
 function clearGraphEmphasis(duration = 160) {
@@ -7404,19 +7207,6 @@ function masterLinks() {
   return window.allLinks?.length ? window.allLinks : allLinks;
 }
 
-function findFamilyLinkBetween(aId, bId, links = masterLinks()) {
-  return (
-    links.find((l) => {
-      if (l.type !== "family") return false;
-      const { sourceId, targetId } = linkEnds(l);
-      return (
-        (sourceId === aId && targetId === bId) ||
-        (sourceId === bId && targetId === aId)
-      );
-    }) || null
-  );
-}
-
 function findAssocLinksBetween(aId, bId, links = masterLinks()) {
   const forward =
     links.find((l) => {
@@ -7449,28 +7239,6 @@ function familyStepKind(fromId, toId, link) {
 function invertKinSteps(steps) {
   const inv = { parent: "child", child: "parent", spouse: "spouse", sibling: "sibling", family: "family" };
   return steps.map((s) => inv[s] || "family").reverse();
-}
-
-function shortestFamilyPath(fromId, toId, adj = null) {
-  const graph = adj || familyAdj;
-  if (fromId === toId) return [fromId];
-  if (!graph.has(fromId)) return null;
-  const prev = new Map([[fromId, null]]);
-  const queue = [fromId];
-  for (let i = 0; i < queue.length; i++) {
-    const u = queue[i];
-    for (const v of graph.get(u) || []) {
-      if (prev.has(v)) continue;
-      prev.set(v, u);
-      if (v === toId) {
-        const path = [toId];
-        for (let x = u; x != null; x = prev.get(x)) path.push(x);
-        return path.reverse();
-      }
-      queue.push(v);
-    }
-  }
-  return null;
 }
 
 /** "de Isabelle" / "d'Édouard" / "of Edward" / "de Eduardo" */
@@ -8299,16 +8067,13 @@ function formatLinkRelationHeaderHtml(link, reverseLink, source, target, t) {
   );
 }
 
-function describeBloodRelation(fromId, toId, t, adj, links) {
-  const path = shortestFamilyPath(fromId, toId, adj);
-  if (!path || path.length < 2) return null;
-  const steps = [];
-  const edgeLinks = [];
-  for (let i = 0; i < path.length - 1; i++) {
-    const link = findFamilyLinkBetween(path[i], path[i + 1], links);
-    edgeLinks.push(link);
-    steps.push(familyStepKind(path[i], path[i + 1], link));
-  }
+/** How two people are related, by blood first. Uses the tree, not only the people on screen. */
+function describeBloodRelation(fromId, toId, t) {
+  const { tree } = familyIndex();
+  const found = Kinship.between(tree, fromId, toId);
+  if (!found) return null;
+  const { path, steps } = found;
+  const edgeLinks = path.slice(1).flatMap((id, i) => tree.pairs.get(Kinship.edgeKey(path[i], id)) || []);
   const toName = nodeNameById(toId);
   const fromName = nodeNameById(fromId);
   const revPath = [...path].reverse();
@@ -8377,17 +8142,11 @@ function describeBloodRelation(fromId, toId, t, adj, links) {
 }
 
 function collectBloodRelationsFor(personId, t) {
-  const nodes = masterNodes();
-  const links = masterLinks();
-  const adj = buildFamilyAdj(nodes, links);
-  if (!adj.has(personId)) return [];
-  const dist = bfsDistances(adj, personId);
   const rows = [];
-  for (const [otherId, degree] of dist) {
-    if (otherId === personId || degree <= 0) continue;
-    const row = describeBloodRelation(personId, otherId, t, adj, links);
+  masterNodes().forEach(({ id }) => {
+    const row = id !== personId && describeBloodRelation(personId, id, t);
     if (row) rows.push(row);
-  }
+  });
   rows.sort(
     (a, b) =>
       a.degree - b.degree ||
@@ -8424,12 +8183,12 @@ function collectAssocRelationsFor(personId) {
 }
 
 function nodeNameById(id) {
-  const n = masterNodes().find((x) => x.id === id);
-  return n?.name || id;
+  return nodeById(id)?.name || id;
 }
 
 function nodeById(id) {
-  return masterNodes().find((x) => x.id === id) || null;
+  const same = (x) => x.id === id;
+  return masterNodes().find(same) || familyTree.nodes.find(same) || null;
 }
 
 function formatRelationEvidenceLists(notes, citations, t) {
@@ -9042,23 +8801,25 @@ function drag(sim) {
     });
 }
 
-function focusNode(clickedNode) {
+/**
+ * @param {{redraw?: boolean}} options `redraw: false` leaves the graph in place under the
+ *   pointer; call showFamilyCore afterwards to draw the people the selection needs
+ */
+function focusNode(clickedNode, { redraw = true } = {}) {
   cancelHoverRestore();
   activeHover = null;
   pairHoverNeighborId = null;
   focusScope = "depth";
   nucleusKind = "all";
   const id = clickedNode?.id;
-  const master =
-    (window.allNodes || []).find((n) => n.id === id) || clickedNode;
+  const member = (window.allNodes || []).find((n) => n.id === id);
+  const master = member || { ...clickedNode, kinBridge: true };
 
   lastFocusedNode = master;
   lastFocusedLink = null;
 
-  const rebuilt = prioritizeClickOverFilters();
-  if (rebuilt) {
-    rebuildCurrentGraph();
-  }
+  prioritizeClickOverFilters();
+  const rebuilt = redraw && syncDrawnPeople();
 
   lastFocusedNode = allNodes.find((n) => n.id === id) || master;
   if (!lastFocusedNode) return;
@@ -9072,9 +8833,21 @@ function focusNode(clickedNode) {
     raise: true,
   });
   // Layered: lanes only; force: optional ring. Never auto-zoom.
-  if (!rebuilt) {
+  // The chapter cast has its places at once; a larger graph fans out when it settles.
+  if (!rebuilt || isChapterScope()) {
     applyFocusNeighborSpread(lastFocusedNode.id, { animate: true });
   }
+  syncKinControl();
+  syncFocusChip();
+}
+
+/** Bring in the selected person's family core, and keep it on the graph. */
+function showFamilyCore(personId) {
+  if (lastFocusedNode?.id !== personId || focusScope === "nucleus") return;
+  inviteFamilyCore(personId);
+  if (!syncDrawnPeople()) return;
+  applyFocusNeighborSpread(personId, { animate: true });
+  syncKinControl();
   syncFocusChip();
 }
 
@@ -9162,6 +8935,7 @@ function bindSheetFamilyNucleus(root) {
         nucleusKind = "all";
         cancelHoverRestore();
         activeHover = null;
+        syncDrawnPeople();
         emphasizeFocusedNode(id, {
           raiseId: id,
           duration: 200,
@@ -9391,14 +9165,13 @@ function showModalContent(nodeA, nodeB = null, relationInfo = null) {
 }
 
 function bindSheetEditLink(root) {
-  const personById = (id) => (window.allNodes || []).find((n) => n.id === id);
   root?.querySelectorAll("[data-edit-link-source], [data-add-link-source]").forEach((btn) => {
     btn.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
       const add = btn.hasAttribute("data-add-link-source");
       const prefix = add ? "data-add-link" : "data-edit-link";
-      window.openPersonEditor(personById(btn.getAttribute(`${prefix}-source`)), {
+      window.openPersonEditor(nodeById(btn.getAttribute(`${prefix}-source`)), {
         tab: "relations",
         otherId: btn.getAttribute(`${prefix}-target`),
         add,
@@ -9488,6 +9261,8 @@ function clearGraphSelection() {
   lastFocusedLink = null;
   focusScope = "depth";
   nucleusKind = "all";
+  syncDrawnPeople();
+  syncKinControl();
 
   if (modalOpen) {
     modal.classList.add("hidden");
@@ -9551,7 +9326,9 @@ function syncFocusChip() {
                   ? "sheetNucleusSiblings"
                   : "sheetFamilyNucleus"
           )
-        : t("focusChipNeighborhood");
+        : kinSelection()
+          ? t("focusChipFamily", { n: kinSelection().relatives.size })
+          : t("focusChipNeighborhood");
   }
 }
 
@@ -10436,6 +10213,11 @@ document.addEventListener("DOMContentLoaded", function () {
           )
         : importedFullNodes;
     }
+    // Family ties may go through anyone met by this chapter, and nobody met later
+    setFamilyTree(
+      importedFullNodes.filter((node) => !node.visibleFrom || isSidecarGateVisible(node.visibleFrom, ctx)),
+      importedFullLinks
+    );
     const ids = new Set(visible.map((node) => node.id));
     window.allNodes = visible.map((n) => ({ ...n }));
     window.allLinks = cloneGraphLinks(importedFullLinks).filter((link) => {
@@ -10458,6 +10240,7 @@ document.addEventListener("DOMContentLoaded", function () {
       const ids = collectNarrativePersonIds(currentNarrative, catalogFullNodes);
       if (ids.size) visible = catalogFullNodes.filter((node) => ids.has(node.id));
     }
+    setFamilyTree(catalogFullNodes, catalogFullLinks);
     const idSet = new Set(visible.map((node) => node.id));
     window.allNodes = visible.map((node) => ({ ...node }));
     window.allLinks = cloneGraphLinks(catalogFullLinks).filter((link) => {
@@ -10486,6 +10269,7 @@ document.addEventListener("DOMContentLoaded", function () {
     stampLayoutAnchors(importedFullNodes, importedFullLinks);
     window.allNodes = importedFullNodes.map((n) => ({ ...n }));
     window.allLinks = cloneGraphLinks(importedFullLinks);
+    setFamilyTree(importedFullNodes, importedFullLinks);
     if (!deferRebuild) rebuildCurrentGraph();
     enrichLinkTooltips();
   }
@@ -11180,6 +10964,7 @@ document.addEventListener("DOMContentLoaded", function () {
       }));
       window.allNodes = catalogFullNodes.map((n) => ({ ...n }));
       window.allLinks = cloneGraphLinks(catalogFullLinks);
+      setFamilyTree(catalogFullNodes, catalogFullLinks);
       rebuildCurrentGraph();
       enrichLinkTooltips();
       const catalogBook = (window.__catalogBooks || []).find((book) =>
@@ -11344,7 +11129,7 @@ document.addEventListener("DOMContentLoaded", function () {
       updateNarrativePanelUI();
       refreshNodeAgeLabels();
     }
-    syncLinkDepthControl();
+    syncKinControl();
     syncFocusChip();
   }
 
@@ -11490,14 +11275,17 @@ document.addEventListener("DOMContentLoaded", function () {
 
   const linkDepthSlider = document.getElementById("linkDepthSlider");
   linkDepthSlider?.addEventListener("input", () => {
-    setLinkDepth(Number(linkDepthSlider.value));
+    changeKin({ depth: linkDepthSlider.value });
   });
   document.querySelectorAll('input[name="linkDepthMode"]').forEach((el) => {
     el.addEventListener("change", () => {
-      if (el.checked) setLinkDepthMode(el.value);
+      if (el.checked) changeKin({ mode: el.value });
     });
   });
-  syncLinkDepthControl();
+  document.getElementById("kinMarriages")?.addEventListener("change", (event) => {
+    changeKin({ marriages: event.target.checked });
+  });
+  syncKinControl();
 
   loadGraphFilters();
   writeFiltersToDom();
