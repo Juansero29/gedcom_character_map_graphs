@@ -4952,3 +4952,21 @@ body.is-editing-person #graphContainer {
   padding-left: 18px;
   font-size: 0.88rem;
 }
+
+/* On a narrow page the chapter timeline covers the zoom buttons: no half-hidden one below it */
+@media (max-width: 900px) {
+  #graphContainer:has(#narrativePanel:not(.is-hidden):not(.is-collapsed)) .graph-zoom {
+    display: none;
+  }
+}
+
+.sync-clash p {
+  margin: 8px 0;
+}
+
+.sync-clash-choice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0 12px;
+}

@@ -217,7 +217,9 @@ function parseBirthYear(dateStr) {
 
 function parseGedDateParts(dateStr) {
   if (!dateStr) return null;
-  const raw = String(dateStr).trim();
+  const before = GedDate.yearBeforeEra(dateStr);
+  if (before) return { year: before, month: null, day: null, approx: true };
+  const raw = GedDate.fromIso(dateStr).trim();
   if (
     !raw ||
     /^unknown$/i.test(raw) ||
@@ -12271,6 +12273,23 @@ document.addEventListener("DOMContentLoaded", function () {
         };
       }
       return { ged: lastImportedGedText, sidecar: activeSidecar };
+    },
+    /** The server's newest copy, without redrawing the page. */
+    async newest() {
+      if (!isLiveDocument()) return this.current();
+      const token = companionToken();
+      const res = await fetch(`/api/live/state?token=${encodeURIComponent(token)}&_=${Date.now()}`, { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const { state } = await res.json();
+      // The live view follows the last active series: another one is no newer copy of this one
+      if (!state || state.series_slug !== window.__liveState.series_slug || state.revision === liveRevision) return this.current();
+      const read = async (name) => {
+        const file = await fetch(liveFileUrl(token, state, name), { cache: "no-store" });
+        if (!file.ok) throw new Error(`HTTP ${file.status}`);
+        return file.text();
+      };
+      const [ged, side] = await Promise.all([read(state.ged), state.sidecar ? read(state.sidecar) : ""]);
+      return { ged, sidecar: side ? JSON.parse(side) : null };
     },
     position: currentViewChapter,
     canApplyToAll: isCatalogDocument,

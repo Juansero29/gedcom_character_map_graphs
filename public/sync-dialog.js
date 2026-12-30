@@ -46,8 +46,49 @@
       edit.kind === "relation"
         ? t(edit.action === "add" ? "editLinkAdd" : "editLinkRemove", { a: who(edit.me), b: who(edit.other) })
         : t(edit.kind === "delete" ? "editDelete" : "editPerson", { a: who(edit.person) });
+    if (isClash(edit)) return what;
     return edit.reason ? `${what} (${t(edit.reason === "missing_person" ? "reasonMissing" : "reasonRefused")})` : what;
   }
+
+  /** Changed on both sides: the tablet kept its value, the reader decides. */
+  function clashHtml(edit) {
+    const mine = EditClash.flat(EditClash.pick(edit.fields, edit.refused_fields));
+    const theirs = edit.tablet_values || {};
+    const rows = Object.keys(mine).map((field) => `<p><strong>${escapeHtml(window.clashFieldName(field))}</strong><br>
+      ${escapeHtml(t("clashTablet"))} ${escapeHtml(String(theirs[field] || "") || t("clashEmpty"))}<br>
+      ${escapeHtml(t("clashSite"))} ${escapeHtml(mine[field] || t("clashEmpty"))}</p>`).join("");
+    const button = (action, label) =>
+      `<button type="button" class="btn btn-ghost" ${action}="${escapeHtml(String(edit.id))}" ${run.busy ? "disabled" : ""}>${escapeHtml(t(label))}</button>`;
+    return `<li class="sync-clash">${escapeHtml(describeEdit(edit))}${rows}
+      <div class="sync-clash-choice">${button("data-sync-keep", "clashKeep")}${button("data-sync-force", "clashForce")}</div></li>`;
+  }
+
+  async function settleClash(id, useSite) {
+    const edit = run.rejected.find((item) => String(item.id) === String(id));
+    if (!edit || run.busy) return;
+    run.busy = true;
+    draw();
+    try {
+      if (useSite) {
+        const fields = EditClash.pick(edit.fields, edit.refused_fields);
+        await call("/api/live/edit", {
+          series_slug: run.slug,
+          edits: [{ kind: "person", person: edit.person, create: false, fields, force: true }],
+        });
+      }
+      await call("/api/live/edits/dismiss", { series_slug: run.slug, ids: [edit.id] });
+      await loadEdits(run.slug);
+      if (useSite && window.graphDocument) await window.graphDocument.reload();
+    } catch (error) {
+      console.error("The choice could not be saved:", error);
+      run.outcome = "warn";
+      run.result = t("clashFailed");
+    }
+    run.busy = false;
+    draw();
+  }
+
+  const isClash = (edit) => edit.reason === "changed_on_tablet" && edit.kind === "person";
 
   const editList = (title, edits, extra = "") =>
     edits.length
@@ -96,9 +137,11 @@
       ${isRestored() ? "" : `<ol class="sync-steps">${rows}</ol>`}
       ${run.result ? `<p class="sync-result is-${run.outcome}" role="status">${escapeHtml(run.result)}</p>` : ""}
       ${editList(t("pendingTitle"), run.pending)}
+      ${run.rejected.some(isClash)
+        ? `<div class="sync-edits"><h3>${escapeHtml(t("clashTitle"))}</h3><ul>${run.rejected.filter(isClash).map(clashHtml).join("")}</ul></div>` : ""}
       ${editList(
         t("rejectedTitle"),
-        run.rejected,
+        run.rejected.filter((edit) => !isClash(edit)),
         `<button type="button" class="btn btn-ghost" data-sync-dismiss>${escapeHtml(t("dismiss"))}</button>`
       )}
       ${historyHtml()}
@@ -189,8 +232,9 @@
     run.slug = slug;
     run.restored = state.restored || null;
     await loadHistory(slug);
+    // A choice between two values need not wait for the tablet
+    await loadEdits(slug);
     if (isRestored()) {
-      await loadEdits(slug);
       run.finished = true;
       return draw();
     }
@@ -233,10 +277,15 @@
       root.addEventListener("click", async (event) => {
         if (event.target === root || event.target.closest("[data-sync-close]")) root.hidden = true;
         if (event.target.closest("[data-sync-dismiss]")) {
-          await call("/api/live/edits/dismiss", { series_slug: run.slug }).catch(() => {});
-          run.rejected = [];
+          const others = run.rejected.filter((edit) => !isClash(edit));
+          await call("/api/live/edits/dismiss", { series_slug: run.slug, ids: others.map((edit) => edit.id) }).catch(() => {});
+          run.rejected = run.rejected.filter(isClash);
           draw();
         }
+        const keep = event.target.closest("[data-sync-keep]");
+        if (keep) settleClash(keep.dataset.syncKeep, false);
+        const force = event.target.closest("[data-sync-force]");
+        if (force) settleClash(force.dataset.syncForce, true);
         const chosen = event.target.closest("[data-sync-restore]");
         if (chosen) restore(chosen.dataset.syncRestore);
         if (event.target.closest("[data-sync-resume]")) resume();

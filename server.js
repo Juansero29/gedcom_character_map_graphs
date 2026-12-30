@@ -233,6 +233,14 @@ function withEdits(ged, sidecar, edits) {
   return { ged: GedPatch.stringify(doc), sidecar, complete };
 }
 
+/** Why the tablet refused an edit. After a change on both sides, it names the fields it kept and their values. */
+function refusal(item) {
+  const out = { reason: item.reason || "error" };
+  if (Array.isArray(item.fields)) out.refused_fields = item.fields.map(String).slice(0, 30);
+  if (item.values && typeof item.values === "object") out.tablet_values = item.values;
+  return out;
+}
+
 app.post("/api/live/sync", (req, res) => {
   if (!requireToken(req, res)) return;
   const body = req.body || {};
@@ -316,13 +324,13 @@ app.post("/api/live/sync", (req, res) => {
     (previousGed === next.ged &&
       sidecarFingerprint(readJson(sidePath, null)) === sidecarFingerprint(next.sidecar));
   const failed = new Map(
-    (Array.isArray(body.failed_edits) ? body.failed_edits : []).map((item) => [Number(item.id), item.reason])
+    (Array.isArray(body.failed_edits) ? body.failed_edits : []).map((item) => [Number(item.id), item])
   );
   const refused = queued.filter((edit) => Number(edit.id) <= applied && failed.has(Number(edit.id)));
   const rejected = rejectedEdits(dir, slug);
   if (refused.length) {
     refused.forEach((edit) =>
-      rejected.push({ ...edit, reason: failed.get(Number(edit.id)) || "error", rejected_at: seenAt })
+      rejected.push({ ...edit, ...refusal(failed.get(Number(edit.id))), rejected_at: seenAt })
     );
     saveFile(rejectedPath(dir, slug), JSON.stringify(rejected.slice(-50), null, 2));
   }
@@ -464,8 +472,12 @@ app.post("/api/live/edits/dismiss", (req, res) => {
   const dir = path.join(DATA_DIR, "live", slug);
   const state = readJson(path.join(dir, "state.json"), null);
   if (!state) return res.status(404).json({ error: "no_state" });
-  if (fs.existsSync(rejectedPath(dir, slug))) fs.unlinkSync(rejectedPath(dir, slug));
-  state.rejected_edits = 0;
+  // One entry, or the whole list
+  const ids = Array.isArray(req.body.ids) ? req.body.ids.map(Number) : null;
+  const left = ids ? rejectedEdits(dir, slug).filter((edit) => !ids.includes(Number(edit.id))) : [];
+  if (left.length) saveFile(rejectedPath(dir, slug), JSON.stringify(left, null, 2));
+  else if (fs.existsSync(rejectedPath(dir, slug))) fs.unlinkSync(rejectedPath(dir, slug));
+  state.rejected_edits = left.length;
   saveState(dir, state);
   res.json({ ok: true });
 });

@@ -125,6 +125,7 @@
       subject,
       people,
       baseGed: current.ged,
+      exportedAt: current.sidecar?.exported_at || null,
       removedLinks: new Set(G.list(current.sidecar?.removed_links)),
       initial,
       fields: JSON.parse(JSON.stringify(initial)),
@@ -854,13 +855,49 @@
     const applyAll = Boolean(el("[data-apply-all]")?.checked);
     const edits = [];
     const fields = changedFields();
-    if (isNew || Object.keys(fields).length) edits.push({ kind: "person", person: id, create: isNew, fields });
+    if (isNew || Object.keys(fields).length) {
+      const edit = { kind: "person", person: id, create: isNew, fields };
+      if (!isNew && !(await checkForClash(edit))) return;
+      edits.push(edit);
+    }
     steps.forEach((step) => step.ops.forEach((op) => edits.push({ kind: "relation", ...op })));
     await store(edits, applyAll, () => {
       const saved = graphPerson(id) || directoryOf(window.graphDocument.current()).get(id);
       if (saved) showModalContent(saved);
       else hideCharacterSheet();
     });
+  }
+
+  /**
+   * The page does not refresh while the editor is open: the tablet may have changed the same
+   * detail since. Adds to the edit what was shown. False when the reader wants to look again.
+   */
+  async function checkForClash(edit) {
+    const { fields } = edit;
+    let base = EditClash.shown(fields, ed.initial, ed.subject);
+    let exportedAt = ed.exportedAt;
+    ed.saving = true;
+    sync();
+    const newest = await window.graphDocument.newest().catch(() => null); // saving will tell if the server is away
+    if (!ed) return false;
+    ed.saving = false;
+    sync();
+    const person = newest && directoryOf(newest).get(edit.person);
+    if (person) {
+      const now = EditClash.shown(fields, readFields(person), person);
+      const clashes = EditClash.find(fields, base, now);
+      if (clashes.length) {
+        const list = clashes
+          .map((c) => te("clashLine", { field: window.clashFieldName(c.field), theirs: c.theirs || te("clashEmpty"), mine: c.mine || te("clashEmpty") }))
+          .join("\n\n");
+        if (!window.confirm(te("clash", { list }))) return false;
+      }
+      base = now;
+      exportedAt = newest.sidecar?.exported_at || exportedAt;
+    }
+    edit.base = base;
+    if (exportedAt) edit.base_exported_at = exportedAt;
+    return true;
   }
 
   async function removePerson() {
@@ -905,6 +942,13 @@
     toastTimer = setTimeout(() => box.classList.remove("is-shown"), isError ? 6000 : 3200);
   }
 
+  /** "occupation" or "traits.opinions" as the reader knows it */
+  window.clashFieldName = (field) => {
+    const trait = TRAITS.find((x) => `traits.${x.key}` === field);
+    if (trait) return window.t(trait.title);
+    return te({ "traits.description": "description", name: "name", visibleFrom: "firstSeen", sex: "clashSex", birth: "clashBirth",
+      death: "clashDeath", occupation: "clashOccupation", quotes: "clashQuotes", firstMentions: "clashFirstMentions", events: "clashEvents" }[field] || "description");
+  };
   window.openPersonEditor = open;
   window.closePersonEditor = close;
   window.addPerson = () => open(null);
