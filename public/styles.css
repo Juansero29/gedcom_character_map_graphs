@@ -1941,6 +1941,17 @@ html[data-theme="dark"] .places-map .leaflet-tile-pane {
   white-space: nowrap;
 }
 
+.narrative-body {
+  width: 100%;
+  padding: 14px 16px 12px;
+  border-radius: 18px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  transform-origin: bottom center;
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
 .narrative-panel.is-collapsed .narrative-body {
   opacity: 0;
   transform: translateY(6px) scale(0.98);
@@ -2248,6 +2259,14 @@ html[data-theme="dark"] .places-map .leaflet-tile-pane {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+/* Following the reading: only the people of the current event are on stage */
+.is-event-view .node:not(.is-event-cast),
+.is-event-view .node-label-root:not(.is-event-cast),
+.is-event-view .link:not(.is-event-link),
+.is-event-view .link-hit:not(.is-event-link) {
+  display: none;
 }
 
 .node.is-event-cast circle,

@@ -604,17 +604,24 @@ function isNarrativeFriseOpen() {
   return !panel.classList.contains("is-collapsed");
 }
 
-/** The event for which the reader asked to see everybody, with the timeline closed. */
-let pausedFollowKey = "";
+/** The event for which the reader asked to see everybody. */
+let pausedEventKey = "";
+
+function currentEventKey() {
+  const moment = momentAtTime(currentNarrative, currentNarrativeTime);
+  return moment ? [moment.at, localizeNarrativeField(moment.label)].join("|") : "";
+}
+
+const isEventPaused = () => Boolean(pausedEventKey) && pausedEventKey === currentEventKey();
 
 /**
- * Whether the people of the current event stand out: always with the timeline open, and also with
- * it closed while the page follows the reading (`followKey`), so that no event text has to be seen.
+ * Whether the graph shows only the people of the current event: with the timeline open, and also
+ * with it closed while the page follows the reading (`followKey`), so that no event text has to
+ * be seen. A click on an empty spot shows everybody until the next event.
  */
 function isNarrativeCastShown() {
-  if (isNarrativeFriseOpen()) return true;
-  const key = currentNarrative?.followKey;
-  return Boolean(key) && key !== pausedFollowKey;
+  if (isEventPaused()) return false;
+  return isNarrativeFriseOpen() || Boolean(currentNarrative?.followKey);
 }
 
 /** Drop event-cast highlight and restore free graph exploration (or pinned focus). */
@@ -649,17 +656,21 @@ function emphasizeNarrativeCast(ids, { duration = 160 } = {}) {
   d3.selectAll(".node, .node-label-root").classed("is-event-cast", (d) =>
     cast.has(d.id)
   );
+  const amongCast = (l) => {
+    const { sourceId, targetId } = linkEnds(l);
+    return cast.has(sourceId) && cast.has(targetId);
+  };
+  d3.selectAll(".link, .link-hit").classed("is-event-link", amongCast);
   emphasizeGraph({
     nodeIds: cast,
-    linkKeep: (l) => {
-      const { sourceId, targetId } = linkEnds(l);
-      return cast.has(sourceId) && cast.has(targetId);
-    },
+    linkKeep: amongCast,
     raiseId: null,
     duration,
     raise: true,
     revealKeptLinks: true,
   });
+  // Without anybody to show, the graph would be empty
+  graphSvg?.classed("is-event-view", !isSelectionPinned() && (allNodes || []).some((n) => cast.has(n.id)));
 }
 
 function syncNarrativeCastFromTime({ force = false } = {}) {
@@ -689,8 +700,9 @@ function syncNarrativeCastFromTime({ force = false } = {}) {
 }
 
 /**
- * Bring the people of the highlighted event into the middle of the view. In the layered views
- * they also come next to each other, as the relations of a selected person do.
+ * Bring the people of the current event next to each other in the middle of the view. The others
+ * are hidden meanwhile, so they take no room. In the free view the event's people stand around the
+ * one with the most links among them; in the layered views they keep their order in time.
  */
 function frameNarrativeCast() {
   if (getLayoutMode() === "map" || isSelectionPinned()) return;
@@ -714,16 +726,13 @@ function frameNarrativeCast() {
     const first = cast.reduce((best, n) => (near(n) < near(best) ? n : best));
     const rest = new Set(cast.filter((n) => n !== first).map((n) => n.id));
     const ties = focusTies(first.id, rest);
-    const everybody = (allNodes || []).filter((n) => n !== first);
     const xs = FocusLayout.gather(
       focusLayoutPerson(first, undefined, axis),
-      everybody.filter((n) => rest.has(n.id)).map((n) => focusLayoutPerson(n, ties.get(n.id), axis)),
-      everybody.filter((n) => !rest.has(n.id)).map((n) => focusLayoutPerson(n, undefined, axis))
+      cast.filter((n) => n !== first).map((n) => focusLayoutPerson(n, ties.get(n.id), axis)),
+      []
     );
     const spots = new Map();
-    (allNodes || []).forEach((n) => {
-      if (xs.has(n.id)) spots.set(n.id, { x: xs.get(n.id), y: axis.a * homeY(n) + axis.b });
-    });
+    cast.forEach((n) => spots.set(n.id, { x: xs.get(n.id), y: axis.a * homeY(n) + axis.b }));
     boxes = cast.map((n) => FocusLayout.boxOf(focusLayoutPerson(n, undefined, axis), xs.get(n.id)));
     d3.selection().interrupt("focus-fan");
     clearFocusLinkLanes();
@@ -733,8 +742,32 @@ function frameNarrativeCast() {
     focusFanActive = true;
     slidePeopleTo(spots, axis);
   } else {
-    restoreFocusNeighborSpread();
-    boxes = cast.map((n) => focusNameBox(n, homeX(n), homeY(n)));
+    const links = new Map(cast.map((n) => [n.id, new Set()]));
+    (allLinks || []).forEach((l) => {
+      const { sourceId, targetId } = linkEnds(l);
+      if (sourceId === targetId || !links.has(sourceId) || !links.has(targetId)) return;
+      links.get(sourceId).add(targetId);
+      links.get(targetId).add(sourceId);
+    });
+    const hub = cast.reduce((best, n) => (links.get(n.id).size > links.get(best.id).size ? n : best));
+    const linked = (n) => links.get(hub.id).has(n.id);
+    const around = cast.filter((n) => n !== hub).sort((a, b) => linked(b) - linked(a));
+    const center = { x: homeX(hub), y: homeY(hub) };
+    const spots = new Map([[hub.id, center]]);
+    d3.selection().interrupt("focus-fan");
+    clearFocusLinkLanes();
+    clearFocusLabelPlaces();
+    if (around.length) {
+      assignFocusAssoLanes(focusDirectNeighborIds(hub.id).assoLinks, around);
+      const ring = solveFocusRing(hub, center, around);
+      ring.spots.forEach((spot, id) => spots.set(id, spot));
+      ring.places.forEach(({ datum, place }) => (datum._focusLabelPlace = place));
+    }
+    focusFanEgoId = hub.id; // its links are straight, as around a selected person
+    focusFanProgress = 0;
+    focusFanActive = true;
+    boxes = cast.map((n) => focusNameBox(n, spots.get(n.id).x, spots.get(n.id).y));
+    slidePeopleTo(spots, { a: 1, b: 0 });
   }
   const middle = {
     x: (Math.min(...boxes.map((b) => b.left)) + Math.max(...boxes.map((b) => b.right))) / 2,
@@ -744,7 +777,7 @@ function frameNarrativeCast() {
     middle,
     boxes,
     { width: frame.box.width - 48, height: frame.bottom - frame.top - 24 },
-    { min: 0.45 }
+    { min: 0.45, max: 1.6 }
   );
   const rect = svgNode.getBoundingClientRect();
   graphSvg.interrupt();
@@ -770,6 +803,7 @@ function goToNarrativeMoment(index, { clearFocus = true, forceCast = true, frame
   const date = new Date(moments[i].at);
   if (Number.isNaN(+date)) return;
   if (clearFocus) {
+    pausedEventKey = ""; // the reader chose this event
     lastFocusedNode = null;
     lastFocusedLink = null;
     focusScope = "depth";
@@ -1990,6 +2024,10 @@ function isAssocVisible(link) {
 let redrawGraphGeometry = () => {};
 /** Find new places for the labels on the lines, after people have moved for good. */
 let relabelGraphLinks = () => {};
+/** The labels were placed for the people of an event only: place them again once it is left. */
+let labelsForEvent = false;
+
+const isEventView = () => Boolean(graphSvg?.classed("is-event-view"));
 /** Active d3.zoom behavior + svg selection (for focus fit). */
 let graphZoom = null;
 let graphSvg = null;
@@ -2508,7 +2546,7 @@ function slidePeopleTo(spots, axis, { animate = true } = {}) {
     });
     if (layered) drawFocusAxis({ a: axisFrom.a + (axis.a - axisFrom.a) * t, b: axisFrom.b + (axis.b - axisFrom.b) * t });
     // The labels of the lines were placed for the previous positions
-    if (layered && t >= 1) relabelGraphLinks();
+    if (t >= 1 && (layered || labelsForEvent || isEventView())) relabelGraphLinks();
     redrawGraphGeometry({ hiddenLabels: t >= 1 });
   };
 
@@ -2556,7 +2594,7 @@ function restoreFocusNeighborSpread({ animate = true } = {}) {
     focusFanEgoId = null;
     focusFanProgress = 0;
     clearFocusLabelPlaces();
-    if (isLayeredLayout()) relabelGraphLinks();
+    if (isLayeredLayout() || labelsForEvent) relabelGraphLinks();
     redrawGraphGeometry();
     // The chapter cast is a fixed layout: physics would pull it into a knot
     if (simulation && !isChapterScope()) simulation.alpha(0.12).restart();
@@ -6243,12 +6281,16 @@ function createGraph(data) {
     };
     relabelGraphLinks = () => {
       link.attr("d", linkPath);
+      labelsForEvent = isEventView();
+      // Hidden people and links are not in the way
+      const there = (id) => !labelsForEvent || activeNarrativeCast?.has(id);
+      const drawn = (l) => there(linkEnds(l).sourceId) && there(linkEnds(l).targetId);
       placeChapterLinkLabels(
-        chapterLinkLabels,
-        data.nodes,
+        chapterLinkLabels && chapterLinkLabels.filter((label) => drawn(label._chapterPathLink || label)),
+        data.nodes.filter((n) => there(n.id)),
         linkEndNode,
         (label, along) => samplePath(labelPath(label), along),
-        [...pathByLink].map(([datum, path]) => ({
+        [...pathByLink].filter(([datum]) => drawn(datum)).map(([datum, path]) => ({
           link: datum,
           sample: (along) => samplePath(path, along),
         }))
@@ -6858,6 +6900,8 @@ function emphasizeGraph({
   pairHighlight = false,
   snapLinks = false,
 } = {}) {
+  // Passing over somebody of the event keeps the others hidden; selecting somebody does not
+  if (!activeNarrativeCast?.size || isSelectionPinned()) graphSvg?.classed("is-event-view", false);
   const keepNode = nodeIds ? (id) => nodeIds.has(id) : () => true;
   const keepLink =
     linkKeep ||
@@ -7020,6 +7064,7 @@ function emphasizeFocusedNode(
 
 function clearGraphEmphasis(duration = 160) {
   activeHover = null;
+  graphSvg?.classed("is-event-view", false);
   d3.selectAll(".node, .node-label-root")
     .classed("is-dimmed", false)
     .classed("is-emphasized", false)
@@ -9277,18 +9322,19 @@ function clearGraphSelection() {
     } else {
       clearGraphEmphasis(220);
     }
-  } else if (activeNarrativeCast?.size && !isNarrativeFriseOpen()) {
-    // Nobody was selected: show everybody, until the next event
-    pausedFollowKey = currentNarrative?.followKey || "";
+  } else if (activeNarrativeCast?.size) {
+    // Nobody was selected: show everybody, until the next event or the next click like this one
+    pausedEventKey = currentEventKey();
     releaseNarrativeFriseHighlight();
     const box = document.getElementById("graphContainer")?.getBoundingClientRect();
     if (box) {
       const at = (n) => ({ ...n, x: n.homeX ?? n.x, y: n.homeY ?? n.y });
       fitGraphNodesInView((allNodes || []).map(at), box.width, box.height);
     }
-  } else if (activeNarrativeCast?.size) {
-    restoreFocusNeighborSpread({ animate: false });
-    emphasizeNarrativeCast(activeNarrativeCast, { duration: 120 });
+  } else if (isEventPaused()) {
+    pausedEventKey = "";
+    syncNarrativeCastFromTime({ force: true });
+    frameNarrativeCast();
   } else {
     restoreFocusNeighborSpread({ animate: false });
     clearGraphEmphasis(120);
@@ -11388,7 +11434,7 @@ document.addEventListener("DOMContentLoaded", function () {
     panel.classList.toggle("is-collapsed", collapsed);
     toggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
     localStorage.setItem("cm_narrative_collapsed", collapsed ? "1" : "0");
-    if (!collapsed) pausedFollowKey = "";
+    if (!collapsed) pausedEventKey = "";
     if (collapsed && !isNarrativeCastShown()) {
       releaseNarrativeFriseHighlight();
     } else {
