@@ -585,6 +585,12 @@ function narrativeCastIds(moment) {
     const id = normalizeNarrativeCharacterId(raw);
     if (id) ids.add(id);
   }
+  // The list can be empty or miss somebody whom the event's own text names
+  [moment?.label, moment?.summary].forEach((text) => {
+    narrativeTextHits(localizeNarrativeField(text)).forEach((hit) => {
+      if (hit.kind === "person") ids.add(hit.id);
+    });
+  });
   return ids;
 }
 
@@ -615,6 +621,7 @@ function releaseNarrativeFriseHighlight() {
   if (lastFocusedNode || lastFocusedLink) {
     restorePersistentEmphasis();
   } else {
+    restoreFocusNeighborSpread();
     clearGraphEmphasis(0);
   }
 }
@@ -672,7 +679,81 @@ function syncNarrativeCastFromTime({ force = false } = {}) {
   window.PlacesMap?.refresh();
 }
 
-function goToNarrativeMoment(index, { clearFocus = true, forceCast = true } = {}) {
+/**
+ * Bring the people of the highlighted event into the middle of the view. In the layered views
+ * they also come next to each other, as the relations of a selected person do.
+ */
+function frameNarrativeCast() {
+  if (getLayoutMode() === "map" || isSelectionPinned()) return;
+  const svgNode = graphSvg?.node();
+  const frame = visibleStageFrame();
+  const cast = (allNodes || []).filter((n) => activeNarrativeCast?.has(n.id));
+  if (!svgNode || !graphZoom || !frame || !cast.length) {
+    restoreFocusNeighborSpread();
+    return;
+  }
+  snapshotHomePositionsIfNeeded();
+  const homeX = (n) => n.homeX ?? n.x;
+  const homeY = (n) => n.homeY ?? n.y;
+  let boxes;
+  if (isLayeredLayout()) {
+    const heights = cast.map(homeY);
+    const midY = (Math.min(...heights) + Math.max(...heights)) / 2;
+    const axis = focusAxisFor(midY, cast);
+    // Around the one nearest to the middle
+    const near = (n) => Math.abs(homeY(n) - midY);
+    const first = cast.reduce((best, n) => (near(n) < near(best) ? n : best));
+    const rest = new Set(cast.filter((n) => n !== first).map((n) => n.id));
+    const ties = focusTies(first.id, rest);
+    const everybody = (allNodes || []).filter((n) => n !== first);
+    const xs = FocusLayout.gather(
+      focusLayoutPerson(first, undefined, axis),
+      everybody.filter((n) => rest.has(n.id)).map((n) => focusLayoutPerson(n, ties.get(n.id), axis)),
+      everybody.filter((n) => !rest.has(n.id)).map((n) => focusLayoutPerson(n, undefined, axis))
+    );
+    const spots = new Map();
+    (allNodes || []).forEach((n) => {
+      if (xs.has(n.id)) spots.set(n.id, { x: xs.get(n.id), y: axis.a * homeY(n) + axis.b });
+    });
+    boxes = cast.map((n) => FocusLayout.boxOf(focusLayoutPerson(n, undefined, axis), xs.get(n.id)));
+    d3.selection().interrupt("focus-fan");
+    clearFocusLinkLanes();
+    clearFocusLabelPlaces();
+    focusFanEgoId = null;
+    focusFanProgress = 0;
+    focusFanActive = true;
+    slidePeopleTo(spots, axis);
+  } else {
+    restoreFocusNeighborSpread();
+    boxes = cast.map((n) => focusNameBox(n, homeX(n), homeY(n)));
+  }
+  const middle = {
+    x: (Math.min(...boxes.map((b) => b.left)) + Math.max(...boxes.map((b) => b.right))) / 2,
+    y: (Math.min(...boxes.map((b) => b.top)) + Math.max(...boxes.map((b) => b.bottom))) / 2,
+  };
+  const view = FocusLayout.viewOf(
+    middle,
+    boxes,
+    { width: frame.box.width - 48, height: frame.bottom - frame.top - 24 },
+    { min: 0.45 }
+  );
+  const rect = svgNode.getBoundingClientRect();
+  graphSvg.interrupt();
+  dropUnfinishedZoomGesture();
+  graphSvg
+    .transition()
+    .duration(420)
+    .ease(d3.easeCubicOut)
+    .call(
+      graphZoom.transform,
+      d3.zoomIdentity
+        .translate(frame.centerX - rect.left + view.dx, frame.centerY - rect.top + view.dy)
+        .scale(view.scale)
+        .translate(-middle.x, -middle.y)
+    );
+}
+
+function goToNarrativeMoment(index, { clearFocus = true, forceCast = true, frame = true } = {}) {
   if (!currentNarrative) return;
   const moments = sortedNarrativeMoments(currentNarrative);
   if (!moments.length) return;
@@ -685,10 +766,13 @@ function goToNarrativeMoment(index, { clearFocus = true, forceCast = true } = {}
     focusScope = "depth";
     nucleusKind = "all";
     syncFocusChip();
-    restoreFocusNeighborSpread({ animate: false });
+    // When the view goes to the event, people slide there from where they stand
+    if (!frame) restoreFocusNeighborSpread({ animate: false });
   }
   setNarrativeTime(date);
   syncNarrativeCastFromTime({ force: forceCast });
+  // After the frame in which a redraw may fit everybody in the view
+  if (frame) requestAnimationFrame(frameNarrativeCast);
 }
 
 function formatNarrativeClock(date, narrative) {
@@ -804,6 +888,8 @@ function parseMomentPageHint(moment) {
 function momentIndexForReadingPage(narrative, state = {}) {
   const moments = sortedNarrativeMoments(narrative);
   if (!moments.length) return -1;
+  // The tablet sent only what is reached: the reader is at the last one
+  if (narrative.reachedOnly) return moments.length - 1;
   const page = Number(state.page);
   const ranged = moments.map((moment) => parseMomentPageHint(moment));
   if (Number.isFinite(page) && ranged.some(Boolean)) {
@@ -949,7 +1035,7 @@ function updateNarrativePanelUI() {
         )}</div>
       `;
     } else {
-      momentEl.innerHTML = "";
+      momentEl.innerHTML = `<div class="narrative-moment-summary">${escapeHtmlGlobal(t("narrativeNoEvent"))}</div>`;
     }
   }
 
@@ -1090,9 +1176,10 @@ function linkNarrativePlace(location) {
   )}">${escapeHtmlGlobal(location)}</button>`;
 }
 
-function linkifyNarrativeText(text, excludePersonId) {
+/** The people and places a text names, in order, without overlaps. */
+function narrativeTextHits(text, excludePersonId) {
   const source = String(text || "");
-  if (!source) return "";
+  if (!source) return [];
   const { folded, indexMap } = narrativeFoldMap(source);
   const entries = narrativeLexicon().filter(
     (entry) => !(excludePersonId && entry.kind === "person" && entry.id === excludePersonId)
@@ -1109,13 +1196,21 @@ function linkifyNarrativeText(text, excludePersonId) {
       const before = source[start - 1];
       const after = source[end];
       const overlaps = hits.some((hit) => start < hit.end && end > hit.start);
-      if (!overlaps && !narrativeWordChar(before) && !narrativeWordChar(after)) {
+      // A first name followed by another surname is not the one person here with that first name
+      const someoneElse =
+        entry.kind === "person" && !entry.key.includes(" ") && /^\s+(?:de\s+|du\s+|des\s+|d['’]\s*)\p{Lu}/u.test(source.slice(end));
+      if (!overlaps && !someoneElse && !narrativeWordChar(before) && !narrativeWordChar(after)) {
         hits.push({ start, end, kind: entry.kind, id: entry.id });
       }
       from = at + Math.max(entry.key.length, 1);
     }
   });
-  hits.sort((a, b) => a.start - b.start);
+  return hits.sort((a, b) => a.start - b.start);
+}
+
+function linkifyNarrativeText(text, excludePersonId) {
+  const source = String(text || "");
+  const hits = narrativeTextHits(source, excludePersonId);
   let html = "";
   let cursor = 0;
   hits.forEach((hit) => {
@@ -1278,6 +1373,8 @@ function bindNarrativePanel() {
       const date = new Date(+bounds.start + ratio * bounds.spanMs);
       setNarrativeTime(date, { updateSlider: false });
     });
+    // Once the slider is let go, not at every step of the drag
+    slider.addEventListener("change", frameNarrativeCast);
   }
 
   const prevBtn = document.getElementById("narrativePrev");
@@ -1362,7 +1459,8 @@ function setChapterNarrative(narrative) {
   }
 
   setNarrativeTime(bounds.start, { syncCast: false });
-  syncNarrativeCastFromTime({ force: true });
+  // A new snapshot of the chapter leaves the selected person highlighted
+  syncNarrativeCastFromTime({ force: !isSelectionPinned() });
   window.PlacesMap?.refresh();
 }
 
@@ -2350,22 +2448,10 @@ function applyFocusNeighborSpread(egoId, { animate = true, frame = true } = {}) 
 
   clearFocusLabelPlaces();
 
-  const from = new Map(
-    (allNodes || []).map((node) => [
-      node.id,
-      {
-        x: node.x,
-        y: node.y,
-        yo: node.focusYOffset || 0,
-      },
-    ])
-  );
-
   // Everyone goes home, except the ring and whoever stands in its way
   const spots = new Map([[egoId, { x: egoX, y: egoY }]]);
   const layered = isLayeredLayout();
   syncFocusChip(); // it takes a part of the view
-  const axisFrom = focusAxis;
   const axis = layered ? focusAxisFor(egoY, neighbors) : { a: 1, b: 0 };
   if (layered) {
     const ties = focusTies(egoId, neighborIds);
@@ -2396,6 +2482,16 @@ function applyFocusNeighborSpread(egoId, { animate = true, frame = true } = {}) 
   focusFanProgress = 0;
   focusFanActive = true;
   if (frame) frameFocusedPerson(egoId, spots, { animate });
+  slidePeopleTo(spots, axis, { animate });
+}
+
+/** Move everybody to their spot, or home when they have none. */
+function slidePeopleTo(spots, axis, { animate = true } = {}) {
+  const layered = isLayeredLayout();
+  const axisFrom = focusAxis;
+  const from = new Map(
+    (allNodes || []).map((node) => [node.id, { x: node.x, y: node.y, yo: node.focusYOffset || 0 }])
+  );
 
   const applyAt = (t) => {
     focusFanProgress = t;
@@ -5081,12 +5177,22 @@ function layoutChapterCast(nodes, width, height, links) {
     panelBox && hostBox ? Math.max(72, hostBox.bottom - panelBox.top + 28) : 72;
   const top = 78;
   const left = 36;
-  const right = Math.max(left + 240, width - 36);
-  const bottom = Math.max(top + 180, height - bottomInset);
-  const cols = Math.max(
+  let right = Math.max(left + 240, width - 36);
+  let bottom = Math.max(top + 180, height - bottomInset);
+  let cols = Math.max(
     1,
     Math.min(count, Math.ceil(Math.sqrt(count * ((right - left) / (bottom - top)))))
   );
+  // Too many people for the space, as when the timeline is open: names would cover each other.
+  // Take the room they need, in the shape that shows them largest; the view then zooms out.
+  const cellW = 200;
+  const cellH = 92;
+  const scaleWith = (n) => Math.min((right - left) / (n * cellW), (bottom - top) / (Math.ceil(count / n) * cellH));
+  if (scaleWith(cols) < 1) {
+    for (let n = 1; n <= count; n++) if (scaleWith(n) > scaleWith(cols)) cols = n;
+    right = Math.max(right, left + cols * cellW);
+    bottom = Math.max(bottom, top + Math.ceil(count / cols) * cellH);
+  }
   const rows = Math.ceil(count / cols);
   placeChapterSlots(list, cols, rows, left, right, top, bottom);
   orderChapterCast(list, chapterVisibleEdges(list, links), cols, rows, left, right, top, bottom);
@@ -9945,6 +10051,7 @@ function normalizeSidecarNarrative(narrative, nodes, chapterIndex) {
     precision: narrative.precision || precision,
     syntheticClock,
     moments: normalizedMoments,
+    reachedOnly: Boolean(narrative.reached_only),
     travels: sidecarList(narrative.travels),
   };
 }
@@ -9958,6 +10065,8 @@ function sidecarChapterEntries(sidecar) {
         chapterIndex: ch.chapter_index,
         title: ch.title || "",
         narrative: ch.narrative || null,
+        // Everybody the chapter's text names, as the tablet found them; absent from older files
+        named: sidecarList(ch.named),
       });
     });
   });
@@ -10167,6 +10276,10 @@ function collectScopePersonIds(sidecar, nodes, bookIndex, chapterIndex, scope) {
       chapterEntryInReadingScope(entry, bookIndex, chapterIndex, scope)
     )
     .forEach((entry) => {
+      sidecarList(entry.named).forEach((raw) => {
+        const id = normalizeNarrativeCharacterId(raw);
+        if ((nodes || []).some((node) => node.id === id)) ids.add(id);
+      });
       sidecarList(entry.narrative?.moments).forEach((moment) => {
         sidecarList(moment?.characters).forEach((raw) => {
           const id = resolveNarrativeCharacterId(raw, nodes);
@@ -10615,6 +10728,7 @@ document.addEventListener("DOMContentLoaded", function () {
           entry.chapterIndex
         )
       );
+      lastLiveMomentKey = ""; // the timeline is back at the start of the chapter
       if (window.__nowPlaying) {
         setGraphChrome({
           ...window.__nowPlaying,
@@ -10636,16 +10750,22 @@ document.addEventListener("DOMContentLoaded", function () {
   }
 
   let lastLiveMomentKey = "";
+  let lastLiveMomentChapter = ""; // kept when a new snapshot of the same chapter arrives
   function applyLiveReadingPosition(state) {
     if (!state || !isViewingLiveChapter(state) || !currentNarrative) return;
+    const chapter = `${state.book_index || 0}:${state.chapter_index || 0}`;
+    const sameChapter = lastLiveMomentChapter === chapter;
+    lastLiveMomentChapter = chapter;
     const idx = momentIndexForReadingPage(currentNarrative, state);
     if (idx < 0) return;
-    const key = `${state.book_index || 0}:${state.chapter_index || 0}:${idx}`;
+    const key = `${chapter}:${idx}`;
     if (key === lastLiveMomentKey) return;
+    // A chapter that opens shows everybody first; the view then follows the reading
     lastLiveMomentKey = key;
     goToNarrativeMoment(idx, {
       clearFocus: false,
       forceCast: !isSelectionPinned(),
+      frame: sameChapter,
     });
   }
 
@@ -11590,6 +11710,7 @@ document.addEventListener("DOMContentLoaded", function () {
       syncNarrativeCastFromTime({
         force: !(lastFocusedNode || lastFocusedLink),
       });
+      if (graphSvg) requestAnimationFrame(frameNarrativeCast);
     }
   }
 
