@@ -25,7 +25,10 @@ async function call(url, body) {
 }
 const send = (count, extra) =>
   call("/api/live/sync", { mode: "snapshot", series_slug: "saga", series_name: "Saga", book_index: 1, chapter_index: 1, ged: tree(count), sidecar: {}, ...extra });
-const stored = () => fs.readFileSync(path.join(live, "saga", "saga.ged"), "utf8");
+const stored = () => {
+  const { files } = JSON.parse(fs.readFileSync(path.join(live, "saga", "state.json"), "utf8"));
+  return fs.readFileSync(path.join(live, "saga", "current", files, "saga.ged"), "utf8");
+};
 const history = () => {
   const dir = path.join(live, "saga", "history");
   return fs.existsSync(dir) ? fs.readdirSync(dir).sort() : [];
@@ -83,7 +86,7 @@ test("asking about an unknown series creates no folder", async () => {
   await call("/api/live/sync/updated?series_slug=ghost&edits_only=1");
   await call("/api/live/history?series_slug=ghost");
   await call("/api/live/history/restore", { series_slug: "ghost", id: "20200101T000000Z-r1" });
-  await call("/api/live/file?series=ghost&name=ghost.ged");
+  await call("/api/live/bundle?series_slug=ghost");
   assert.equal((await call("/api/live/edit", { series_slug: "ghost", ged: tree(3) })).status, 400);
   assert.ok(!fs.existsSync(path.join(live, "ghost")));
 });

@@ -12063,10 +12063,14 @@ document.addEventListener("DOMContentLoaded", function () {
     return new TextDecoder("utf-8").decode(bytes);
   }
 
-  async function fetchLiveFileText(token, state, name, onRatio) {
-    const res = await fetch(liveFileUrl(token, state, name), { cache: "no-store" });
+  /** @returns {Promise<{revision: number, ged: string, sidecar: object|null}>} always of one revision */
+  async function fetchLiveBundle(token, slug, onRatio) {
+    const res = await fetch(
+      `/api/live/bundle?token=${encodeURIComponent(token)}&series_slug=${encodeURIComponent(slug)}&_=${Date.now()}`,
+      { cache: "no-store" }
+    );
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return readResponseText(res, onRatio);
+    return JSON.parse(await readResponseText(res, onRatio));
   }
 
   function showLiveLoad(step, ratio, extra = {}) {
@@ -12093,14 +12097,6 @@ document.addEventListener("DOMContentLoaded", function () {
     );
   }
 
-  function liveFileUrl(token, state, name) {
-    return (
-      `/api/live/file?token=${encodeURIComponent(token)}` +
-      `&series=${encodeURIComponent(state.series_slug)}` +
-      `&name=${encodeURIComponent(name)}` +
-      `&_=${Date.now()}`
-    );
-  }
 
   async function pullLiveCompanion(options = {}) {
     const force = Boolean(options.force);
@@ -12138,32 +12134,15 @@ document.addEventListener("DOMContentLoaded", function () {
       if (force || revisionChanged) {
         liveChapterLoading = true;
         setLiveCompanionBanner(state);
-        liveRevision = state.revision || liveRevision;
-        const hasSidecar = Boolean(state.sidecar);
-        const gedStart = 0.08;
-        const gedEnd = hasSidecar ? 0.5 : 0.86;
-        showLiveLoad("liveLoadGed", gedStart);
-        const ged = await fetchLiveFileText(token, state, state.ged, (ratio) => {
-          showLiveLoad("liveLoadGed", gedStart + (gedEnd - gedStart) * ratio);
+        showLiveLoad("liveLoadGed", 0.08);
+        const bundle = await fetchLiveBundle(token, state.series_slug, (ratio) => {
+          showLiveLoad("liveLoadGed", 0.08 + 0.78 * ratio);
         });
-        let sidecar = null;
-        let sidecarText = "";
-        if (hasSidecar) {
-          const sideStart = 0.5;
-          const sideEnd = 0.86;
-          showLiveLoad("liveLoadSidecar", sideStart);
-          const sideRes = await fetch(liveFileUrl(token, state, state.sidecar), {
-            cache: "no-store",
-          });
-          if (sideRes.ok) {
-            sidecarText = await readResponseText(sideRes, (ratio) => {
-              showLiveLoad("liveLoadSidecar", sideStart + (sideEnd - sideStart) * ratio);
-            });
-            sidecar = normalizeSidecarPayload(JSON.parse(sidecarText));
-          } else {
-            showLiveLoad("liveLoadSidecar", sideEnd);
-          }
-        }
+        const ged = bundle.ged;
+        const sidecarText = bundle.sidecar ? JSON.stringify(bundle.sidecar) : "";
+        const sidecar = bundle.sidecar ? normalizeSidecarPayload(bundle.sidecar) : null;
+        // Only now: after a failed download, the next check must try again
+        liveRevision = bundle.revision || liveRevision;
         if (!force && ged === lastLiveGedText && sidecarText === lastLiveSidecarText) {
           if (followLiveChapter) goToLiveChapter();
           else applyLiveReadingPosition(state);
@@ -12283,13 +12262,7 @@ document.addEventListener("DOMContentLoaded", function () {
       const { state } = await res.json();
       // The live view follows the last active series: another one is no newer copy of this one
       if (!state || state.series_slug !== window.__liveState.series_slug || state.revision === liveRevision) return this.current();
-      const read = async (name) => {
-        const file = await fetch(liveFileUrl(token, state, name), { cache: "no-store" });
-        if (!file.ok) throw new Error(`HTTP ${file.status}`);
-        return file.text();
-      };
-      const [ged, side] = await Promise.all([read(state.ged), state.sidecar ? read(state.sidecar) : ""]);
-      return { ged, sidecar: side ? JSON.parse(side) : null };
+      return fetchLiveBundle(token, state.series_slug);
     },
     position: currentViewChapter,
     canApplyToAll: isCatalogDocument,

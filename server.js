@@ -126,6 +126,72 @@ function saveState(dir, state) {
 }
 
 /**
+ * The family tree and the sheets are one version in two files, in current/<version>/. Both are
+ * written to a new folder; state.json then names it (`files`), in the same step as the new
+ * revision. Whenever the server stops, state.json points to a complete pair.
+ */
+const PAIR_NAME = /^r\d+-[a-z0-9]+$/;
+
+function pairNames(dir) {
+  try {
+    return fs.readdirSync(path.join(dir, "current")).filter((name) => PAIR_NAME.test(name));
+  } catch (_) {
+    return [];
+  }
+}
+
+/** The folder of the current pair. Before it had its own, it was in the folder of the series. */
+function pairDir(dir, state) {
+  const names = pairNames(dir);
+  if (names.includes(state?.files)) return path.join(dir, "current", state.files);
+  // state.json was lost: the newest pair is better than none
+  const written = (name) => parseInt(name.split("-")[1], 36);
+  if (!state?.files && !state?.revision && names.length) {
+    return path.join(dir, "current", names.sort((a, b) => written(a) - written(b)).pop());
+  }
+  return dir;
+}
+
+/** @returns {{ged: string|null, sidecar: object|null}} */
+function readPair(dir, slug, state) {
+  const folder = pairDir(dir, state);
+  let ged = null;
+  try {
+    ged = fs.readFileSync(path.join(folder, `${slug}.ged`), "utf8");
+  } catch (_) {
+    // No snapshot yet
+  }
+  return { ged, sidecar: readJson(path.join(folder, `${slug}.xray.json`), null) };
+}
+
+/** @returns {string} the name to put in state.files: until then, the previous pair stays current */
+function savePair(dir, slug, revision, { ged, sidecar }) {
+  const parent = path.join(dir, "current");
+  const name = `r${revision}-${Date.now().toString(36)}`;
+  const temporary = path.join(parent, `${name}.tmp`);
+  fs.mkdirSync(temporary, { recursive: true });
+  // Flushed to the disk first, so that a power cut cannot leave the name without the content
+  fs.writeFileSync(path.join(temporary, `${slug}.ged`), ged, { flush: true });
+  fs.writeFileSync(path.join(temporary, `${slug}.xray.json`), JSON.stringify(sidecar, null, 2), { flush: true });
+  fs.renameSync(temporary, path.join(parent, name));
+  return name;
+}
+
+/** Once state.json names the new pair, the others are of no use: history/ keeps the versions. */
+function dropOldPairs(dir, slug, files) {
+  if (!pairNames(dir).includes(files)) return;
+  const parent = path.join(dir, "current");
+  try {
+    fs.readdirSync(parent)
+      .filter((name) => name !== files && PAIR_NAME.test(name.replace(/\.tmp$/, "")))
+      .forEach((name) => fs.rmSync(path.join(parent, name), { recursive: true, force: true }));
+    [`${slug}.ged`, `${slug}.xray.json`].forEach((name) => fs.rmSync(path.join(dir, name), { force: true }));
+  } catch (error) {
+    console.error("Could not remove an old pair of files:", error.message);
+  }
+}
+
+/**
  * The same sidecar always gives the same text: the plugin stamps each one with the time it
  * was sent, and writes keys and link labels in no fixed order.
  */
@@ -194,9 +260,8 @@ function countPeople(ged) {
  */
 function archiveVersion(dir, slug, state, nextGed, { always = false } = {}) {
   try {
-    const gedPath = path.join(dir, `${slug}.ged`);
-    if (!fs.existsSync(gedPath)) return true;
-    const people = countPeople(fs.readFileSync(gedPath, "utf8"));
+    const folder = pairDir(dir, state);
+    const people = countPeople(readPair(dir, slug, state).ged);
     if (!people) return true;
     const history = path.join(dir, "history");
     fs.mkdirSync(history, { recursive: true });
@@ -210,9 +275,8 @@ function archiveVersion(dir, slug, state, nextGed, { always = false } = {}) {
     const temporary = `${target}.tmp`;
     fs.rmSync(temporary, { recursive: true, force: true });
     fs.mkdirSync(temporary);
-    [`${slug}.ged`, `${slug}.xray.json`, "state.json"].forEach((name) => {
-      const from = path.join(dir, name);
-      if (fs.existsSync(from)) fs.copyFileSync(from, path.join(temporary, name));
+    [[folder, `${slug}.ged`], [folder, `${slug}.xray.json`], [dir, "state.json"]].forEach(([from, name]) => {
+      if (fs.existsSync(path.join(from, name))) fs.copyFileSync(path.join(from, name), path.join(temporary, name));
     });
     fs.renameSync(temporary, target);
     historyNames(dir).slice(0, -HISTORY_SIZE).forEach((name) => {
@@ -254,13 +318,13 @@ app.post("/api/live/sync", (req, res) => {
   const dir = seriesDir(slug);
   const gedName = `${slug}.ged`;
   const sideName = `${slug}.xray.json`;
-  const gedPath = path.join(dir, gedName);
   const previous = readJson(path.join(dir, "state.json"), { revision: 0 });
+  const current = readPair(dir, slug, previous);
   const mode = String(body.mode || "snapshot");
   const seenAt = noteTablet(slug);
 
   if (mode === "position") {
-    if (!fs.existsSync(gedPath)) {
+    if (current.ged === null) {
       return res.status(409).json({ error: "need_snapshot" });
     }
     const bookIndex = Number(body.book_index || previous.book_index || 0);
@@ -305,14 +369,12 @@ app.post("/api/live/sync", (req, res) => {
   if (!body.ged || typeof body.ged !== "string") {
     return res.status(400).json({ error: "missing_ged" });
   }
-  const previousGed = fs.existsSync(gedPath) ? fs.readFileSync(gedPath, "utf8") : null;
   // A new book may start with nobody in it, but a tree with people never becomes empty
-  if (!countPeople(body.ged) && countPeople(previousGed)) {
+  if (!countPeople(body.ged) && countPeople(current.ged)) {
     console.warn(`Refused an empty snapshot for ${slug}`);
     return res.status(422).json({ error: "empty_snapshot" });
   }
   fs.mkdirSync(dir, { recursive: true });
-  const sidePath = path.join(dir, sideName);
   const queued = pendingEdits(dir, slug);
   const applied = Number(body.applied_edits || 0);
   const pending = queued.filter((edit) => Number(edit.id) > applied);
@@ -321,8 +383,7 @@ app.post("/api/live/sync", (req, res) => {
   const restored = previous.restored || null;
   const unchanged =
     Boolean(restored) ||
-    (previousGed === next.ged &&
-      sidecarFingerprint(readJson(sidePath, null)) === sidecarFingerprint(next.sidecar));
+    (current.ged === next.ged && sidecarFingerprint(current.sidecar) === sidecarFingerprint(next.sidecar));
   const failed = new Map(
     (Array.isArray(body.failed_edits) ? body.failed_edits : []).map((item) => [Number(item.id), item])
   );
@@ -337,10 +398,11 @@ app.post("/api/live/sync", (req, res) => {
   if (pending.length !== queued.length) {
     saveFile(editsPath(dir, slug), JSON.stringify(pending, null, 2));
   }
+  const revision = Number(previous.revision || 0) + (unchanged ? 0 : 1);
+  let { files } = previous;
   if (!unchanged) {
     archiveVersion(dir, slug, previous, next.ged);
-    saveFile(gedPath, next.ged);
-    saveFile(sidePath, JSON.stringify(next.sidecar, null, 2));
+    files = savePair(dir, slug, revision, next);
   }
   const state = {
     format: "xray-character-map-bundle",
@@ -358,9 +420,8 @@ app.post("/api/live/sync", (req, res) => {
     book_title: body.book_title || "",
     ged: gedName,
     sidecar: sideName,
-    revision: unchanged
-      ? Number(previous.revision || 0)
-      : Number(previous.revision || 0) + 1,
+    files,
+    revision,
     updated_at: unchanged
       ? previous.updated_at || new Date().toISOString()
       : new Date().toISOString(),
@@ -377,6 +438,7 @@ app.post("/api/live/sync", (req, res) => {
     rejected_edits: Math.min(rejected.length, 50),
   };
   saveState(dir, state);
+  dropOldPairs(dir, slug, files);
   res.json({ ok: true, mode: "snapshot", state });
 });
 
@@ -410,25 +472,24 @@ app.post("/api/live/edit", (req, res) => {
   const dir = seriesDir(slug);
   const gedName = `${slug}.ged`;
   const sideName = `${slug}.xray.json`;
-  const gedPath = path.join(dir, gedName);
-  const sidePath = path.join(dir, sideName);
-  if (!fs.existsSync(gedPath)) return res.status(400).json({ error: "nothing_to_edit" });
+  const { version, version_synced, version_source, version_at, has_unsynced_edits, ...previous } =
+    readJson(path.join(dir, "state.json"), { revision: 0 }); // counters of older versions are dropped
+  const current = readPair(dir, slug, previous);
+  if (current.ged === null) return res.status(400).json({ error: "nothing_to_edit" });
   if (!Array.isArray(body.edits) || !body.edits.length) {
     return res.status(400).json({ error: "nothing_to_edit" });
   }
   const queued = pendingEdits(dir, slug);
-  const next = withEdits(fs.readFileSync(gedPath, "utf8"), readJson(sidePath, {}), body.edits);
+  const next = withEdits(current.ged, current.sidecar || {}, body.edits);
   if (!next.complete) return res.status(409).json({ error: "missing_person" });
   // Clock-based, so ids keep growing even if this file is ever lost
   let id = Math.max(Date.now(), ...queued.map((edit) => Number(edit.id) + 1));
   body.edits.forEach((edit) => queued.push({ ...edit, id: id++ }));
   saveFile(editsPath(dir, slug), JSON.stringify(queued, null, 2));
 
-  const { version, version_synced, version_source, version_at, has_unsynced_edits, ...previous } =
-    readJson(path.join(dir, "state.json"), { revision: 0 }); // counters of older versions are dropped
   archiveVersion(dir, slug, previous, next.ged);
-  saveFile(gedPath, next.ged);
-  saveFile(sidePath, JSON.stringify(next.sidecar, null, 2));
+  const revision = Number(previous.revision || 0) + 1;
+  const files = savePair(dir, slug, revision, next);
   const state = {
     ...previous,
     format: "xray-character-map-bundle",
@@ -436,11 +497,13 @@ app.post("/api/live/edit", (req, res) => {
     series_name: body.series_name || previous.series_name || slug,
     ged: gedName,
     sidecar: sideName,
-    revision: Number(previous.revision || 0) + 1,
+    files,
+    revision,
     updated_at: new Date().toISOString(),
     pending_edits: queued.length,
   };
   saveState(dir, state);
+  dropOldPairs(dir, slug, files);
   res.json({ ok: true, state });
 });
 
@@ -531,13 +594,14 @@ app.post("/api/live/history/restore", (req, res) => {
   if (!archiveVersion(dir, slug, previous, next.ged, { always: true })) {
     return res.status(500).json({ error: "current_version_not_saved" });
   }
-  saveFile(path.join(dir, `${slug}.ged`), next.ged);
-  saveFile(path.join(dir, `${slug}.xray.json`), JSON.stringify(next.sidecar, null, 2));
+  const revision = Number(previous.revision || 0) + 1;
+  const files = savePair(dir, slug, revision, next);
   const now = new Date().toISOString();
   const savedAt = saved.snapshot_at || saved.updated_at || null;
   const state = {
     ...previous,
-    revision: Number(previous.revision || 0) + 1,
+    files,
+    revision,
     updated_at: now,
     snapshot_at: savedAt || now,
     snapshot_book: Number(saved.snapshot_book ?? saved.book_index ?? 0),
@@ -547,6 +611,7 @@ app.post("/api/live/history/restore", (req, res) => {
     restored: { id, saved_at: savedAt, at: now },
   };
   saveState(dir, state);
+  dropOldPairs(dir, slug, files);
   res.json({ ok: true, state: withTablet(state) });
 });
 
@@ -578,20 +643,10 @@ app.get("/api/live/sync/updated", (req, res) => {
       edits: pendingEdits(dir, slug),
     });
   }
-  const gedPath = path.join(dir, state.ged || `${slug}.ged`);
-  const sidePath = path.join(dir, state.sidecar || `${slug}.xray.json`);
-  if (!fs.existsSync(gedPath)) return res.status(404).json({ error: "no_ged" });
-  const gedText = fs.readFileSync(gedPath, "utf8");
-  const sideText = fs.existsSync(sidePath) ? fs.readFileSync(sidePath, "utf8") : "";
-  const contentHash = crypto.createHash("sha256").update(gedText + sideText).digest("hex");
-  res.json({
-    ok: true,
-    series_slug: slug,
-    ged: gedText,
-    sidecar: sideText ? JSON.parse(sideText) : null,
-    revision: Number(state.revision || 0),
-    content_hash: contentHash,
-  });
+  const { ged, sidecar } = readPair(dir, slug, state);
+  if (ged === null) return res.status(404).json({ error: "no_ged" });
+  const contentHash = crypto.createHash("sha256").update(ged + JSON.stringify(sidecar)).digest("hex");
+  res.json({ ok: true, series_slug: slug, ged, sidecar, revision: Number(state.revision || 0), content_hash: contentHash });
 });
 
 app.get("/api/live/state", (req, res) => {
@@ -602,21 +657,16 @@ app.get("/api/live/state", (req, res) => {
   res.json({ state: withTablet(fresh) });
 });
 
-app.get("/api/live/file", (req, res) => {
+/** The family tree and the sheets of one revision, together: two requests could straddle an update. */
+app.get("/api/live/bundle", (req, res) => {
   if (!requireToken(req, res)) return;
-  const slug = safeSlug(req.query.series || "");
-  const name = path.basename(String(req.query.name || ""));
-  if (!name || (name !== `${slug}.ged` && name !== `${slug}.xray.json`)) {
-    return res.status(400).json({ error: "invalid_name" });
-  }
-  const filePath = path.join(seriesDir(slug), name);
-  if (!fs.existsSync(filePath)) return res.status(404).json({ error: "missing" });
-  const body = fs.readFileSync(filePath);
-  if (name.endsWith(".json")) res.type("application/json");
-  else res.type("text/plain; charset=utf-8");
-  res.setHeader("Content-Length", String(body.length));
+  const slug = safeSlug(req.query.series_slug);
+  const dir = seriesDir(slug);
+  const state = readJson(path.join(dir, "state.json"), null);
+  const { ged, sidecar } = readPair(dir, slug, state);
+  if (!state || ged === null) return res.status(404).json({ error: "missing" });
   res.setHeader("Cache-Control", "no-store");
-  res.send(body);
+  res.json({ revision: Number(state.revision || 0), ged, sidecar });
 });
 
 function getGedFiles(dir, fileList = []) {
