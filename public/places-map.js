@@ -11,6 +11,7 @@
     framedRoute: "",
     markers: new Map(),
     labels: null,
+    stopMotion: null, // ends the animation of the lines
     labelled: [], // what drawLabels() has to name: { place, kind, radius }
   };
 
@@ -301,9 +302,91 @@
     if (Math.abs(dy) > 1) map.panBy([0, dy], { animate: false });
   }
 
+  /** The journeys of the chapter as RouteMotion wants them, with the places and texts found. */
+  function chapterJourneys() {
+    const narrative = window.__chapterNarrative || {};
+    const list = (value) => (Array.isArray(value) ? value : []);
+    const moments = list(narrative.moments).slice().sort((a, b) => +new Date(a.at) - +new Date(b.at));
+    const time = window.__narrativeTime ? +new Date(window.__narrativeTime) : NaN;
+    let current = moments.length ? 0 : -1;
+    moments.forEach((moment, index) => {
+      if (+new Date(moment.at) <= time) current = index;
+    });
+    const events = moments.map((moment) => ({
+      place: resolvePlace(moment.place || moment.location || "")?.name || "",
+      label: moment.label,
+      text: [moment.label, moment.summary].filter((text) => typeof text === "string").join(" "),
+    }));
+    const travels = list(narrative.travels);
+    const named = travels.map((travel) => ({
+      from: resolvePlace(travel.from || travel.from_place || "")?.name || "",
+      to: resolvePlace(travel.to || travel.to_place || "")?.name || "",
+      label: travel.label,
+    }));
+    return RouteMotion.lines(named, events, current).map((line) => ({
+      ...line,
+      moment: line.travel == null ? moments[line.event] : travels[line.travel],
+    }));
+  }
+
+  const LINE = { color: "#9a3412", weight: 3, dashArray: "6 6", interactive: false };
+  const FRAME_MS = 66; // enough for a slow line, and spares the battery and an e-ink screen
+
+  /** Lines of the journeys. Those of the current event draw themselves, from start to end, in a loop. */
+  function drawRoute(map) {
+    const places = new Map(mappedPlaces().map((place) => [place.name, place]));
+    const calm = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const moving = [];
+    chapterJourneys().forEach((line) => {
+      const from = places.get(line.from);
+      const to = places.get(line.to);
+      if (!from || !to) return;
+      const ends = [
+        [Number(from.lat), Number(from.lon)],
+        [Number(to.lat), Number(to.lon)],
+      ];
+      const animated = line.moving && !calm;
+      // Under a moving line, its whole way stays faintly visible
+      L.polyline(ends, { ...LINE, opacity: animated ? 0.25 : 0.8 }).addTo(state.layer);
+      if (animated) {
+        const drawn = L.polyline([ends[0], ends[0]], { ...LINE, weight: 4, opacity: 0.95 }).addTo(state.layer);
+        moving.push({ drawn, start: map.project(ends[0], 0), end: map.project(ends[1], 0), from: ends[0] });
+      }
+      const hit = L.polyline(ends, { color: LINE.color, weight: 16, opacity: 0 });
+      hit.bindPopup(travelPopupHtml(from, to, line.moment));
+      hit.addTo(state.layer);
+    });
+    if (!moving.length) return;
+    let frame = 0;
+    let began = null;
+    let painted = -Infinity;
+    let shown = -1;
+    const step = (now) => {
+      frame = requestAnimationFrame(step);
+      if (began === null) began = now;
+      if (now - painted < FRAME_MS) return;
+      painted = now;
+      const part = RouteMotion.progress(now - began);
+      if (part === shown) return; // the pause at the end
+      shown = part;
+      moving.forEach(({ drawn, start, end, from }) => {
+        const tip = L.point(start.x + (end.x - start.x) * part, start.y + (end.y - start.y) * part);
+        drawn.setLatLngs([from, map.unproject(tip, 0)]);
+      });
+    };
+    frame = requestAnimationFrame(step);
+    state.stopMotion = () => cancelAnimationFrame(frame);
+  }
+
+  function stopMotion() {
+    state.stopMotion?.();
+    state.stopMotion = null;
+  }
+
   function render() {
     const map = ensureMap();
     if (!map || !state.layer) return;
+    stopMotion();
     state.layer.clearLayers();
     const places = shownPlaces();
     const route = chapterRoute();
@@ -368,30 +451,7 @@
       bounds.push([lat, lon]);
     });
 
-    const stops = chapterStops();
-    for (let i = 1; i < stops.length; i++) {
-      const from = stops[i - 1];
-      const to = stops[i];
-      const latlngs = [
-        [Number(from.place.lat), Number(from.place.lon)],
-        [Number(to.place.lat), Number(to.place.lon)],
-      ];
-      const moment = to.moment || from.moment;
-      L.polyline(latlngs, {
-        color: "#9a3412",
-        weight: 3,
-        opacity: 0.8,
-        dashArray: "6 6",
-        interactive: false,
-      }).addTo(state.layer);
-      const hit = L.polyline(latlngs, {
-        color: "#9a3412",
-        weight: 16,
-        opacity: 0,
-      });
-      hit.bindPopup(travelPopupHtml(from.place, to.place, moment));
-      hit.addTo(state.layer);
-    }
+    drawRoute(map);
 
     const status = document.getElementById("placesMapStatus");
     if (status) {
@@ -438,7 +498,7 @@
         });
         const whole = map.getBoundsZoom(around, false, L.point(120, 60 + insets.top + insets.bottom));
         const pins = stops.map((stop) => map.project(stop, 0));
-        zoom = PlaceLabels.zoomToTellApart(pins, { gap: 30, min: Math.min(7, whole), max: Math.min(whole, 12) });
+        zoom = PlaceLabels.zoomToTellApart(pins, { gap: 90, min: Math.min(7, whole), max: Math.min(whole, 12) });
       }
       centerMapOn(map, Number(active.lat), Number(active.lon), zoom);
     } else if (bounds.length) {
@@ -490,6 +550,7 @@
       if (status) status.hidden = true;
       if (svg) svg.style.display = "";
       state.visible = false;
+      stopMotion();
       syncLegend("graph");
     },
     refresh() {

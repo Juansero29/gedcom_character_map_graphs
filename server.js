@@ -305,6 +305,34 @@ function refusal(item) {
   return out;
 }
 
+const listOf = (value) => (Array.isArray(value) ? value : value && typeof value === "object" ? Object.values(value) : []);
+
+/** Names the event the reader is at: the last one that the sheets hold for the chapter. */
+function readingEvent(sidecar, book, chapter) {
+  const volume = listOf(sidecar?.books).find((item) => Number(item?.index) === book);
+  const entry = listOf(volume?.chapters).find((item) => Number(item?.chapter_index) === chapter);
+  const moments = listOf(entry?.narrative?.moments);
+  const last = moments[moments.length - 1];
+  return [book, chapter, moments.length, last?.at || "", typeof last?.label === "string" ? last.label : ""].join("|");
+}
+
+const READ_PEOPLE_MAX = 12;
+
+/**
+ * The people named on the pages read since the current event began, the latest last. They only
+ * complete the people of the event: another event or chapter starts again with an empty list.
+ * `named` is missing when the tablet has not searched the text, which changes nothing.
+ */
+function readPeople(previous, sidecar, book, chapter, named) {
+  const event = readingEvent(sidecar, book, chapter);
+  const before = previous.read_people?.event === event ? listOf(previous.read_people.ids) : [];
+  const page = Array.isArray(named)
+    ? named.filter((id) => typeof id === "string" && /^@?[A-Za-z0-9_-]{1,40}@?$/.test(id))
+    : [];
+  const ids = [...new Set([...before.filter((id) => !page.includes(id)), ...page])].slice(-READ_PEOPLE_MAX);
+  return { event, ids };
+}
+
 app.post("/api/live/sync", (req, res) => {
   if (!requireToken(req, res)) return;
   const body = req.body || {};
@@ -356,6 +384,7 @@ app.post("/api/live/sync", (req, res) => {
       revision: Number(previous.revision || 0),
       position_updated_at: new Date().toISOString(),
       updated_at: previous.updated_at || new Date().toISOString(),
+      read_people: readPeople(previous, current.sidecar, bookIndex, chapterIndex, body.page_people),
       snapshot_pending:
         !previous.restored &&
         (Boolean(body.snapshot_pending) ||
@@ -432,6 +461,13 @@ app.post("/api/live/sync", (req, res) => {
     snapshot_chapter: Number((restored ? previous.snapshot_chapter : body.chapter_index) ?? 0),
     restored,
     show_place: previous.show_place || null,
+    read_people: readPeople(
+      previous,
+      unchanged ? current.sidecar : next.sidecar,
+      Number(body.book_index || 0),
+      Number(body.chapter_index ?? 0),
+      body.page_people
+    ),
     tablet_seen_at: seenAt,
     sync_requested_at: null,
     snapshot_pending: false,

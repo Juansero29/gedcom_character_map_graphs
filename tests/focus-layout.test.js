@@ -78,3 +78,45 @@ test("parents of different ages are side by side", () => {
   assert.equal(at.get("father") + at.get("mother"), 2000);
   assert.ok(at.get("mother") - at.get("father") > 100);
 });
+
+const pinned = (width) => ({ left: -12, right: width, top: -14, bottom: 26 });
+const someone = (id, ...texts) => ({ id, box: pinned(110), labels: texts.map(([width, side], i) => ({ id: `${id}${i}`, width, height: 20, side })) });
+const view = { width: 610, height: 760 };
+const reachOf = (ring, id) => Math.hypot(ring.spots.get(id).x, ring.spots.get(id).y);
+
+test("one link with long texts does not push the others away", () => {
+  const people = [someone("a", [130, "near"], [150, "far"]), someone("b", [90, "any"]), someone("c"), someone("d")];
+  const ring = F.around({ box: pinned(110) }, people, view);
+  assert.ok(ring.scale > 1.4, `scale ${ring.scale}`);
+  ["a", "b", "c", "d"].forEach((id) => assert.ok(reachOf(ring, id) < 200, `${id} ${reachOf(ring, id)}`));
+});
+
+test("around somebody, no name and no text covers another", () => {
+  for (const count of [1, 2, 3, 5, 8, 12]) {
+    const people = Array.from({ length: count }, (_, i) => someone(`p${i}`, ...(i % 3 ? [[80 + i * 9, "any"]] : [[120, "near"], [90, "far"]])));
+    const ring = F.around({ box: pinned(110) }, people, view);
+    const boxes = [pinned(110)];
+    people.forEach((person) => {
+      const { x, y } = ring.spots.get(person.id);
+      const put = (box, dx, dy) => ({ left: box.left + dx, right: box.right + dx, top: box.top + dy, bottom: box.bottom + dy });
+      boxes.push(put(person.box, x, y));
+      person.labels.forEach((text) => {
+        const part = ring.along.get(text.id);
+        boxes.push(put({ left: -text.width / 2, right: text.width / 2, top: -10, bottom: 10 }, x * part, y * part));
+      });
+    });
+    boxes.forEach((a, i) =>
+      boxes.slice(i + 1).forEach((b) => assert.ok(!(a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom), `${count} people`))
+    );
+  }
+});
+
+test("two people linked to each other stand side by side, not across the middle", () => {
+  const people = ["a", "b", "c", "d"].map((id) => someone(id));
+  for (const pair of [["a", "b"], ["a", "c"], ["b", "d"]]) {
+    const ring = F.around({ box: pinned(110) }, people, view, { pairs: [pair] });
+    const [one, two] = pair.map((id) => ring.spots.get(id));
+    const cosine = (one.x * two.x + one.y * two.y) / (Math.hypot(one.x, one.y) * Math.hypot(two.x, two.y));
+    assert.ok(cosine > -0.5, pair.join());
+  }
+});

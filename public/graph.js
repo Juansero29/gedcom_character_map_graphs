@@ -607,9 +607,21 @@ function isNarrativeFriseOpen() {
 /** The event for which the reader asked to see everybody. */
 let pausedEventKey = "";
 
+const eventKeyOf = (moment) => (moment ? [moment.at, localizeNarrativeField(moment.label)].join("|") : "no event");
+
 function currentEventKey() {
-  const moment = momentAtTime(currentNarrative, currentNarrativeTime);
-  return moment ? [moment.at, localizeNarrativeField(moment.label)].join("|") : "";
+  return eventKeyOf(momentAtTime(currentNarrative, currentNarrativeTime));
+}
+
+/**
+ * Who is on stage: the people of the event first, then those that the pages read since it began
+ * have named (`readPeople`). An earlier event chosen in the timeline shows only its own.
+ */
+function stageCast() {
+  const cast = narrativeCastIds(momentAtTime(currentNarrative, currentNarrativeTime));
+  const read = currentNarrative?.readPeople;
+  if (read && read.event === currentEventKey()) read.ids.forEach((id) => cast.add(id));
+  return cast;
 }
 
 const isEventPaused = () => Boolean(pausedEventKey) && pausedEventKey === currentEventKey();
@@ -685,8 +697,7 @@ function syncNarrativeCastFromTime({ force = false } = {}) {
     else activeNarrativeCast = null;
     return;
   }
-  const moment = momentAtTime(currentNarrative, currentNarrativeTime);
-  const cast = narrativeCastIds(moment);
+  const cast = stageCast();
   if (!force && (isSelectionPinned() || activeHover)) {
     activeNarrativeCast = cast.size ? cast : null;
     return;
@@ -749,9 +760,19 @@ function frameNarrativeCast() {
       links.get(sourceId).add(targetId);
       links.get(targetId).add(sourceId);
     });
-    const hub = cast.reduce((best, n) => (links.get(n.id).size > links.get(best.id).size ? n : best));
+    // Somebody of the event stays in the middle, and people named later come last, so that a new
+    // name disturbs the others as little as possible
+    const ofEvent = narrativeCastIds(momentAtTime(currentNarrative, currentNarrativeTime));
+    const main = cast.filter((n) => ofEvent.has(n.id));
+    const hub = (main.length ? main : cast).reduce((best, n) => (links.get(n.id).size > links.get(best.id).size ? n : best));
     const linked = (n) => links.get(hub.id).has(n.id);
-    const around = cast.filter((n) => n !== hub).sort((a, b) => linked(b) - linked(a));
+    const order = [...activeNarrativeCast];
+    const around = cast
+      .filter((n) => n !== hub)
+      .sort(
+        (a, b) =>
+          ofEvent.has(b.id) - ofEvent.has(a.id) || linked(b) - linked(a) || order.indexOf(a.id) - order.indexOf(b.id)
+      );
     const center = { x: homeX(hub), y: homeY(hub) };
     const spots = new Map([[hub.id, center]]);
     d3.selection().interrupt("focus-fan");
@@ -759,9 +780,21 @@ function frameNarrativeCast() {
     clearFocusLabelPlaces();
     if (around.length) {
       assignFocusAssoLanes(focusDirectNeighborIds(hub.id).assoLinks, around);
-      const ring = solveFocusRing(hub, center, around);
-      ring.spots.forEach((spot, id) => spots.set(id, spot));
-      ring.places.forEach(({ datum, place }) => (datum._focusLabelPlace = place));
+      const texts = focusRelationLabels(hub.id);
+      const ring = FocusLayout.around(
+        { box: focusNameBox(hub, 0, 0) },
+        around.map((n) => ({
+          id: n.id,
+          box: focusNameBox(n, 0, 0),
+          labels: texts.filter((text) => text.otherId === n.id).map((text) => ({ id: text, ...text.size, side: text.side })),
+        })),
+        { width: frame.box.width - 48, height: frame.bottom - frame.top - 24 },
+        { pairs: around.flatMap((n, i) => around.slice(i + 1).filter((m) => links.get(n.id).has(m.id)).map((m) => [n.id, m.id])) }
+      );
+      ring.spots.forEach((spot, id) => spots.set(id, { x: center.x + spot.x, y: center.y + spot.y }));
+      ring.along.forEach((along, text) => {
+        text.datum._focusLabelPlace = { along: text.fromSource ? along : 1 - along, dx: 0, dy: 0, scale: 1 };
+      });
     }
     focusFanEgoId = hub.id; // its links are straight, as around a selected person
     focusFanProgress = 0;
@@ -2237,9 +2270,20 @@ function focusNameBox(node, x, y) {
 }
 
 /** Relation labels drawn on the edges of `egoId`, with their size and preferred spots. */
+/** Size of the text of a link: measured here when it was hidden at the last placement. */
+function linkTextSize(label, node) {
+  try {
+    const box = d3.select(node).select("text.chapter-link-label-text").node()?.getBBox();
+    if (box?.width > 0) return { width: box.width + 10, height: box.height + 6 };
+  } catch (_) {
+    /* getBBox can fail before the graph is painted */
+  }
+  return label._chapterLabelSize || { width: 72, height: 20 };
+}
+
 function focusRelationLabels(egoId) {
   const out = [];
-  d3.selectAll("g.chapter-link-label").each((d) => {
+  d3.selectAll("g.chapter-link-label").each(function (d) {
     const { sourceId, targetId } = linkEnds(d);
     if (sourceId !== egoId && targetId !== egoId) return;
     const fromSource = sourceId === egoId;
@@ -2250,7 +2294,8 @@ function focusRelationLabels(egoId) {
       datum: d,
       otherId: fromSource ? targetId : sourceId,
       fromSource,
-      size: d._chapterLabelSize || { width: 72, height: 20 },
+      side: fromEgo == null ? "any" : fromEgo < 0.5 ? "near" : "far",
+      size: linkTextSize(d, this),
       spots:
         fromEgo == null
           ? [0.58, 0.66, 0.5, 0.74, 0.42, 0.34]
@@ -9846,6 +9891,8 @@ function sidecarChapterEntries(sidecar) {
         narrative: ch.narrative || null,
         // Everybody the chapter's text names, as the tablet found them; absent from older files
         named: sidecarList(ch.named),
+        // The same for places, by name
+        namedPlaces: sidecarList(ch.named_places),
       });
     });
   });
@@ -10018,6 +10065,10 @@ function narrativeScopeTexts(narrative) {
   sidecarList(narrative.moments).forEach((moment) => {
     texts.push(moment?.place, moment?.location, moment?.label, moment?.summary);
   });
+  // A place can be only where a journey starts or ends
+  sidecarList(narrative.travels).forEach((travel) => {
+    texts.push(travel?.from, travel?.from_place, travel?.to, travel?.to_place, travel?.label, travel?.summary);
+  });
   return texts.filter(Boolean);
 }
 
@@ -10121,6 +10172,10 @@ function placesForReadingScope(sidecar, bookIndex, chapterIndex, scope) {
   sidecarChapterEntries(sidecar)
     .filter((entry) => chapterEntryInReadingScope(entry, book, chapter, mode))
     .forEach((entry) => {
+      const named = new Set(entry.namedPlaces.map(foldPlaceName));
+      places.forEach((place) => {
+        if (named.has(foldPlaceName(place.name))) mentioned.add(place.name);
+      });
       let hay = foldPlaceName(narrativeScopeTexts(entry.narrative).join(" \n "));
       personNeedles
         .slice()
@@ -10253,6 +10308,11 @@ document.addEventListener("DOMContentLoaded", function () {
         lastHorizonChapter,
         scope
       );
+      // The chapter's list never guesses, so it can lack somebody whom a page names
+      const live = window.__liveState;
+      if (Number(live?.book_index || 0) === lastHorizonBook && Number(live?.chapter_index || 0) === lastHorizonChapter) {
+        readPeopleIds(live).forEach((id) => ctx.personIds.add(id));
+      }
       visible = importedFullNodes.filter((node) =>
         nodeVisibleForReadingScope(node, ctx)
       );
@@ -10535,19 +10595,38 @@ document.addEventListener("DOMContentLoaded", function () {
   }
 
   let lastLiveMomentKey = "";
+  /** The people that the pages read since the current event began have named. */
+  function readPeopleIds(state) {
+    return sidecarList(state?.read_people?.ids).map(normalizeNarrativeCharacterId);
+  }
+
   function applyLiveReadingPosition(state) {
     if (!state || !isViewingLiveChapter(state) || !currentNarrative) return;
     const chapter = `${state.book_index || 0}:${state.chapter_index || 0}`;
     const idx = momentIndexForReadingPage(currentNarrative, state);
-    if (idx < 0) return;
+    const ids = readPeopleIds(state);
+    // A chapter can name people before its first event
+    if (idx < 0 && !ids.length) return;
+    const before = currentNarrative.readPeople?.ids.join() || "";
+    const drawn = new Set((window.allNodes || []).map((n) => n.id));
+    if (ids.join() !== before && (importedFullNodes || []).some((n) => ids.includes(n.id) && !drawn.has(n.id))) {
+      applyChapterHorizon(Number(state.book_index || 0), Number(state.chapter_index || 0));
+    }
+    currentNarrative.readPeople = { event: eventKeyOf(sortedNarrativeMoments(currentNarrative)[idx]), ids };
     const key = `${chapter}:${idx}`;
     currentNarrative.followKey = key;
-    if (key === lastLiveMomentKey) return;
+    if (key !== lastLiveMomentKey && idx >= 0) {
+      lastLiveMomentKey = key;
+      goToNarrativeMoment(idx, {
+        clearFocus: false,
+        forceCast: !isSelectionPinned(),
+      });
+      return;
+    }
     lastLiveMomentKey = key;
-    goToNarrativeMoment(idx, {
-      clearFocus: false,
-      forceCast: !isSelectionPinned(),
-    });
+    if (ids.join() === before || currentEventKey() !== currentNarrative.readPeople.event) return;
+    syncNarrativeCastFromTime({ force: !isSelectionPinned() });
+    requestAnimationFrame(frameNarrativeCast);
   }
 
   function setLiveCompanionBanner(state) {
