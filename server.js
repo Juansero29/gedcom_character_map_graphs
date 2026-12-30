@@ -167,6 +167,20 @@ function noteTablet(slug) {
 
 const HISTORY_SIZE = 10;
 const HISTORY_INTERVAL_MS = 60 * 60 * 1000;
+const HISTORY_NAME = /^\d{8}T\d{6}Z-r\d+$/;
+
+/** Names of the kept versions, oldest first. */
+function historyNames(dir) {
+  try {
+    const revision = (name) => Number(name.split("-r")[1]);
+    return fs
+      .readdirSync(path.join(dir, "history"))
+      .filter((name) => HISTORY_NAME.test(name))
+      .sort((a, b) => a.slice(0, 16).localeCompare(b.slice(0, 16)) || revision(a) - revision(b));
+  } catch (_) {
+    return [];
+  }
+}
 
 function countPeople(ged) {
   return (String(ged || "").match(/^\s*0\s+@[^@]+@\s+INDI\b/gm) || []).length;
@@ -176,21 +190,20 @@ function countPeople(ged) {
  * Keep the files about to be replaced, in history/<time>-r<revision>/. Reading changes them
  * every few minutes, so one an hour is enough; when many people disappear at once, the
  * fuller version is always kept.
+ * @returns {boolean} false when the version should have been kept and could not be
  */
-function archiveVersion(dir, slug, state, nextGed) {
+function archiveVersion(dir, slug, state, nextGed, { always = false } = {}) {
   try {
     const gedPath = path.join(dir, `${slug}.ged`);
-    if (!fs.existsSync(gedPath)) return;
+    if (!fs.existsSync(gedPath)) return true;
     const people = countPeople(fs.readFileSync(gedPath, "utf8"));
-    if (!people) return;
+    if (!people) return true;
     const history = path.join(dir, "history");
     fs.mkdirSync(history, { recursive: true });
-    const kept = () =>
-      fs.readdirSync(history).filter((name) => /^\d{8}T\d{6}Z-r\d+$/.test(name)).sort();
-    const newest = kept().pop();
+    const newest = historyNames(dir).pop();
     const recent =
       newest && Date.now() - fs.statSync(path.join(history, newest)).mtimeMs < HISTORY_INTERVAL_MS;
-    if (recent && countPeople(nextGed) >= people * 0.9) return;
+    if (!always && recent && countPeople(nextGed) >= people * 0.9) return true;
 
     const stamp = new Date().toISOString().replace(/[-:]|\.\d+/g, "");
     const target = path.join(history, `${stamp}-r${Number(state.revision || 0)}`);
@@ -202,12 +215,14 @@ function archiveVersion(dir, slug, state, nextGed) {
       if (fs.existsSync(from)) fs.copyFileSync(from, path.join(temporary, name));
     });
     fs.renameSync(temporary, target);
-    kept().slice(0, -HISTORY_SIZE).forEach((name) => {
+    historyNames(dir).slice(0, -HISTORY_SIZE).forEach((name) => {
       fs.rmSync(path.join(history, name), { recursive: true, force: true });
     });
+    return true;
   } catch (error) {
     // Losing one copy must not stop the tablet from syncing
     console.error("Could not keep the previous version:", error.message);
+    return false;
   }
 }
 
@@ -270,9 +285,10 @@ app.post("/api/live/sync", (req, res) => {
       position_updated_at: new Date().toISOString(),
       updated_at: previous.updated_at || new Date().toISOString(),
       snapshot_pending:
-        Boolean(body.snapshot_pending) ||
-        bookIndex !== Number(held.book || 0) ||
-        chapterIndex !== Number(held.chapter ?? 0),
+        !previous.restored &&
+        (Boolean(body.snapshot_pending) ||
+          bookIndex !== Number(held.book || 0) ||
+          chapterIndex !== Number(held.chapter ?? 0)),
     };
     saveState(dir, state);
     return res.json({ ok: true, mode: "position", state });
@@ -293,9 +309,12 @@ app.post("/api/live/sync", (req, res) => {
   const applied = Number(body.applied_edits || 0);
   const pending = queued.filter((edit) => Number(edit.id) > applied);
   const next = withEdits(body.ged, body.sidecar || {}, pending);
+  // The reader put an earlier version back: the tablet's data waits until they resume
+  const restored = previous.restored || null;
   const unchanged =
-    previousGed === next.ged &&
-    sidecarFingerprint(readJson(sidePath, null)) === sidecarFingerprint(next.sidecar);
+    Boolean(restored) ||
+    (previousGed === next.ged &&
+      sidecarFingerprint(readJson(sidePath, null)) === sidecarFingerprint(next.sidecar));
   const failed = new Map(
     (Array.isArray(body.failed_edits) ? body.failed_edits : []).map((item) => [Number(item.id), item.reason])
   );
@@ -339,17 +358,15 @@ app.post("/api/live/sync", (req, res) => {
       : new Date().toISOString(),
     position_updated_at: new Date().toISOString(),
     // What the files hold, and when the tablet last confirmed it, changed or not.
-    snapshot_at: seenAt,
-    snapshot_book: Number(body.book_index || 0),
-    snapshot_chapter: Number(body.chapter_index ?? 0),
+    snapshot_at: restored ? previous.snapshot_at : seenAt,
+    snapshot_book: Number((restored ? previous.snapshot_book : body.book_index) || 0),
+    snapshot_chapter: Number((restored ? previous.snapshot_chapter : body.chapter_index) ?? 0),
+    restored,
     tablet_seen_at: seenAt,
     sync_requested_at: null,
     snapshot_pending: false,
     pending_edits: pending.length,
     rejected_edits: Math.min(rejected.length, 50),
-    has_unsynced_edits: pending.length > 0,
-    version: Number(previous.version || 0),
-    version_synced: Number(previous.version_synced || 0),
   };
   saveState(dir, state);
   res.json({ ok: true, mode: "snapshot", state });
@@ -388,27 +405,22 @@ app.post("/api/live/edit", (req, res) => {
   const gedPath = path.join(dir, gedName);
   const sidePath = path.join(dir, sideName);
   if (!fs.existsSync(gedPath)) return res.status(400).json({ error: "nothing_to_edit" });
+  if (!Array.isArray(body.edits) || !body.edits.length) {
+    return res.status(400).json({ error: "nothing_to_edit" });
+  }
   const queued = pendingEdits(dir, slug);
-  if (Array.isArray(body.edits)) {
-    if (!body.edits.length) return res.status(400).json({ error: "nothing_to_edit" });
-    const next = withEdits(fs.readFileSync(gedPath, "utf8"), readJson(sidePath, {}), body.edits);
-    if (!next.complete) return res.status(409).json({ error: "missing_person" });
-    // Clock-based, so ids keep growing even if this file is ever lost
-    let id = Math.max(Date.now(), ...queued.map((edit) => Number(edit.id) + 1));
-    body.edits.forEach((edit) => queued.push({ ...edit, id: id++ }));
-    saveFile(editsPath(dir, slug), JSON.stringify(queued, null, 2));
-    body.ged = next.ged;
-    body.sidecar = next.sidecar;
-  }
-  if (!body.ged || typeof body.ged !== "string") {
-    return res.status(400).json({ error: "missing_ged" });
-  }
-  const previous = readJson(path.join(dir, "state.json"), { revision: 0, version: 0, version_synced: 0 });
-  const nextSide = JSON.stringify(body.sidecar || {}, null, 2);
-  archiveVersion(dir, slug, previous, body.ged);
-  saveFile(gedPath, body.ged);
-  saveFile(sidePath, nextSide);
-  const newVersion = Number(previous.version || 0) + 1;
+  const next = withEdits(fs.readFileSync(gedPath, "utf8"), readJson(sidePath, {}), body.edits);
+  if (!next.complete) return res.status(409).json({ error: "missing_person" });
+  // Clock-based, so ids keep growing even if this file is ever lost
+  let id = Math.max(Date.now(), ...queued.map((edit) => Number(edit.id) + 1));
+  body.edits.forEach((edit) => queued.push({ ...edit, id: id++ }));
+  saveFile(editsPath(dir, slug), JSON.stringify(queued, null, 2));
+
+  const { version, version_synced, version_source, version_at, has_unsynced_edits, ...previous } =
+    readJson(path.join(dir, "state.json"), { revision: 0 }); // counters of older versions are dropped
+  archiveVersion(dir, slug, previous, next.ged);
+  saveFile(gedPath, next.ged);
+  saveFile(sidePath, JSON.stringify(next.sidecar, null, 2));
   const state = {
     ...previous,
     format: "xray-character-map-bundle",
@@ -417,12 +429,7 @@ app.post("/api/live/edit", (req, res) => {
     ged: gedName,
     sidecar: sideName,
     revision: Number(previous.revision || 0) + 1,
-    version: newVersion,
-    version_source: "companion",
-    version_at: new Date().toISOString(),
-    version_synced: previous.version_synced || 0,
     updated_at: new Date().toISOString(),
-    has_unsynced_edits: true,
     pending_edits: queued.length,
   };
   saveState(dir, state);
@@ -463,19 +470,84 @@ app.post("/api/live/edits/dismiss", (req, res) => {
   res.json({ ok: true });
 });
 
-app.get("/api/live/edit/status", (req, res) => {
+/** The versions a series can go back to, newest first. */
+app.get("/api/live/history", (req, res) => {
   if (!requireToken(req, res)) return;
-  const slug = safeSlug(req.query.series_slug || req.query.series_name || "series");
+  const slug = safeSlug(req.query.series_slug);
   const dir = seriesDir(slug);
-  const state = readJson(path.join(dir, "state.json"), null);
-  if (!state) return res.json({ has_unsynced_edits: false, version: 0, version_synced: 0 });
-  res.json({
-    has_unsynced_edits: Boolean(state.has_unsynced_edits),
-    version: Number(state.version || 0),
-    version_synced: Number(state.version_synced || 0),
-    version_source: state.version_source || null,
-    version_at: state.version_at || null,
+  const versions = historyNames(dir).reverse().map((id) => {
+    const folder = path.join(dir, "history", id);
+    const state = readJson(path.join(folder, "state.json"), {});
+    let people = 0;
+    try {
+      people = countPeople(fs.readFileSync(path.join(folder, `${slug}.ged`), "utf8"));
+    } catch (_) {
+      // Listed with nobody in it, which the restore refuses
+    }
+    return {
+      id,
+      saved_at: state.snapshot_at || state.updated_at || null,
+      book_index: Number(state.snapshot_book ?? state.book_index ?? 0),
+      chapter_index: Number(state.snapshot_chapter ?? state.chapter_index ?? 0),
+      people,
+    };
   });
+  res.json({ versions });
+});
+
+/**
+ * Put an earlier version back. The tablet would replace it at its next snapshot, so its data
+ * is set aside until the reader resumes. Edits it has not confirmed are kept.
+ */
+app.post("/api/live/history/restore", (req, res) => {
+  if (!requireToken(req, res)) return;
+  const slug = safeSlug((req.body || {}).series_slug);
+  const dir = seriesDir(slug);
+  const id = String((req.body || {}).id || "");
+  const previous = readJson(path.join(dir, "state.json"), null);
+  if (!previous || !historyNames(dir).includes(id)) return res.status(404).json({ error: "no_version" });
+  const folder = path.join(dir, "history", id);
+  let ged = "";
+  try {
+    ged = fs.readFileSync(path.join(folder, `${slug}.ged`), "utf8");
+  } catch (_) {
+    // Refused below
+  }
+  if (!countPeople(ged)) return res.status(422).json({ error: "empty_version" });
+  const saved = readJson(path.join(folder, "state.json"), {});
+  const next = withEdits(ged, readJson(path.join(folder, `${slug}.xray.json`), {}), pendingEdits(dir, slug));
+  if (!archiveVersion(dir, slug, previous, next.ged, { always: true })) {
+    return res.status(500).json({ error: "current_version_not_saved" });
+  }
+  saveFile(path.join(dir, `${slug}.ged`), next.ged);
+  saveFile(path.join(dir, `${slug}.xray.json`), JSON.stringify(next.sidecar, null, 2));
+  const now = new Date().toISOString();
+  const savedAt = saved.snapshot_at || saved.updated_at || null;
+  const state = {
+    ...previous,
+    revision: Number(previous.revision || 0) + 1,
+    updated_at: now,
+    snapshot_at: savedAt || now,
+    snapshot_book: Number(saved.snapshot_book ?? saved.book_index ?? 0),
+    snapshot_chapter: Number(saved.snapshot_chapter ?? saved.chapter_index ?? 0),
+    snapshot_pending: false,
+    sync_requested_at: null,
+    restored: { id, saved_at: savedAt, at: now },
+  };
+  saveState(dir, state);
+  res.json({ ok: true, state: withTablet(state) });
+});
+
+/** Follow the tablet again, and ask it for everything it has. */
+app.post("/api/live/history/resume", (req, res) => {
+  if (!requireToken(req, res)) return;
+  const dir = seriesDir(safeSlug((req.body || {}).series_slug));
+  const state = readJson(path.join(dir, "state.json"), null);
+  if (!state) return res.status(404).json({ error: "no_state" });
+  state.restored = null;
+  state.sync_requested_at = new Date().toISOString();
+  saveState(dir, state);
+  res.json({ ok: true, state: withTablet(state) });
 });
 
 app.get("/api/live/sync/updated", (req, res) => {
@@ -505,11 +577,8 @@ app.get("/api/live/sync/updated", (req, res) => {
     series_slug: slug,
     ged: gedText,
     sidecar: sideText ? JSON.parse(sideText) : null,
-    version: Number(state.version || 0),
     revision: Number(state.revision || 0),
     content_hash: contentHash,
-    version_source: state.version_source || null,
-    version_at: state.version_at || null,
   });
 });
 
@@ -519,42 +588,6 @@ app.get("/api/live/state", (req, res) => {
   if (!latest) return res.json({ state: null });
   const fresh = readJson(path.join(seriesDir(latest.series_slug), "state.json"), latest);
   res.json({ state: withTablet(fresh) });
-});
-
-app.get("/api/live/sync/updated", (req, res) => {
-  if (!requireToken(req, res)) return;
-  const slug = safeSlug(req.query.series_slug || req.query.series || "");
-  const dir = seriesDir(slug);
-  const state = readJson(path.join(dir, "state.json"), null);
-  if (!state) return res.status(404).json({ error: "not_found" });
-  const gedPath = path.join(dir, state.ged || `${slug}.ged`);
-  const sidePath = path.join(dir, state.sidecar || `${slug}.xray.json`);
-  if (!fs.existsSync(gedPath)) return res.status(404).json({ error: "missing_ged" });
-  const ged = fs.readFileSync(gedPath, "utf8");
-  let sidecar = null;
-  let sidecarRaw = null;
-  if (fs.existsSync(sidePath)) {
-    sidecarRaw = fs.readFileSync(sidePath);
-    try {
-      sidecar = JSON.parse(sidecarRaw.toString("utf8"));
-    } catch (_) {
-      sidecar = null;
-    }
-  }
-  const hash = require("crypto").createHash("sha256");
-  hash.update(ged, "utf8");
-  if (sidecarRaw) hash.update(sidecarRaw);
-  res.json({
-    ok: true,
-    series_slug: slug,
-    ged,
-    sidecar,
-    version: Number(state.revision || 0),
-    revision: Number(state.revision || 0),
-    content_hash: `sha256:${hash.digest("hex")}`,
-    version_source: state.version_source || "companion",
-    version_at: state.updated_at || new Date().toISOString(),
-  });
 });
 
 app.get("/api/live/file", (req, res) => {
@@ -686,47 +719,6 @@ async function readTabletFile(device, filePath) {
   );
   return stdout;
 }
-
-app.post("/api/live/push-to-device", async (req, res) => {
-  if (!requireToken(req, res)) return;
-  const body = req.body || {};
-  const slug = safeSlug(body.series_slug || body.series_name || "series");
-  const dir = seriesDir(slug);
-  const state = readJson(path.join(dir, "state.json"), null);
-  if (!state) return res.status(404).json({ error: "no_state" });
-  const gedPath = path.join(dir, state.ged || `${slug}.ged`);
-  const sidePath = path.join(dir, state.sidecar || `${slug}.xray.json`);
-  if (!fs.existsSync(gedPath)) return res.status(404).json({ error: "no_ged" });
-
-  const device = await pickDevice();
-  if (!device) return res.status(404).json({ error: "no_device" });
-
-  const tabletFiles = await findTabletFiles(device);
-  if (!tabletFiles.length) return res.status(404).json({ error: "no_tablet_files" });
-
-  // Push to the first matching tablet file
-  const targetGed = tabletFiles[0];
-  const targetSide = sidecarPathForGed(targetGed);
-  const gedBuf = fs.readFileSync(gedPath);
-  const sideBuf = fs.existsSync(sidePath) ? fs.readFileSync(sidePath) : Buffer.from("{}");
-
-  // Write via adb push (temp file approach)
-  const tmpGed = path.join(DATA_DIR, "live", `push_${Date.now()}.ged`);
-  const tmpSide = path.join(DATA_DIR, "live", `push_${Date.now()}.xray.json`);
-  fs.writeFileSync(tmpGed, gedBuf);
-  fs.writeFileSync(tmpSide, sideBuf);
-
-  try {
-    await execFileAsync("adb", ["-s", device.serial, "push", tmpGed, targetGed], { timeout: 30000 });
-    await execFileAsync("adb", ["-s", device.serial, "push", tmpSide, targetSide], { timeout: 30000 });
-    res.json({ ok: true, device: device.serial, target: targetGed });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  } finally {
-    try { fs.unlinkSync(tmpGed); } catch (_) {}
-    try { fs.unlinkSync(tmpSide); } catch (_) {}
-  }
-});
 
 app.get("/ged", (req, res) => {
   try {

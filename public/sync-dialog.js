@@ -1,7 +1,8 @@
 /**
  * The Sync button. The server cannot call the tablet: it leaves a request that the plugin
  * finds at its next check (about once a minute), and the plugin answers with a full update.
- * This window follows that exchange step by step.
+ * This window follows that exchange step by step. It also puts back an earlier version of
+ * the series, which sets the tablet's data aside until the reader resumes.
  */
 (function () {
   const POLL_MS = 2000;
@@ -55,6 +56,29 @@
           .join("")}</ul>${extra}</div>`
       : "";
 
+  const isRestored = () => Boolean(run?.restored);
+
+  function restoredHtml() {
+    if (!isRestored()) return "";
+    const when = run.restored.saved_at ? formatLiveSyncTime(run.restored.saved_at) : t("unknown");
+    return `<div class="sync-restored" role="status"><p>${escapeHtml(t("restoredNow", { when }))}</p>
+      <button type="button" class="btn btn-primary" data-sync-resume ${run.busy ? "disabled" : ""}>${escapeHtml(t("resume"))}</button></div>`;
+  }
+
+  function historyHtml() {
+    if (!run.versions?.length) return "";
+    const rows = run.versions.map((version) => {
+      const current = run.restored?.id === version.id;
+      return `<li><div><span>${escapeHtml(version.saved_at ? formatLiveSyncTime(version.saved_at) : t("unknown"))}</span>
+        <small>${escapeHtml(t("versionLine", { book: version.book_index, chapter: version.chapter_index, n: version.people }))}</small></div>
+        ${current
+          ? `<em>${escapeHtml(t("versionShown"))}</em>`
+          : `<button type="button" class="btn btn-ghost" data-sync-restore="${escapeHtml(version.id)}" ${run.busy ? "disabled" : ""}>${escapeHtml(t("restore"))}</button>`}</li>`;
+    }).join("");
+    return `<details class="sync-history" ${run.historyOpen ? "open" : ""}>
+      <summary>${escapeHtml(t("historyTitle", { n: run.versions.length }))}</summary><ul>${rows}</ul></details>`;
+  }
+
   function draw() {
     const root = document.getElementById("syncDialog");
     if (!root || !run) return;
@@ -68,16 +92,18 @@
     }).join("");
     root.innerHTML = `<div class="sync-card" role="dialog" aria-modal="true" aria-labelledby="syncTitle">
       <h2 id="syncTitle">${escapeHtml(t("title"))}</h2>
-      <ol class="sync-steps">${rows}</ol>
+      ${restoredHtml()}
+      ${isRestored() ? "" : `<ol class="sync-steps">${rows}</ol>`}
       ${run.result ? `<p class="sync-result is-${run.outcome}" role="status">${escapeHtml(run.result)}</p>` : ""}
       ${editList(t("pendingTitle"), run.pending)}
       ${editList(
         t("rejectedTitle"),
         run.rejected,
-        `<button type="button" class="btn-ghost" data-sync-dismiss>${escapeHtml(t("dismiss"))}</button>`
+        `<button type="button" class="btn btn-ghost" data-sync-dismiss>${escapeHtml(t("dismiss"))}</button>`
       )}
-      <button type="button" class="btn btn-primary" data-sync-close>${escapeHtml(
-        t(run.result ? "close" : "hide")
+      ${historyHtml()}
+      <button type="button" class="btn ${isRestored() ? "btn-ghost" : "btn-primary"}" data-sync-close>${escapeHtml(
+        t(run.result || run.finished ? "close" : "hide")
       )}</button></div>`;
   }
 
@@ -110,12 +136,64 @@
     }
   }
 
+  async function loadHistory(slug) {
+    try {
+      run.versions = (await call(`/api/live/history?series_slug=${encodeURIComponent(slug)}`)).versions || [];
+    } catch (error) {
+      console.error("Sync: could not read the earlier versions:", error);
+    }
+  }
+
+  async function restore(id) {
+    const version = run.versions.find((item) => item.id === id);
+    const when = version?.saved_at ? formatLiveSyncTime(version.saved_at) : t("unknown");
+    if (!version || !window.confirm(t("confirmRestore", { when }))) return;
+    run.busy = true;
+    draw();
+    try {
+      run.restored = (await call("/api/live/history/restore", { series_slug: run.slug, id })).state.restored;
+      run.outcome = "ok";
+      run.result = t("restoredDone");
+      if (window.graphDocument) await window.graphDocument.reload();
+      await loadHistory(run.slug);
+    } catch (error) {
+      console.error("Restore failed:", error);
+      run.outcome = "error";
+      run.result = t("restoreFailed");
+    }
+    run.busy = false;
+    draw();
+  }
+
+  async function resume() {
+    run.busy = true;
+    draw();
+    try {
+      await call("/api/live/history/resume", { series_slug: run.slug });
+    } catch (error) {
+      console.error("Resume failed:", error);
+      run.busy = false;
+      run.outcome = "error";
+      run.result = t("noServer");
+      return draw();
+    }
+    run = null;
+    window.syncData();
+  }
+
   async function follow() {
     step("server");
     const state = (await call("/api/live/state")).state;
     if (!state) return end("warn", t("neverSent"), "server");
     const slug = state.series_slug;
     run.slug = slug;
+    run.restored = state.restored || null;
+    await loadHistory(slug);
+    if (isRestored()) {
+      await loadEdits(slug);
+      run.finished = true;
+      return draw();
+    }
     run.detail.server = t("serverHas", { book: state.book_index, chapter: state.snapshot_chapter ?? state.chapter_index });
 
     step("ask");
@@ -159,7 +237,14 @@
           run.rejected = [];
           draw();
         }
+        const chosen = event.target.closest("[data-sync-restore]");
+        if (chosen) restore(chosen.dataset.syncRestore);
+        if (event.target.closest("[data-sync-resume]")) resume();
       });
+      // Every step redraws the window: remember that the list was open
+      root.addEventListener("toggle", (event) => {
+        if (run && event.target.matches?.(".sync-history")) run.historyOpen = event.target.open;
+      }, true);
       document.addEventListener("keydown", (event) => {
         if (event.key === "Escape") root.hidden = true;
       });
@@ -170,7 +255,7 @@
 
   window.syncData = async function syncData() {
     open();
-    if (run && !run.result) return draw(); // still going: show it again
+    if (run && !run.result && !run.finished) return draw(); // still going: show it again
     run = { state: {}, detail: {}, pending: [], rejected: [] };
     if (!wantsLiveCompanion()) return end("warn", t("notLive"), "server");
     try {
@@ -188,6 +273,7 @@
   window.syncStatus = function syncStatus() {
     const state = window.__liveState;
     if (!wantsLiveCompanion() || !state) return { colour: "var(--slate)", text: t("dotNone") };
+    if (state.restored) return { colour: "var(--warning, #f59e0b)", text: t("dotRestored") };
     if (state.rejected_edits) return { colour: "var(--danger)", text: t("dotRejected", { n: state.rejected_edits }) };
     if (state.pending_edits) return { colour: "var(--warning, #f59e0b)", text: t("dotPending", { n: state.pending_edits }) };
     if (state.snapshot_pending) {

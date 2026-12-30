@@ -4895,6 +4895,53 @@ body.is-editing-person #graphContainer {
   background: color-mix(in srgb, var(--danger) 10%, transparent);
 }
 
+.sync-restored {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--warning, #f59e0b) 55%, var(--line));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--warning, #f59e0b) 12%, transparent);
+}
+
+.sync-restored p {
+  margin: 0;
+  line-height: 1.45;
+}
+
+.sync-history summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+
+.sync-history ul {
+  display: grid;
+  gap: 8px;
+  max-height: 34vh;
+  margin: 10px 0 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+
+.sync-history li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sync-history li > div {
+  display: grid;
+  min-width: 0;
+}
+
+.sync-history small,
+.sync-history em {
+  color: var(--slate);
+  font-size: 0.8rem;
+}
+
 .sync-edits h3 {
   margin: 0 0 4px;
   font-size: 0.9rem;
