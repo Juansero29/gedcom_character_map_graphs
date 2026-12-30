@@ -1,8 +1,6 @@
 let allNodes = [];
-window.currentSidecar = {};
 let dirty = false;
 window.dirty = dirty;
-let autoSaveTimer = null;
 let allLinks = [];
 // Simple undo/redo stack (max 50 ops)
 const UndoStack = { past: [], future: [], max: 50 };
@@ -10,7 +8,7 @@ function snapshotState() { return { nodes: JSON.parse(JSON.stringify(allNodes)),
 function pushUndo() { UndoStack.past.push(snapshotState()); if (UndoStack.past.length > UndoStack.max) UndoStack.past.shift(); UndoStack.future = []; }
 function undo() { if (!UndoStack.past.length) return; UndoStack.future.push(snapshotState()); const prev = UndoStack.past.pop(); allNodes = prev.nodes; allLinks = prev.links; if (window.allNodes) window.allNodes = allNodes; if (window.allLinks) window.allLinks = allLinks; if (typeof rebuildCurrentGraph === "function") rebuildCurrentGraph(); }
 function redo() { if (!UndoStack.future.length) return; UndoStack.past.push(snapshotState()); const next = UndoStack.future.pop(); allNodes = next.nodes; allLinks = next.links; if (window.allNodes) window.allNodes = allNodes; if (window.allLinks) window.allLinks = allLinks; if (typeof rebuildCurrentGraph === "function") rebuildCurrentGraph(); }
-document.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); if (e.shiftKey) redo(); else undo(); } });
+document.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !e.target.closest?.("input, textarea")) { e.preventDefault(); if (e.shiftKey) redo(); else undo(); } });
 let simulation;
 let lastFocusedNode = null;
 let lastFocusedLink = null;
@@ -1697,7 +1695,11 @@ let exactDegreeEdgeCache = { key: "", edges: new Set(), nodes: new Set() };
 
 function invalidateExactDegreeCache() {
   exactDegreeEdgeCache = { key: "", edges: new Set(), nodes: new Set() };
+  familyBallCache = { key: "", ids: new Set() };
 }
+
+/** Last kinship ball — isLinkInDepth asks for the same one for every link. */
+let familyBallCache = { key: "", ids: new Set() };
 
 /**
  * Family edges that lie on a shortest path of length exactly `depth`
@@ -1761,9 +1763,15 @@ function getExactDegreePathSet(
   return exactDegreeEdgeCache;
 }
 
-/** Family nodes within `depth` hops (1 = child/spouse/sibling, 2 = grandchild…). */
+/**
+ * Family nodes within `depth` hops (1 = child/spouse/sibling, 2 = grandchild…).
+ * The returned set is cached: callers must not mutate it.
+ */
 function nodesWithinFamilyDepth(nodeId, depth = currentLinkDepth) {
+  const key = `${depth}|${nodeId}`;
+  if (familyBallCache.key === key) return familyBallCache.ids;
   const ids = new Set([nodeId]);
+  familyBallCache = { key, ids };
   if (depth <= 0 || !familyAdj.has(nodeId)) return ids;
   const dist = bfsDistances(familyAdj, nodeId);
   for (const [id, d] of dist) {
@@ -2253,8 +2261,16 @@ function scheduleCenterGraphOnNode(node) {
     run();
   }, 460);
 }
+/** Chapter scope draws a fixed cast; its force simulation never runs. */
+function isChapterScope() {
+  return readingScopeValue(graphFilters.scope) === "chapter";
+}
+
 /** True while a focus fan-out has moved nodes off their home packing. */
 let focusFanActive = false;
+/** Character at the hub of the fan, and how far it is open (0 = home, 1 = open). */
+let focusFanEgoId = null;
+let focusFanProgress = 0;
 
 function snapshotHomePositionsIfNeeded() {
   (allNodes || []).forEach((n) => {
@@ -2273,22 +2289,24 @@ function clearFocusLinkLanes() {
   });
 }
 
-/** Collect direct neighbors used by focus fan / fit (family keep + ASSO). */
+function clearFocusLabelPlaces() {
+  d3.selectAll("g.chapter-link-label").each((d) => {
+    delete d._focusLabelPlace;
+  });
+}
+
+/** Collect the direct neighbors moved by the focus fan (same star as the highlight). */
 function focusDirectNeighborIds(egoId) {
-  const keep = makeFocusLinkKeep(egoId, currentLinkDepth);
+  const keep = makeHoverStarLinkKeep(egoId);
   const neighborIds = new Set();
   const assoLinks = [];
   (allLinks || []).forEach((l) => {
     const { sourceId, targetId } = linkEnds(l);
-    if (sourceId !== egoId && targetId !== egoId) return;
+    if (!keep(l)) return;
     const other = sourceId === egoId ? targetId : sourceId;
-    if (l.type === "family") {
-      if (!keep(l)) return;
-      neighborIds.add(other);
-      return;
-    }
+    if (other === egoId) return;
     neighborIds.add(other);
-    assoLinks.push({ link: l, otherId: other });
+    if (l.type !== "family") assoLinks.push({ link: l, otherId: other });
   });
   return { neighborIds, assoLinks };
 }
@@ -2305,6 +2323,144 @@ function assignFocusAssoLanes(assoLinks, neighbors) {
   });
 }
 
+/** Name pill of a force-layout node placed at (x, y); text starts right of the circle. */
+function focusNameBox(node, x, y) {
+  return {
+    left: x - 12,
+    right: x + 8 + estimateNodeLabelWidth(node),
+    top: y - 14,
+    bottom: y + 30,
+  };
+}
+
+/** Relation labels drawn on the edges of `egoId`, with their size and preferred spots. */
+function focusRelationLabels(egoId) {
+  const out = [];
+  d3.selectAll("g.chapter-link-label").each((d) => {
+    const { sourceId, targetId } = linkEnds(d);
+    if (sourceId !== egoId && targetId !== egoId) return;
+    const fromSource = sourceId === egoId;
+    // Directed roles come in pairs: keep each one on its own person's side
+    const own = d._chapterAlong;
+    const fromEgo = own == null ? null : fromSource ? own : 1 - own;
+    out.push({
+      datum: d,
+      otherId: fromSource ? targetId : sourceId,
+      fromSource,
+      size: d._chapterLabelSize || { width: 72, height: 20 },
+      spots:
+        fromEgo == null
+          ? [0.58, 0.66, 0.5, 0.74, 0.42, 0.34]
+          : fromEgo < 0.5
+            ? [0.42, 0.36, 0.48, 0.3]
+            : [0.68, 0.74, 0.62, 0.8],
+    });
+  });
+  return out;
+}
+
+/**
+ * Place the ring of neighbors for one radius / label scale. Pure arithmetic on
+ * the focused star only — no DOM measuring, no pass over unrelated links.
+ */
+function tryFocusRing(ego, center, neighbors, labels, radius, scale) {
+  const spots = new Map();
+  const boxes = [focusNameBox(ego, center.x, center.y)];
+  let collisions = 0;
+  const hits = (box) => boxes.some((other) => chapterBoxesOverlap(box, other, 2));
+  neighbors.forEach((node, i) => {
+    const angle = (2 * Math.PI * i) / neighbors.length - Math.PI / 2;
+    const spot = {
+      x: center.x + Math.cos(angle) * radius,
+      y: center.y + Math.sin(angle) * radius,
+    };
+    spots.set(node.id, spot);
+    const box = focusNameBox(node, spot.x, spot.y);
+    if (hits(box)) collisions += 1;
+    boxes.push(box);
+  });
+  const places = [];
+  labels.forEach((label) => {
+    const spot = spots.get(label.otherId);
+    if (!spot) return;
+    const boxAt = (along) =>
+      chapterLabelBox(
+        {
+          x: center.x + (spot.x - center.x) * along,
+          y: center.y + (spot.y - center.y) * along,
+        },
+        label.size.width * scale,
+        label.size.height * scale
+      );
+    let along = label.spots.find((candidate) => !hits(boxAt(candidate)));
+    if (along == null) {
+      along = label.spots[0];
+      collisions += 1;
+    }
+    boxes.push(boxAt(along));
+    places.push({
+      datum: label.datum,
+      place: { along: label.fromSource ? along : 1 - along, dx: 0, dy: 0, scale },
+    });
+  });
+  return { radius, spots, boxes, places, collisions };
+}
+
+/**
+ * Easy route to readable labels: open the ring step by step, then shrink the
+ * relation text, and stop at the first setting where nothing collides.
+ */
+function solveFocusRing(ego, center, neighbors) {
+  const labels = focusRelationLabels(ego.id);
+  const maxRadius = Math.max(420, neighbors.length * 22);
+  const steps = [];
+  for (let r = 180; r <= 300; r += 30) steps.push([r, 1]);
+  for (let r = 240; r <= 300; r += 30) steps.push([r, 0.85]);
+  for (let r = 330; r <= maxRadius; r += 30) steps.push([r, 0.85]);
+  steps.push([maxRadius, 0.72]);
+  let best = null;
+  for (const [radius, scale] of steps) {
+    const ring = tryFocusRing(ego, center, neighbors, labels, radius, scale);
+    if (!best || ring.collisions < best.collisions) best = ring;
+    if (!best.collisions) break;
+  }
+  return best;
+}
+
+/** Slide unrelated characters outward until their name clears the focused star. */
+function clearBystandersFromRing(ring, center, bystanders) {
+  const spots = new Map();
+  const boxes = [...ring.boxes];
+  bystanders
+    .map((node) => {
+      const x = node.homeX ?? node.x;
+      const y = node.homeY ?? node.y;
+      return { node, x, y, dist: Math.hypot(x - center.x, y - center.y) };
+    })
+    .sort((a, b) => b.dist - a.dist)
+    .forEach(({ node, x, y, dist }) => {
+      const heading = dist > 1 ? Math.atan2(y - center.y, x - center.x) : 0;
+      const start = Math.max(dist, ring.radius + 70);
+      let spot = null;
+      let box = null;
+      // Same direction first, then slightly to either side, then further out
+      search: for (let step = 0; step < 12; step += 1) {
+        for (const turn of [0, 0.2, -0.2, 0.4, -0.4]) {
+          const reach = start + step * 32;
+          spot = {
+            x: center.x + Math.cos(heading + turn) * reach,
+            y: center.y + Math.sin(heading + turn) * reach,
+          };
+          box = focusNameBox(node, spot.x, spot.y);
+          if (!boxes.some((other) => chapterBoxesOverlap(box, other, 4))) break search;
+        }
+      }
+      boxes.push(box);
+      spots.set(node.id, spot);
+    });
+  return spots;
+}
+
 /**
  * On focus: separate stacked ASSO (lanes) and frame the neighborhood.
  * Layered layouts keep the packed tree — a radial fan was stacking labels
@@ -2316,6 +2472,7 @@ function applyFocusNeighborSpread(egoId, { animate = true } = {}) {
 
   snapshotHomePositionsIfNeeded();
   clearFocusLinkLanes();
+  d3.selection().interrupt("focus-fan");
 
   const { neighborIds, assoLinks } = focusDirectNeighborIds(egoId);
   const neighbors = (allNodes || []).filter((n) => neighborIds.has(n.id));
@@ -2350,10 +2507,7 @@ function applyFocusNeighborSpread(egoId, { animate = true } = {}) {
     return;
   }
 
-  if (!neighbors.length) {
-    focusFanActive = false;
-    return;
-  }
+  clearFocusLabelPlaces();
 
   const from = new Map(
     (allNodes || []).map((node) => [
@@ -2366,61 +2520,49 @@ function applyFocusNeighborSpread(egoId, { animate = true } = {}) {
     ])
   );
 
-  const n = neighbors.length;
-  // Radius grows with neighbor count + label sizes so pills stay separable
-  const avgHalf =
-    neighbors.reduce((s, node) => s + estimateNodeLabelHalfWidth(node), 0) /
-      Math.max(n, 1) || 60;
-  const radius = Math.max(
-    200,
-    Math.min(420, 110 + n * (avgHalf * 0.55 + 16))
-  );
+  // Everyone goes home, except the ring and whoever stands in its way
+  const spots = new Map([[egoId, { x: egoX, y: egoY }]]);
+  if (neighbors.length) {
+    const center = { x: egoX, y: egoY };
+    const ring = solveFocusRing(ego, center, neighbors);
+    ring.spots.forEach((spot, id) => spots.set(id, spot));
+    ring.places.forEach(({ datum, place }) => {
+      datum._focusLabelPlace = place;
+    });
+    clearBystandersFromRing(
+      ring,
+      center,
+      (allNodes || []).filter((n) => n.id !== egoId && !neighborIds.has(n.id))
+    ).forEach((spot, id) => spots.set(id, spot));
+  }
 
-  const toX = new Map();
-  const toYo = new Map();
-
-  (allNodes || []).forEach((node) => {
-    if (!neighborIds.has(node.id) && node.id !== egoId) {
-      toX.set(node.id, node.homeX ?? node.x);
-      toYo.set(node.id, 0);
-    }
-  });
-  toX.set(egoId, egoX);
-  toYo.set(egoId, 0);
-  ego.targetX = egoX;
-
-  neighbors.forEach((node, i) => {
-    const angle = (2 * Math.PI * i) / n - Math.PI / 2;
-    const tx = egoX + Math.cos(angle) * radius;
-    const ty = egoY + Math.sin(angle) * radius;
-    toX.set(node.id, tx);
-    node.targetX = tx;
-    toYo.set(node.id, ty - (node.homeY ?? node.y));
-  });
-
+  focusFanEgoId = egoId;
+  focusFanProgress = 0;
   focusFanActive = true;
 
   const applyAt = (t) => {
+    focusFanProgress = t;
     (allNodes || []).forEach((node) => {
       const f = from.get(node.id);
       if (!f) return;
-      const destX = toX.has(node.id) ? toX.get(node.id) : f.x;
-      const destYo = toYo.has(node.id) ? toYo.get(node.id) : 0;
+      const spot = spots.get(node.id);
+      const destX = spot ? spot.x : node.homeX ?? f.x;
+      const destYo = spot ? spot.y - (node.homeY ?? f.y - f.yo) : 0;
       node.x = f.x + (destX - f.x) * t;
       node.focusYOffset = f.yo + (destYo - f.yo) * t;
       const homeY = node.homeY ?? f.y - f.yo;
       node.y = homeY + node.focusYOffset;
       node.targetX = destX;
     });
-    redrawGraphGeometry();
+    redrawGraphGeometry({ hiddenLabels: t >= 1 });
   };
 
+  if (simulation) simulation.stop();
   if (!animate) {
     applyAt(1);
     return;
   }
 
-  if (simulation) simulation.stop();
   d3.transition("focus-fan")
     .duration(420)
     .ease(d3.easeCubicOut)
@@ -2428,6 +2570,7 @@ function applyFocusNeighborSpread(egoId, { animate = true } = {}) {
 }
 
 function restoreFocusNeighborSpread({ animate = true } = {}) {
+  d3.selection().interrupt("focus-fan");
   if (!focusFanActive && !(allNodes || []).some((n) => n.focusYOffset)) {
     clearFocusLinkLanes();
     return;
@@ -2440,6 +2583,8 @@ function restoreFocusNeighborSpread({ animate = true } = {}) {
     ])
   );
 
+  const fromProgress = focusFanProgress;
+
   const finish = () => {
     (allNodes || []).forEach((node) => {
       if (node.homeX != null) {
@@ -2451,8 +2596,12 @@ function restoreFocusNeighborSpread({ animate = true } = {}) {
       if (isLayeredLayout() && node.homeY != null) node.fy = node.homeY;
     });
     focusFanActive = false;
+    focusFanEgoId = null;
+    focusFanProgress = 0;
+    clearFocusLabelPlaces();
     redrawGraphGeometry();
-    if (simulation) simulation.alpha(0.12).restart();
+    // The chapter cast is a fixed layout: physics would pull it into a knot
+    if (simulation && !isChapterScope()) simulation.alpha(0.12).restart();
   };
 
   if (!animate) {
@@ -2465,6 +2614,7 @@ function restoreFocusNeighborSpread({ animate = true } = {}) {
     .duration(380)
     .ease(d3.easeCubicOut)
     .tween("focus-fan-restore", () => (t) => {
+      focusFanProgress = fromProgress * (1 - t);
       (allNodes || []).forEach((node) => {
         const f = from.get(node.id);
         if (!f) return;
@@ -2476,7 +2626,7 @@ function restoreFocusNeighborSpread({ animate = true } = {}) {
         node.targetX = toX;
         if (isLayeredLayout()) node.fy = node.y;
       });
-      redrawGraphGeometry();
+      redrawGraphGeometry({ hiddenLabels: false });
     })
     .on("end", finish);
 }
@@ -4031,15 +4181,25 @@ function syncChapterLinkLabelVisibility() {
   );
 }
 
-function chapterLinkLabelPoint(link, linkEndNode) {
-  if (link?._chapterLabelPoint) return link._chapterLabelPoint;
-  const src = linkEndNode(link.source);
-  const tgt = linkEndNode(link.target);
-  if (!src || !tgt || src.x == null || tgt.x == null) return { x: 0, y: 0 };
-  return {
-    x: (src.x + tgt.x) / 2,
-    y: (src.y + tgt.y) / 2,
-  };
+/**
+ * Where a relation label sits on its line right now. Placement is solved once
+ * per graph (or per focus) as "how far along + offset", so moving nodes only
+ * needs one path sample per label.
+ */
+function chapterLinkLabelTransform(label, path) {
+  const home = label._chapterLabelPlace || { along: 0.5, dx: 0, dy: 0, scale: 1 };
+  const focus = label._focusLabelPlace;
+  const t = focus ? focusFanProgress : 0;
+  const mix = (key) => home[key] + ((focus ? focus[key] : 0) - home[key]) * t;
+  let point = null;
+  try {
+    const len = path?.getTotalLength() || 0;
+    if (len > 0) point = path.getPointAtLength(len * mix("along"));
+  } catch (_) {
+    /* path not rendered yet */
+  }
+  if (!point) return null;
+  return `translate(${point.x + mix("dx")},${point.y + mix("dy")}) scale(${mix("scale")})`;
 }
 
 function chapterBoxesOverlap(a, b, pad) {
@@ -4087,7 +4247,8 @@ function chapterStraightLinkSample(link, linkEndNode, along) {
 }
 
 // Keep each relation label on its drawn curve, then slide it only as far as
-// needed to clear nearby names and other labels.
+// needed to clear nearby names and other labels. Costly: once per graph build,
+// never while nodes move (see chapterLinkLabelTransform).
 function placeChapterLinkLabels(labelSelection, nodes, linkEndNode, sampleLink, linkSamplers) {
   if (!labelSelection) return;
   const obstacles = (nodes || []).map(chapterNodeObstacle);
@@ -4129,6 +4290,7 @@ function placeChapterLinkLabels(labelSelection, nodes, linkEndNode, sampleLink, 
       /* getBBox can fail before the graph is painted */
     }
     const mid = sampleAt(link._chapterPathLink || link, link._chapterAlong ?? 0.5);
+    link._chapterLabelSize = { width, height };
     items.push({ link, width, height, length: mid?.len || 0 });
   });
   items.sort((a, b) => a.length - b.length || a.width - b.width);
@@ -4137,7 +4299,7 @@ function placeChapterLinkLabels(labelSelection, nodes, linkEndNode, sampleLink, 
     const preferred = item.link._chapterAlong;
     const mid = sampleAt(pathLink, preferred ?? 0.5);
     if (!mid) {
-      item.link._chapterLabelPoint = { x: 0, y: 0 };
+      item.link._chapterLabelPlace = null;
       return;
     }
     // Long curves meet in the middle of the chapter grid. Prefer a point
@@ -4167,6 +4329,9 @@ function placeChapterLinkLabels(labelSelection, nodes, linkEndNode, sampleLink, 
         candidates.push({
           x: point.x,
           y: point.y,
+          along,
+          dx: point.x - sample.x,
+          dy: point.y - sample.y,
           alongIndex,
           offset: Math.abs(offset),
         });
@@ -4178,7 +4343,7 @@ function placeChapterLinkLabels(labelSelection, nodes, linkEndNode, sampleLink, 
       const height = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) + gap;
       return width > gap && height > gap ? width * height : 0;
     };
-    let chosen = candidates[0] || { x: mid.x, y: mid.y };
+    let chosen = candidates[0] || { x: mid.x, y: mid.y, along: 0.5, dx: 0, dy: 0 };
     let bestScore = Infinity;
     candidates.forEach((candidate) => {
       const box = chapterLabelBox(candidate, item.width, item.height);
@@ -4205,7 +4370,12 @@ function placeChapterLinkLabels(labelSelection, nodes, linkEndNode, sampleLink, 
         chosen = candidate;
       }
     });
-    item.link._chapterLabelPoint = { x: chosen.x, y: chosen.y };
+    item.link._chapterLabelPlace = {
+      along: chosen.along,
+      dx: chosen.dx,
+      dy: chosen.dy,
+      scale: 1,
+    };
     placed.push(chapterLabelBox(chosen, item.width, item.height));
   });
 }
@@ -4274,7 +4444,7 @@ function layeredSiblingPath(src, tgt, nodes, links) {
   return `M${sx},${sy}L${railX},${sy}L${railX},${ty}L${tx},${ty}`;
 }
 
-function chapterLinkPath(src, tgt, nodes, lane) {
+function chapterLinkPath(src, tgt, nodes, lane, bendScale = 1) {
   const sx = src.x;
   const sy = src.y;
   const tx = tgt.x;
@@ -4306,6 +4476,7 @@ function chapterLinkPath(src, tgt, nodes, lane) {
   const canonLen = Math.hypot(canonDx, canonDy) || 1;
   const laneNx = -canonDy / canonLen;
   const laneNy = canonDx / canonLen;
+  bend *= bendScale;
   const cx = (sx + tx) / 2 + nx * bend + laneNx * laneShift;
   const cy = (sy + ty) / 2 + ny * bend + laneNy * laneShift;
   return `M${sx},${sy}Q${cx},${cy} ${tx},${ty}`;
@@ -5203,6 +5374,19 @@ function createGraph(data) {
   } else if (chapterView) {
     layoutChapterCast(data.nodes, width, height, data.links);
   }
+  focusFanActive = false;
+  focusFanEgoId = null;
+  focusFanProgress = 0;
+  chapterLinkShown = null;
+  if (chapterView) {
+    // This layout is final: remember it as home for the focus fan
+    data.nodes.forEach((n) => {
+      n.homeX = n.x;
+      n.homeY = n.y;
+      n.homeTargetX = n.targetX ?? n.x;
+      n.focusYOffset = 0;
+    });
+  }
 
   const zoomRoot = svg.append("g").attr("class", "zoom-root");
   // Invisible hit surface so empty-space clicks clear selection
@@ -5481,7 +5665,16 @@ function createGraph(data) {
     const tx = tgt.x;
     const ty = tgt.y;
     if (chapterView && !isLayeredLayout(layoutMode)) {
-      return chapterLinkPath(src, tgt, data.nodes, d._chapterLane || 0);
+      // Edges of the focused character straighten as the ring opens
+      const spoke =
+        focusFanEgoId && (src.id === focusFanEgoId || tgt.id === focusFanEgoId);
+      return chapterLinkPath(
+        src,
+        tgt,
+        data.nodes,
+        d._chapterLane || 0,
+        spoke ? 1 - focusFanProgress : 1
+      );
     }
     if (!isLayeredLayout(layoutMode)) {
       return `M${sx},${sy}L${tx},${ty}`;
@@ -5952,66 +6145,57 @@ function createGraph(data) {
     activateFamilyNucleus(d.id, "all");
   });
 
-  redrawGraphGeometry = () => {
+  const pathByLink = new Map();
+  link.each(function (datum) {
+    pathByLink.set(datum, this);
+  });
+  const labelPath = (label) => pathByLink.get(label._chapterPathLink || label);
+
+  // Runs on every animation frame: keep it to one cheap update per element.
+  redrawGraphGeometry = ({ hiddenLabels = true } = {}) => {
     link.attr("d", linkPath);
     linkHit.attr("d", linkPath);
     node.attr("transform", (d) => `translate(${d.x},${d.y})`);
     labelRoot.attr("transform", (d) => `translate(${d.x},${d.y})`);
-    if (chapterLinkLabels) {
-      const pathByLink = new Map();
-      link.each(function (datum) {
-        pathByLink.set(datum, this);
-      });
-      const linkSamplers = [];
-      pathByLink.forEach((path, datum) => {
-        linkSamplers.push({
-          link: datum,
-          sample: (along) => {
-            try {
-              const len = path.getTotalLength();
-              if (!(len > 0)) return null;
-              return path.getPointAtLength(len * along);
-            } catch (_) {
-              return null;
-            }
-          },
-        });
-      });
-      placeChapterLinkLabels(
-        chapterLinkLabels,
-        data.nodes,
-        linkEndNode,
-        (lnk, along) => {
-          const path = pathByLink.get(lnk._chapterPathLink || lnk);
-          if (!path || typeof path.getTotalLength !== "function") return null;
-          try {
-            const len = path.getTotalLength();
-            if (!(len > 0)) return null;
-            const at = Math.max(0, Math.min(len, len * along));
-            const point = path.getPointAtLength(at);
-            const ahead = path.getPointAtLength(Math.min(len, at + 2));
-            return {
-              x: point.x,
-              y: point.y,
-              tx: ahead.x - point.x,
-              ty: ahead.y - point.y,
-              len,
-            };
-          } catch (_) {
-            return null;
-          }
-        },
-        linkSamplers
-      );
-      chapterLinkLabels
-        .attr("transform", (d) => {
-          const point = chapterLinkLabelPoint(d, linkEndNode);
-          return `translate(${point.x},${point.y})`;
-        })
-        .style("opacity", (d) => (chapterLinkLabelVisible(d) ? 1 : 0));
-    }
+    chapterLinkLabels?.each(function (d) {
+      if (!hiddenLabels && !chapterLinkLabelVisible(d)) return;
+      const transform = chapterLinkLabelTransform(d, labelPath(d));
+      if (transform) this.setAttribute("transform", transform);
+    });
   };
   redrawGraphGeometry();
+  if (chapterLinkLabels) {
+    const samplePath = (path, along) => {
+      try {
+        const len = path?.getTotalLength() || 0;
+        if (!(len > 0)) return null;
+        const at = Math.max(0, Math.min(len, len * along));
+        const point = path.getPointAtLength(at);
+        const ahead = path.getPointAtLength(Math.min(len, at + 2));
+        return {
+          x: point.x,
+          y: point.y,
+          tx: ahead.x - point.x,
+          ty: ahead.y - point.y,
+          len,
+        };
+      } catch (_) {
+        return null;
+      }
+    };
+    placeChapterLinkLabels(
+      chapterLinkLabels,
+      data.nodes,
+      linkEndNode,
+      (label, along) => samplePath(labelPath(label), along),
+      [...pathByLink].map(([datum, path]) => ({
+        link: datum,
+        sample: (along) => samplePath(path, along),
+      }))
+    );
+    redrawGraphGeometry();
+    syncChapterLinkLabelVisibility();
+  }
 
   simulation.on("tick", () => {
     if (focusFanActive) {
@@ -6500,33 +6684,10 @@ function isTouchLikeEvent(event) {
   );
 }
 
-/** Emphasize nodes + edges along a kinship path (inclusive). */
-function emphasizeNodePath(pathIds, { raiseId = null, duration = 80, raise = true } = {}) {
-  const path = pathIds || [];
-  const nodeIds = new Set(path);
-  const edgeKeys = new Set();
-  for (let i = 0; i < path.length - 1; i++) {
-    edgeKeys.add([path[i], path[i + 1]].sort().join("|"));
-  }
-  const keep = (l) => {
-    const { sourceId, targetId } = linkEnds(l);
-    return edgeKeys.has([sourceId, targetId].sort().join("|"));
-  };
-  emphasizeGraph({
-    nodeIds,
-    linkKeep: keep,
-    egoId: raiseId || path[path.length - 1],
-    raiseId: raiseId || path[path.length - 1],
-    duration,
-    raise,
-    revealKeptLinks: true,
-    pairHighlight: true,
-  });
-}
-
 /**
- * While a character is focused, hovering another node highlights the pair
- * (direct edge, or multi-hop blood path) and shows the relation tooltip.
+ * While a character is focused, hovering another node highlights the pair and
+ * their direct edge. A multi-hop kinship is spelled out in the tooltip only:
+ * edges between other people never light up.
  */
 function applyPinnedNodePairHover(focusedId, hoveredNode, tooltip, event) {
   const hoveredId = hoveredNode.id;
@@ -6553,16 +6714,8 @@ function applyPinnedNodePairHover(focusedId, hoveredNode, tooltip, event) {
     allLinks
   );
   if (blood?.path?.length >= 2) {
-    activeHover = {
-      kind: "pair",
-      ids: [focusedId, hoveredId],
-      path: blood.path,
-    };
-    emphasizeNodePath(blood.path, {
-      raiseId: hoveredId,
-      duration: 100,
-      raise: true,
-    });
+    activeHover = { kind: "pair", ids: [focusedId, hoveredId] };
+    emphasizeNodePair(focusedId, hoveredId, { duration: 100, raise: true });
     const phrases = [blood.forwardPhraseHtml, blood.reversePhraseHtml].filter(
       Boolean
     );
@@ -6710,45 +6863,24 @@ function emphasizeGraph({
   );
 
   if (raise) {
-    // Preserve paint order: links → circles → labels (names always on top)
-    d3.select("g.links").raise();
+    // Raise inside each layer only: the layers themselves never change order
+    // (links → circles → names → relation labels).
     d3.selectAll(".link")
       .filter((l) => linkHot(l))
       .raise();
-    d3.select("g.nodes").raise();
-
     if (nodeIds) {
-      d3.selectAll(".node")
-        .filter((d) => keepNode(d.id) && d.id !== raiseId)
-        .raise();
-      if (raiseId) {
-        d3.selectAll(".node")
-          .filter((d) => d.id === raiseId)
-          .raise();
-      }
-    }
-
-    d3.select("g.node-labels").raise();
-    if (nodeIds) {
-      d3.selectAll(".node-label-root")
-        .filter((d) => keepNode(d.id) && d.id !== raiseId)
-        .raise();
-      if (raiseId) {
-        d3.selectAll(".node-label-root")
-          .filter((d) => d.id === raiseId)
-          .raise();
-      }
+      const raiseKept = (selector) => {
+        const kept = d3.selectAll(selector).filter(function (d) {
+          // Re-inserting the node under the pointer fires mouseenter again
+          return keepNode(d.id) && !this.matches(":hover");
+        });
+        kept.filter((d) => d.id !== raiseId).raise();
+        kept.filter((d) => d.id === raiseId).raise();
+      };
+      raiseKept(".node");
+      raiseKept(".node-label-root");
     }
   }
-
-  // Relation hover raises the highlighted stroke. Keep every name and
-  // relation label above that stroke so the line never cuts the text.
-  raiseGraphFrontLayers();
-}
-
-function raiseGraphFrontLayers() {
-  d3.select("g.node-labels").raise();
-  d3.select("g.chapter-link-labels").raise();
 }
 
 function cancelHoverRestore() {
@@ -6764,25 +6896,6 @@ function scheduleHoverRestore() {
     if (activeHover) return;
     restorePersistentEmphasis();
   }, 40);
-}
-
-function emphasizeNeighborhood(
-  nodeId,
-  { raiseId = nodeId, duration = 140, raise = true } = {}
-) {
-  const depth = currentLinkDepth;
-  const ids = focusNeighborhoodIds(nodeId, depth);
-  emphasizeGraph({
-    nodeIds: ids,
-    linkKeep: makeFocusLinkKeep(nodeId, depth),
-    egoId: nodeId,
-    raiseId,
-    duration,
-    raise,
-    // Show ego's ASSO/family edges even when the global blood filter hides them
-    revealKeptLinks: true,
-    snapLinks: true,
-  });
 }
 
 function emphasizeFamilyNucleus(
@@ -6802,7 +6915,7 @@ function emphasizeFamilyNucleus(
   });
 }
 
-/** Respect current focusScope (depth neighborhood vs family nucleus). */
+/** Respect current focusScope (direct star vs family nucleus). */
 function emphasizeFocusedNode(
   nodeId,
   { raiseId = nodeId, duration = 140, raise = true } = {}
@@ -6843,7 +6956,6 @@ function clearGraphEmphasis(duration = 160) {
   );
   chapterLinkShown = null;
   syncChapterLinkLabelVisibility();
-  raiseGraphFrontLayers();
   d3.selectAll(".node circle, .node text")
     .interrupt()
     .transition()
@@ -6856,14 +6968,6 @@ function restorePersistentEmphasis() {
   if (activeHover?.kind === "link" && activeHover.key) {
     const [sourceId, targetId] = activeHover.key.split("→");
     emphasizeNodePair(sourceId, targetId, { duration: 80, raise: false });
-    return;
-  }
-  if (activeHover?.kind === "pair" && activeHover.path?.length >= 2) {
-    emphasizeNodePath(activeHover.path, {
-      raiseId: activeHover.ids?.[1],
-      duration: 80,
-      raise: false,
-    });
     return;
   }
   if (activeHover?.kind === "pair" && activeHover.ids?.length === 2) {
@@ -6883,21 +6987,13 @@ function restorePersistentEmphasis() {
     return;
   }
   if (activeHover?.kind === "node" && !lastFocusedLink) {
-    // Hovering the focused node itself (or free exploration): neighborhood
-    if (!isSelectionPinned() || activeHover.id === lastFocusedNode?.id) {
-      if (isSelectionPinned() && focusScope === "nucleus") {
-        emphasizeFocusedNode(activeHover.id, {
-          raiseId: activeHover.id,
-          duration: 80,
-          raise: true,
-        });
-      } else {
-        emphasizeNeighborhood(activeHover.id, {
-          raiseId: isSelectionPinned() ? activeHover.id : null,
-          duration: 80,
-          raise: isSelectionPinned(),
-        });
-      }
+    // Hovering the focused node itself (or free exploration): its direct star
+    if (!isSelectionPinned()) {
+      emphasizeHoverStar(activeHover.id, { duration: 80 });
+      return;
+    }
+    if (activeHover.id === lastFocusedNode?.id) {
+      emphasizeFocusedNode(activeHover.id, { duration: 80 });
       return;
     }
   }
@@ -8511,6 +8607,10 @@ function renderPersonLinksSection(person, t) {
     }
   );
   const body = `
+    <button type="button" class="sheet-edit-btn sheet-rel-manage" data-edit-person="${escapeHtml(person.id)}" data-edit-tab="relations">
+      <i class="fa-solid fa-pen" aria-hidden="true"></i>
+      <span>${escapeHtml(t("editor.manageRelations"))}</span>
+    </button>
     <label class="sheet-rel-search-wrap">
       <span class="sheet-rel-search-label" data-i18n="sheetRelSearch">
         ${escapeHtml(t("sheetRelSearch"))}
@@ -8834,14 +8934,9 @@ function renderPersonProfile(person) {
         </div>
       </header>
       <div class="sheet-actions">
-        <button
-          type="button"
-          class="btn btn-primary sheet-edit-btn"
-          data-edit-person="${escapeHtml(person.id)}"
-          title="Edit"
-        >
+        <button type="button" class="sheet-edit-btn" data-edit-person="${escapeHtml(person.id)}">
           <i class="fa-solid fa-pen" aria-hidden="true"></i>
-          <span>Edit</span>
+          <span>${escapeHtml(t("edit"))}</span>
         </button>
         <button
           type="button"
@@ -8891,9 +8986,7 @@ function drag(sim) {
       nodeDragMoved = false;
       d.__dragStartX = d.x;
       d.__dragStartY = d.y;
-      if (!event.active) sim.alphaTarget(0.3).restart();
-      d.fx = d.x;
-      d.fy = d.y;
+      d.__dragMoved = false;
     })
     .on("drag", (event, d) => {
       const dist = Math.hypot(
@@ -8901,6 +8994,20 @@ function drag(sim) {
         event.y - (d.__dragStartY ?? d.y)
       );
       if (dist > 4) nodeDragMoved = true;
+      // A plain click also starts a drag gesture: do nothing until it moves
+      if (!d.__dragMoved && dist <= 4) return;
+      if (isChapterScope()) {
+        // Fixed layout: move this character only, its lines and labels follow
+        d.__dragMoved = true;
+        d.x = event.x;
+        if (!isLayeredLayout()) d.y = event.y;
+        redrawGraphGeometry();
+        return;
+      }
+      if (!d.__dragMoved) {
+        d.__dragMoved = true;
+        sim.alphaTarget(0.3).restart();
+      }
       d.fx = event.x;
       // Keep vertical band in layered layouts (chrono / genealogy)
       if (isLayeredLayout()) {
@@ -8910,14 +9017,23 @@ function drag(sim) {
       }
     })
     .on("end", (event, d) => {
-      if (!event.active) sim.alphaTarget(0);
-      d.fx = null;
-      if (isLayeredLayout()) {
-        // Re-lock to year / generation band after drag
-        d.fy = d.y;
-        if (isLayeredLayout()) d.targetX = d.x;
-      } else {
-        d.fy = null;
+      if (d.__dragMoved && isChapterScope()) {
+        d.targetX = d.x;
+        if (!focusFanActive) {
+          d.homeX = d.x;
+          d.homeY = d.y;
+          d.homeTargetX = d.x;
+        }
+      } else if (d.__dragMoved) {
+        if (!event.active) sim.alphaTarget(0);
+        d.fx = null;
+        if (isLayeredLayout()) {
+          // Re-lock to year / generation band after drag
+          d.fy = d.y;
+          d.targetX = d.x;
+        } else {
+          d.fy = null;
+        }
       }
       // Keep the flag until after the click event that follows mouseup
       setTimeout(() => {
@@ -9173,7 +9289,7 @@ function bindModalWidthResize(modal) {
       ? "cm_modal_w_dual"
       : "cm_modal_w";
     const stored = Number(localStorage.getItem(key));
-    if (Number.isFinite(stored)) applyWidth(stored);
+    if (stored > 0) applyWidth(stored);
     else modal.style.width = "";
   };
 
@@ -9200,6 +9316,7 @@ function bindModalWidthResize(modal) {
 }
 
 function showModalContent(nodeA, nodeB = null, relationInfo = null) {
+  if (editingPersonId) return;
   const modal = document.getElementById("modalContainer");
   const content = document.getElementById("modalContent");
   modal.classList.remove("hidden");
@@ -9217,7 +9334,7 @@ function showModalContent(nodeA, nodeB = null, relationInfo = null) {
           )}</div>
           <button
             type="button"
-            class="btn btn-primary sheet-edit-link-btn"
+            class="sheet-edit-btn"
             data-edit-link-source="${escapeHtml(linkEnds(lastFocusedLink).sourceId)}"
             data-edit-link-target="${escapeHtml(linkEnds(lastFocusedLink).targetId)}"
             title="${escapeHtml((window.t || ((k) => k))("edit"))}"
@@ -9227,7 +9344,7 @@ function showModalContent(nodeA, nodeB = null, relationInfo = null) {
           </button>
           <button
             type="button"
-            class="btn btn-primary sheet-add-link-btn"
+            class="sheet-edit-btn"
             data-add-link-source="${escapeHtml(nodeA.id)}"
             data-add-link-target="${escapeHtml(nodeB.id)}"
             title="${escapeHtml((window.t || ((k) => k))("addRelationship"))}"
@@ -9269,274 +9386,23 @@ function showModalContent(nodeA, nodeB = null, relationInfo = null) {
   bindSheetEntityLinks(content);
   bindSheetEditButton(content);
   bindSheetEditLink(content);
-  bindSheetAddLink(content);
   syncSheetNucleusButtons(content);
   syncFocusChip();
 }
 
 function bindSheetEditLink(root) {
-  root?.querySelectorAll("[data-edit-link-source]").forEach((btn) => {
+  const personById = (id) => (window.allNodes || []).find((n) => n.id === id);
+  root?.querySelectorAll("[data-edit-link-source], [data-add-link-source]").forEach((btn) => {
     btn.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      const sourceId = btn.getAttribute("data-edit-link-source");
-      const targetId = btn.getAttribute("data-edit-link-target");
-      console.log("[edit-link] btn click:", {
-        sourceId,
-        targetId,
-        lastFocusedLinkId: lastFocusedLink && lastFocusedLink.id,
-        lastFocusedLinkEnds: lastFocusedLink && linkEnds(lastFocusedLink),
-        lastFocusedLinkRelation: lastFocusedLink && lastFocusedLink.relation,
-        masterLinksCount: masterLinks().length,
-        masterLinksPairs: masterLinks().map((l) => ({ id: l.id, ends: linkEnds(l), relation: l.relation, type: l.type })),
+      const add = btn.hasAttribute("data-add-link-source");
+      const prefix = add ? "data-add-link" : "data-edit-link";
+      window.openPersonEditor(personById(btn.getAttribute(`${prefix}-source`)), {
+        tab: "relations",
+        otherId: btn.getAttribute(`${prefix}-target`),
+        add,
       });
-      let link = masterLinks().find((l) => l === lastFocusedLink);
-      console.log("[edit-link] reference match:", link && link.id);
-      if (!link) {
-        link = masterLinks().find((l) => {
-          const e = linkEnds(l);
-          return (e.sourceId === sourceId && e.targetId === targetId) ||
-                 (e.sourceId === targetId && e.targetId === sourceId);
-        });
-      }
-      console.log("[edit-link] resolved link:", link && { id: link.id, ends: linkEnds(link), relation: link.relation, type: link.type });
-      if (!link && lastFocusedLink) {
-        // The focused link may not live in masterLinks() (e.g. a buggy-state
-        // sibling edge rendered from a different link store). Fall back to it
-        // directly so the editor still opens with the real relationship data.
-        link = lastFocusedLink;
-        console.log("[edit-link] fallback to lastFocusedLink:", link && { id: link.id, ends: linkEnds(link), relation: link.relation, type: link.type });
-      }
-      if (!link) return;
-      openLinkEditor(link);
-    });
-  });
-}
-
-function bindSheetAddLink(root) {
-  root?.querySelectorAll("[data-add-link-source]").forEach((btn) => {
-    btn.addEventListener("click", (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      const sourceId = btn.getAttribute("data-add-link-source");
-      const targetId = btn.getAttribute("data-add-link-target");
-      console.log("[add-link] btn click:", { sourceId, targetId });
-      const newId = "@N" + String(Math.floor(Math.random() * 100000)).padStart(5, "0") + "@";
-      const link = {
-        id: newId,
-        source: sourceId,
-        target: targetId,
-        relation: "Sibling",
-        type: "family",
-        pairLabel: null,
-        between: null,
-        notes: [],
-        citations: [],
-      };
-      masterLinks().push(link);
-      lastFocusedLink = link;
-      openLinkEditor(link);
-    });
-  });
-}
-
-function openLinkEditor(link) {
-  const t = window.t || ((k) => k);
-  if (isEditLocked()) {
-    alert((window.t || ((k) => k))("editLockedOtherTab"));
-    return;
-  }
-  if (!acquireEditLock()) {
-    alert((window.t || ((k) => k))("editLockFailed"));
-    return;
-  }
-  const ends = linkEnds(link);
-  const sourceId = ends.sourceId;
-  const targetId = ends.targetId;
-  const source = allNodes.find((n) => n.id === sourceId);
-  const target = allNodes.find((n) => n.id === targetId);
-  const pairLabel = link.pairLabel || "";
-  const between = link.between || "";
-  const kind = link.kind || link.type || "";
-  const isSource = true; // always show as source→target
-
-  const modal = document.getElementById("modalContainer");
-  const content = document.getElementById("modalContent");
-  modal.classList.remove("hidden");
-  document.body.style.overflow = "hidden";
-  content.innerHTML = `
-    <article class="person-editor">
-      <header class="sheet-hero">
-        <div class="sheet-hero-text">
-          <h2 class="sheet-name">${escapeHtml(source?.name || sourceId)} ↔ ${escapeHtml(target?.name || targetId)}</h2>
-          <span class="sheet-aka">${escapeHtml(t("edit"))} ${escapeHtml(t("personLinks"))}</span>
-        </div>
-      </header>
-      <form id="linkEditorForm">
-        <div class="editor-section">
-          <h3>${escapeHtml(t("personLinks"))}</h3>
-          <div class="editor-grid">
-            ${link.type === "family"
-              ? `
-            <div class="editor-field">
-              <label>${escapeHtml(t("relation"))}</label>
-              <select name="relRelation">
-                <option value="Parent" ${link.relation === "Parent" ? "selected" : ""}>${escapeHtml(t("parent"))}</option>
-                <option value="Spouse" ${link.relation === "Spouse" ? "selected" : ""}>${escapeHtml(t("spouse"))}</option>
-                <option value="Sibling" ${link.relation === "Sibling" ? "selected" : ""}>${escapeHtml(t("sibling"))}</option>
-              </select>
-            </div>
-            <div class="editor-field">
-              <label>${escapeHtml(t("kind"))}</label>
-              <select name="relKind">
-                <option value="family" ${link.type === "family" ? "selected" : ""}>${escapeHtml(t("bloodRelated"))}</option>
-                <option value="association" ${link.type === "association" ? "selected" : ""}>${escapeHtml(t("nonBloodRelated"))}</option>
-              </select>
-            </div>
-            <div class="editor-field">
-              <label>${escapeHtml(t("label"))}</label>
-              <input type="text" name="relPairLabel" value="${escapeHtml(link.pairLabel || "")}" />
-            </div>
-            `
-              : `
-            <div class="editor-field">
-              <label>${escapeHtml(t("from"))}</label>
-              <input type="text" name="relFrom" value="${escapeHtml(link.from || "")}" />
-            </div>
-            <div class="editor-field">
-              <label>${escapeHtml(t("to"))}</label>
-              <input type="text" name="relTo" value="${escapeHtml(link.to || "")}" />
-            </div>
-            <div class="editor-field">
-              <label>${escapeHtml(t("between"))}</label>
-              <input type="text" name="relBetween" value="${escapeHtml(between)}" />
-            </div>
-            <div class="editor-field">
-              <label>${escapeHtml(t("label"))}</label>
-              <input type="text" name="relPairLabel" value="${escapeHtml(link.pairLabel || "")}" />
-            </div>
-            <div class="editor-field">
-              <label>${escapeHtml(t("kind"))}</label>
-              <select name="relKind">
-                <option value="family" ${link.type === "family" ? "selected" : ""}>${escapeHtml(t("bloodRelated"))}</option>
-                <option value="association" ${link.type === "association" ? "selected" : ""}>${escapeHtml(t("nonBloodRelated"))}</option>
-              </select>
-            </div>
-            `
-            }
-          </div>
-        </div>
-        <div class="editor-actions">
-          <button type="button" class="btn-ghost cancel-editor">${escapeHtml(t("cancel"))}</button>
-          <button type="button" class="btn-danger delete-link-btn">${escapeHtml(t("delete"))}</button>
-          <button type="submit" class="btn btn-primary save-editor">${escapeHtml(t("save"))}</button>
-        </div>
-      </form>
-    </article>
-  `;
-
-  const form = document.getElementById("linkEditorForm");
-  form?.querySelector(".cancel-editor")?.addEventListener("click", () => {
-    releaseEditLock();
-    hideCharacterSheet();
-  });
-  form?.querySelector(".delete-link-btn")?.addEventListener("click", () => {
-    const { sourceId, targetId } = ends;
-    const matches = (link) => {
-      const e = linkEnds(link);
-      return (e.sourceId === sourceId && e.targetId === targetId) ||
-             (e.sourceId === targetId && e.targetId === sourceId);
-    };
-    // Remove every record encoding this relationship across every link store,
-    // so a buggy-state sibling edge does not survive deletion. Re-assign each
-    // store to a filtered copy (splice-in-place can miss a store that
-    // getFilteredGraphData reads directly, e.g. window.allLinks vs allLinks).
-    // (mirrors koreader-xray-plugin commit 634f6ba)
-    let removed = 0;
-    const before = {
-      masterLinks: masterLinks().length,
-      allLinks: allLinks.length,
-      importedFullLinks: importedFullLinks ? importedFullLinks.length : 0,
-      windowAllLinks: window.allLinks ? window.allLinks.length : 0,
-    };
-    window.allLinks = (window.allLinks || []).filter((l) => !matches(l));
-    allLinks = (allLinks || []).filter((l) => !matches(l));
-    importedFullLinks = (importedFullLinks || []).filter((l) => !matches(l));
-    const after = {
-      masterLinks: masterLinks().length,
-      allLinks: allLinks.length,
-      importedFullLinks: importedFullLinks ? importedFullLinks.length : 0,
-      windowAllLinks: window.allLinks ? window.allLinks.length : 0,
-    };
-    removed = (before.windowAllLinks - after.windowAllLinks) +
-              (before.allLinks - after.allLinks) +
-              (before.importedFullLinks - after.importedFullLinks);
-    console.log("[edit-link] delete done:", { before, after, removed });
-    if (removed <= 0 && !lastFocusedLink) return;
-    // Also drop the focused phantom reference itself so the view is cleared.
-    if (lastFocusedLink && removed <= 0) {
-      console.log("[edit-link] delete dropping focused phantom:", linkEnds(lastFocusedLink));
-      removed = 1;
-    }
-    dirty = true;
-    window.dirty = true;
-    lastFocusedLink = null;
-    lastFocusedNode = null;
-    const serializedGed = serializeToGedcom(allNodes, masterLinks() || []);
-    const sidecar = serializeToSidecar({ nodes: allNodes, links: masterLinks() || [] }, window.currentSidecar || {});
-    fetch("/api/live/sync" + (companionToken() ? `?token=${encodeURIComponent(companionToken())}` : ""), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ged: serializedGed, sidecar: sidecar })
-    }).then(() => {
-      rebuildCurrentGraph();
-      hideCharacterSheet();
-    });
-  });
-  form?.addEventListener("submit", (event) => {
-    event.preventDefault();
-    form.querySelectorAll("input, select, textarea").forEach((f) => {
-      f.style.borderColor = "";
-      f.title = "";
-    });
-    const errors = validateLinkEditor(link);
-    if (errors.length > 0) {
-      errors.forEach((err) => {
-        const field = form.querySelector('[name="' + err.field + '"]');
-        if (field) {
-          field.style.borderColor = "var(--danger)";
-          field.title = err.msg;
-        }
-      });
-      alert(errors.map((e) => e.msg).join("\n"));
-      return;
-    }
-    const data = new FormData(form);
-    const from = data.get("relFrom")?.trim();
-    const to = data.get("relTo")?.trim();
-    const between = data.get("relBetween")?.trim();
-    const kind = data.get("relKind");
-    const relation = data.get("relRelation");
-    const pairLabel = data.get("relPairLabel")?.trim();
-    link.from = from || null;
-    link.to = to || null;
-    link.between = between || null;
-    link.pairLabel = pairLabel || null;
-    link.type = kind || link.type;
-    if (link.type === "family" && relation) link.relation = relation;
-    dirty = true;
-    window.dirty = true;
-    const serializedGed = serializeToGedcom(allNodes, masterLinks() || []);
-    const sidecar = serializeToSidecar({ nodes: allNodes, links: masterLinks() || [] }, window.currentSidecar || {});
-    fetch("/api/live/sync" + (companionToken() ? `?token=${encodeURIComponent(companionToken())}` : ""), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ged: serializedGed, sidecar: sidecar })
-    }).then(() => {
-      dirty = false;
-      window.dirty = false;
-      rebuildCurrentGraph();
-      hideCharacterSheet();
     });
   });
 }
@@ -9552,7 +9418,7 @@ function bindSheetEditButton(root) {
         (window.allNodes || []).find((n) => n.id === id) ||
         lastFocusedNode;
       if (!person || person.id !== id) return;
-      openPersonEditor(person);
+      window.openPersonEditor(person, { tab: btn.getAttribute("data-edit-tab") || "identity" });
     });
   });
 }
@@ -9585,6 +9451,7 @@ function bindSheetEntityLinks(root) {
 
 /** Hide the character sheet without clearing graph focus / nucleus. */
 function hideCharacterSheet({ refit = false } = {}) {
+  if (editingPersonId) return;
   const modal = document.getElementById("modalContainer");
   if (!modal || modal.classList.contains("hidden")) {
     syncFocusChip();
@@ -9602,6 +9469,7 @@ function hideCharacterSheet({ refit = false } = {}) {
 }
 
 function clearGraphSelection() {
+  if (editingPersonId) return;
   cancelHoverRestore();
   clearTimeout(nodeClickTimer);
   nodeClickTimer = null;
@@ -9972,6 +9840,21 @@ function applySidecarToParsed(parsed, sidecar) {
       });
     }
   });
+  // Links removed on the reader's device that the family records would still imply
+  const removed = new Set(sidecarList(sidecar.removed_links).map(String));
+  if (removed.size && Array.isArray(parsed.links)) {
+    parsed.links = parsed.links.filter((link) => {
+      if (link.type !== "family") return true;
+      const { sourceId, targetId } = linkEnds(link);
+      const a = barePersonId(sourceId);
+      const b = barePersonId(targetId);
+      const pair = [a, b].sort().join("|");
+      const kind = String(link.relation || "").toLowerCase();
+      const own = kind === "parent" ? `${a}|${b}|parent` : `${pair}|${kind}`;
+      // Older plugin versions stored the pair alone, in either order
+      return !removed.has(own) && !removed.has(`${a}|${b}`) && !removed.has(`${b}|${a}`);
+    });
+  }
   sidecarList(sidecar.pair_labels).forEach((pair) => {
     if (!pair?.label || !pair.a || !pair.b || !Array.isArray(parsed.links)) return;
     const key = [barePersonId(pair.a), barePersonId(pair.b)].sort().join("|");
@@ -12558,32 +12441,115 @@ document.addEventListener("DOMContentLoaded", function () {
     }
   }
 
-  async function refreshLiveCompanionFromButton() {
-    const button = document.getElementById("liveRefresh");
-    if (button) {
-      button.disabled = true;
-      button.classList.add("is-busy");
-    }
-    try {
-      await pullLiveCompanion({ force: true });
-    } catch (error) {
-      setLiveCompanionBanner({ series_name: error.message });
-      if (liveGraphReady) setLiveLoadOverlay(null);
-      else showLiveLoad("liveLoadState", 0, { error: error.message });
-    } finally {
-      if (button) {
-        button.disabled = false;
-        button.classList.remove("is-busy");
-      }
-    }
+  const isCatalogDocument = () => Boolean(catalogFullNodes && !importedFullNodes);
+  const isLiveDocument = () => Boolean(wantsLiveCompanion() && window.__liveState && lastLiveGedText);
+  const tokenQuery = () => {
+    const token = companionToken();
+    return token ? `?token=${encodeURIComponent(token)}` : "";
+  };
+
+  async function reloadLiveDocument() {
+    if (livePullInFlight) await livePullInFlight.catch(() => {});
+    const view = currentViewChapter();
+    await pullLiveCompanion();
+    // Reloading jumps to the chapter open on the reader: go back to the one being read here
+    const now = currentViewChapter();
+    if (now.book === view.book && now.chapter === view.chapter) return;
+    const index = chapterSequence.findIndex(
+      (entry) =>
+        Number(entry.bookIndex || 0) === view.book &&
+        Number(entry.chapterIndex || 0) === view.chapter
+    );
+    if (index >= 0) await goToSequenceIndex(index);
   }
+
+  async function postJson(path, body) {
+    const res = await fetch(path + tokenQuery(), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (res.status === 409) throw missingPerson();
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  }
+
+  const missingPerson = () => Object.assign(new Error("person missing"), { code: "missing" });
+
+  /** The full GEDCOM + sidecar behind the graph, which only shows a filtered part of it. */
+  window.graphDocument = {
+    current() {
+      if (isLiveDocument()) {
+        return {
+          ged: lastLiveGedText,
+          sidecar: lastLiveSidecarText ? JSON.parse(lastLiveSidecarText) : null,
+        };
+      }
+      return { ged: lastImportedGedText, sidecar: activeSidecar };
+    },
+    position: currentViewChapter,
+    canApplyToAll: isCatalogDocument,
+    newPersonId: (doc) => (isLiveDocument() ? GedPatch.newPersonId(doc) : GedPatch.nextId(doc, "I")),
+    async reload() {
+      if (isLiveDocument()) await reloadLiveDocument();
+    },
+    /**
+     * Store a list of edits (see GedPatch.applyEdits).
+     * @returns {Promise<"server"|"page">} "page" when there is no server copy to update
+     */
+    async update(edits, { applyAll = false } = {}) {
+      const edit = (ged, sidecar) => {
+        const doc = GedPatch.parse(ged);
+        return GedPatch.applyEdits(doc, sidecar, edits)
+          ? { ged: GedPatch.stringify(doc), sidecar }
+          : null;
+      };
+      if (isLiveDocument()) {
+        // The server applies them to its newest copy, and again to every snapshot from
+        // the reader until the plugin says it has them.
+        await postJson("/api/live/edit", { edits, series_slug: window.__liveState.series_slug });
+        await reloadLiveDocument().catch((error) => console.error("Reload after edit failed:", error));
+        return "server";
+      }
+      if (isCatalogDocument()) {
+        const file = lastImportedGedName;
+        const relative = (path) => normalizeFilePath(path).replace(/^\/?ged\//, "");
+        const next = edit(lastImportedGedText, null);
+        if (!next) throw missingPerson();
+        await postJson("/api/live/write-ged-chapter", { path: relative(file), ged: next.ged });
+        if (applyAll) {
+          const folder = relative(file).split("/").slice(0, -1).join("/");
+          const files = await (await fetch("/ged")).json();
+          for (const other of files.map((f) => relative(String(f).replace(/\\/g, "/")))) {
+            if (other === relative(file) || !other.startsWith(`${folder}/`)) continue;
+            const res = await fetch(resolveAppUrl(`/ged/${other}`), { cache: "no-store" });
+            const edited = res.ok ? edit(await res.text(), null) : null;
+            if (edited) await postJson("/api/live/write-ged-chapter", { path: other, ged: edited.ged });
+          }
+        }
+        const { bookTitle, chapterLabel, chapterTitle } = window.__nowPlaying || {};
+        await loadFile(file, { bookTitle, chapterLabel, chapterTitle });
+        return "server";
+      }
+      const sidecar = activeSidecar ? JSON.parse(JSON.stringify(activeSidecar)) : null;
+      const next = edit(lastImportedGedText, sidecar);
+      if (!next) throw missingPerson();
+      const view = currentViewChapter();
+      applyImportedGedcom(next.ged, {
+        fileName: lastImportedGedName,
+        sidecar: next.sidecar,
+        bookTitle: window.__nowPlaying?.bookTitle,
+        chapterLabel: window.__nowPlaying?.chapterLabel,
+        chapterTitle: window.__nowPlaying?.chapterTitle,
+        bookIndex: view.book,
+        chapterIndex: view.chapter,
+      });
+      return "page";
+    },
+  };
 
   async function startLiveCompanion() {
     const params = new URLSearchParams(window.location.search);
     const token = companionToken();
-    document.getElementById("liveRefresh")?.addEventListener("click", () => {
-      refreshLiveCompanionFromButton();
-    });
     if (!token || params.get("live") !== "1") return;
     setLiveCompanionBanner({ series_name: window.t("liveWaiting") });
     showLiveLoad("liveLoadState", 0, { indeterminate: true });
@@ -12627,401 +12593,6 @@ window.parseGedcom = parseGedcom;
 window.createGraph = createGraph;
 window.formatName = formatName;
 window.clearGraphSelection = clearGraphSelection;
-function serializeToGedcom(nodes, links) {
-  const lines = [];
-  const source = "X-Ray Companion";
-
-  lines.push("0 HEAD");
-  lines.push("1 SOUR " + source);
-  lines.push("1 GEDC");
-  lines.push("2 VERS 5.5");
-  lines.push("1 CHAR UTF-8");
-  lines.push("");
-
-  const peopleIds = (nodes || []).map((n) => n.id).sort((a, b) => String(a).localeCompare(String(b)));
-  const nodeById = new Map((nodes || []).map((n) => [n.id, n]));
-
-  // Reconstruct families from links
-  const spouseMap = new Map();
-  const parentMap = new Map();
-  const childrenMap = new Map();
-
-  for (const link of (links || [])) {
-    if (link.type !== "family") continue;
-    const sid = typeof link.source === "object" ? link.source.id : link.source;
-    const tid = typeof link.target === "object" ? link.target.id : link.target;
-    if (link.relation === "Spouse") {
-      spouseMap.set(sid, tid);
-      spouseMap.set(tid, sid);
-    } else if (link.relation === "Parent") {
-      if (!parentMap.has(tid)) parentMap.set(tid, new Set());
-      parentMap.get(tid).add(sid);
-      if (!childrenMap.has(sid)) childrenMap.set(sid, new Set());
-      childrenMap.get(sid).add(tid);
-    }
-  }
-
-  const families = new Map();
-  const famsOf = new Map();
-  const famcOf = new Map();
-  let famCounter = 0;
-
-  const addFam = (husb, wife) => {
-    famCounter++;
-    const fid = "@F" + famCounter + "@";
-    families.set(fid, { husb: husb || null, wife: wife || null, children: new Set() });
-    if (husb) { if (!famsOf.has(husb)) famsOf.set(husb, new Set()); famsOf.get(husb).add(fid); }
-    if (wife) { if (!famsOf.has(wife)) famsOf.set(wife, new Set()); famsOf.get(wife).add(fid); }
-    return fid;
-  };
-
-  const processedSpouse = new Set();
-  for (const [id, spouseId] of spouseMap) {
-    if (processedSpouse.has(id)) continue;
-    processedSpouse.add(id);
-    processedSpouse.add(spouseId);
-    const nodeA = nodeById.get(id);
-    const nodeB = nodeById.get(spouseId);
-    let husb = null, wife = null;
-    if (nodeA?.sex === "M" && nodeB?.sex !== "M") { husb = id; wife = spouseId; }
-    else if (nodeB?.sex === "M" && nodeA?.sex !== "M") { husb = spouseId; wife = id; }
-    else { husb = id; wife = spouseId; }
-    addFam(husb, wife);
-  }
-
-  for (const [parentId] of childrenMap) {
-    let hasFam = false;
-    for (const [, fam] of families) {
-      if (fam.husb === parentId || fam.wife === parentId) { hasFam = true; break; }
-    }
-    if (!hasFam) {
-      const node = nodeById.get(parentId);
-      if (node?.sex === "F") addFam(null, parentId);
-      else addFam(parentId, null);
-    }
-  }
-
-  for (const [childId, parentIds] of parentMap) {
-    let assigned = false;
-    for (const [fid, fam] of families) {
-      if (parentIds.has(fam.husb) || parentIds.has(fam.wife)) {
-        fam.children.add(childId);
-        if (!famcOf.has(childId)) famcOf.set(childId, new Set());
-        famcOf.get(childId).add(fid);
-        assigned = true;
-        break;
-      }
-    }
-    if (!assigned) {
-      const parentId = [...parentIds][0];
-      const node = nodeById.get(parentId);
-      const fid = node?.sex === "F" ? addFam(null, parentId) : addFam(parentId, null);
-      families.get(fid).children.add(childId);
-      if (!famcOf.has(childId)) famcOf.set(childId, new Set());
-      famcOf.get(childId).add(fid);
-    }
-  }
-
-  // Reconstruct pairLabels from links
-  const pairMap = new Map();
-  for (const link of (links || [])) {
-    if (link.between || link.pairLabel) {
-      const sid = typeof link.source === "object" ? link.source.id : link.source;
-      const tid = typeof link.target === "object" ? link.target.id : link.target;
-      const key = [sid, tid].sort().join("|");
-      if (!pairMap.has(key)) {
-        pairMap.set(key, { a: sid, b: tid, label: link.pairLabel || link.label || "", between: link.between || null });
-      } else {
-        const existing = pairMap.get(key);
-        if (!existing.label && (link.pairLabel || link.label)) existing.label = link.pairLabel || link.label;
-        if (!existing.between && link.between) existing.between = link.between;
-      }
-    }
-  }
-  const pairLabels = [...pairMap.values()].filter((p) => p.label);
-
-  // Emit INDI records
-  for (const id of peopleIds) {
-    const p = nodeById.get(id);
-    if (!p) continue;
-
-    lines.push("0 " + id + " INDI");
-    lines.push("1 NAME " + formatGedcomName(p.name));
-
-    if (Array.isArray(p.nicknames)) {
-      for (const alias of p.nicknames) {
-        if (alias && String(alias).trim()) {
-          lines.push("2 NICK " + escapeGedcom(String(alias).trim()));
-        }
-      }
-    }
-
-    if (p.sex === "M" || p.sex === "F" || p.sex === "U") {
-      lines.push("1 SEX " + p.sex);
-    }
-
-    if (p.birth) {
-      lines.push("1 BIRT");
-      if (p.birth.date) lines.push("2 DATE " + escapeGedcom(p.birth.date));
-      if (p.birth.place) lines.push("2 PLAC " + escapeGedcom(p.birth.place));
-    }
-
-    if (p.death) {
-      lines.push("1 DEAT");
-      if (p.death.date) lines.push("2 DATE " + escapeGedcom(p.death.date));
-      if (p.death.place) lines.push("2 PLAC " + escapeGedcom(p.death.place));
-    }
-
-    if (p.occupation) {
-      lines.push("1 OCCU " + escapeGedcom(p.occupation));
-    }
-
-    if (Array.isArray(p.firstMentions)) {
-      for (const fm of p.firstMentions) {
-        if (fm) {
-          lines.push("1 QUOT " + quoteText(fm));
-          lines.push("2 TYPE First mention");
-        }
-      }
-    }
-
-    if (Array.isArray(p.notes) && p.notes.length > 0) {
-      writeHeadedText(lines, 1, "NOTE", p.notes.join("\n"));
-    }
-
-    if (Array.isArray(p.quotes)) {
-      for (const q of p.quotes) {
-        if (q) lines.push("1 QUOT " + quoteText(q));
-      }
-    }
-
-    if (Array.isArray(p.events)) {
-      for (const ev of p.events) {
-        if (!ev) continue;
-        lines.push("1 EVEN" + (ev.value ? " " + escapeGedcom(ev.value) : ""));
-        if (ev.type) lines.push("2 TYPE " + escapeGedcom(ev.type));
-        if (ev.date) lines.push("2 DATE " + escapeGedcom(ev.date));
-        if (ev.place) lines.push("2 PLAC " + escapeGedcom(ev.place));
-        if (Array.isArray(ev.notes) && ev.notes.length > 0) {
-          writeHeadedText(lines, 2, "NOTE", ev.notes.join("\n"));
-        }
-        if (ev.quote) lines.push("2 QUOT " + quoteText(ev.quote));
-      }
-    }
-
-    const assoLinks = (links || []).filter((l) => {
-      const sid = typeof l.source === "object" ? l.source.id : l.source;
-      return l.type === "association" && sid === id;
-    });
-    for (const asso of assoLinks) {
-      const tid = typeof asso.target === "object" ? asso.target.id : asso.target;
-      lines.push("1 ASSO " + tid);
-      lines.push("2 RELA " + escapeGedcom(asso.relation || "Associated"));
-      if (asso.from) lines.push("2 FROM " + escapeGedcom(asso.from));
-      if (asso.to) lines.push("2 TO " + escapeGedcom(asso.to));
-      if (asso.between) lines.push("2 BETW " + escapeGedcom(asso.between));
-      if (asso.label) lines.push("2 _LABL " + escapeGedcom(asso.label));
-      if (Array.isArray(asso.notes)) {
-        for (const note of asso.notes) {
-          if (note) writeHeadedText(lines, 2, "NOTE", note);
-        }
-      }
-      if (Array.isArray(asso.citations)) {
-        for (const cite of asso.citations) {
-          if (cite) lines.push("2 QUOT " + quoteText(cite));
-        }
-      }
-    }
-
-    const fams = famsOf.get(id);
-    if (fams) {
-      for (const fid of fams) lines.push("1 FAMS " + fid);
-    }
-    const famc = famcOf.get(id);
-    if (famc) {
-      for (const fid of famc) lines.push("1 FAMC " + fid);
-    }
-
-    lines.push("");
-  }
-
-  // Emit FAM records
-  const famIds = [...families.keys()].sort((a, b) => String(a).localeCompare(String(b)));
-  for (const fid of famIds) {
-    const fam = families.get(fid);
-    lines.push("0 " + fid + " FAM");
-    if (fam.husb) lines.push("1 HUSB " + fam.husb);
-    if (fam.wife) lines.push("1 WIFE " + fam.wife);
-    for (const childId of fam.children) {
-      lines.push("1 CHIL " + childId);
-    }
-    lines.push("");
-  }
-
-  // Emit _PAIR records
-  let pairIndex = 0;
-  for (const pair of pairLabels) {
-    if (!pair.a || !pair.b || !pair.label) continue;
-    pairIndex++;
-    const pid = "@P" + String(pairIndex).padStart(4, "0") + "@";
-    lines.push("0 " + pid + " _PAIR");
-    lines.push("1 FROM " + pair.a);
-    lines.push("1 TO " + pair.b);
-    if (pair.between) lines.push("1 BETW " + escapeGedcom(pair.between));
-    lines.push("1 LABL " + escapeGedcom(pair.label));
-    lines.push("");
-  }
-
-  lines.push("0 TRLR");
-  lines.push("");
-
-  return lines.join("\n");
-}
-
-function formatGedcomName(name) {
-  name = String(name || "").trim();
-  if (!name) return "Unknown //";
-  if (name.includes("/")) return name;
-  const parts = name.split(/\s+/);
-  if (parts.length >= 2) {
-    const last = parts.pop();
-    return parts.join(" ") + " /" + last + "/";
-  }
-  return name + " //";
-}
-
-function escapeGedcom(s) {
-  return String(s || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-}
-
-function quoteText(s) {
-  s = escapeGedcom(s).replace(/(?<!\\)"/g, "'");
-  s = s.replace(/\n/g, " ");
-  return '"' + s + '"';
-}
-
-function writeHeadedText(lines, level, tag, text) {
-  const parts = String(text || "").split("\n");
-  lines.push(level + " " + tag + " " + (parts[0] || ""));
-  for (let i = 1; i < parts.length; i++) {
-    lines.push((level + 1) + " CONT " + parts[i]);
-  }
-}
-
-window.serializeToGedcom = serializeToGedcom;
-
-function serializeToSidecar(parsed, sidecar) {
-  if (!sidecar || typeof sidecar !== "object") return sidecar;
-  const out = JSON.parse(JSON.stringify(sidecar));
-  if (!out.people) out.people = {};
-  const nodes = parsed?.nodes || [];
-  nodes.forEach((node) => {
-    const bare = (node.id || "").replace(/^@|@$/g, "");
-    const existing = out.people[bare] || out.people[node.id] || {};
-    const person = { ...existing };
-    person.name = node.name || person.name || "";
-    if (node.occupation) person.occupation = node.occupation;
-    if (node.sex) person.gender = node.sex === "M" ? "Male" : node.sex === "F" ? "Female" : person.gender;
-    if (node.birth?.date) person.birth_date = node.birth.date;
-    if (node.birth?.place) person.birth_place = node.birth.place;
-    if (node.death?.date) person.death_date = node.death.date;
-    if (node.death?.place) person.death_place = node.death.place;
-    if (Array.isArray(node.nicknames) && node.nicknames.length) person.aliases = node.nicknames.slice();
-    if (Array.isArray(node.quotes) && node.quotes.length) person.quotes = node.quotes.slice();
-    if (Array.isArray(node.events) && node.events.length) {
-      person.events = {};
-      node.events.forEach((ev, i) => {
-        person.events[i] = {
-          value: ev.value || "",
-          type: ev.type || null,
-          date: ev.date || null,
-          place: ev.place || null,
-          notes: Array.isArray(ev.notes) ? ev.notes.slice() : [],
-        };
-      });
-    }
-    if (node.visibleFrom) person.visible_from = node.visibleFrom;
-    if (Array.isArray(node.firstMentions) && node.firstMentions.length) {
-      person.first_mention = node.firstMentions[0];
-    }
-    // preserve traits/role/opinions from notes
-    (node.notes || []).forEach((line) => {
-      const m = String(line || "").match(/^(Traits physiques|Traits mentaux|Rôle|Opinions|Actions décisives principales)\s*:\s*(.*)$/i);
-      if (!m) return;
-      const key = m[1].toLowerCase();
-      const val = m[2].trim();
-      if (key.startsWith("traits physiques")) person.physical_traits = val;
-      else if (key.startsWith("traits mentaux")) person.mental_traits = val;
-      else if (key === "rôle") person.role = val;
-      else if (key === "opinions") { person.opinions = val; person.political_opinions = val; }
-      else if (key.startsWith("actions")) person.decisive_actions = val;
-    });
-    out.people[bare] = person;
-  });
-  // Update pair_labels from links
-  if (Array.isArray(parsed?.links)) {
-    const labels = [];
-    parsed.links.forEach((link) => {
-      if (!link?.pairLabel) return;
-      const a = (link.source || link.from || "").replace(/^@|@$/g, "");
-      const b = (link.target || link.to || "").replace(/^@|@$/g, "");
-      if (!a || !b) return;
-      labels.push({ a, b, label: link.pairLabel, between: link.between || null });
-    });
-    // dedupe
-    const seen = new Set();
-    out.pair_labels = labels.filter((pl) => {
-      const key = [pl.a, pl.b].sort().join("|") + "::" + pl.label;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
-  }
-  out.exported_at = new Date().toISOString();
-  return out;
-}
-
-window.serializeToSidecar = serializeToSidecar;
-
-function renderRelationshipsEditor(person, t) {
-  const links = (masterLinks() || []).filter(
-    (l) => linkEnds(l).sourceId === person.id || linkEnds(l).targetId === person.id
-  );
-  if (!links.length) return `<p class="sheet-empty">${escapeHtml(t("noRelationships"))}</p>`;
-
-  return links
-    .map((link) => {
-      const ends = linkEnds(link);
-      const otherId = ends.sourceId === person.id ? ends.targetId : ends.sourceId;
-      const other = allNodes.find((n) => n.id === otherId);
-      const isSource = ends.sourceId === person.id;
-      const pairLabel = link.pairLabel || "";
-      const between = link.between || "";
-      const kind = link.kind || "";
-      const label = link.label || "";
-      return `
-        <div class="editor-item editor-item-row relationship-item" data-link-id="${escapeHtml(link.id || "")}" data-link-other="${escapeHtml(otherId)}">
-          <select name="relOther" class="rel-other-select">${renderPersonOptions(otherId)}</select>
-          <input type="text" name="relLabel" value="${escapeHtml(pairLabel)}" placeholder="${escapeHtml(t("label"))}" />
-          <input type="text" name="relBetween" value="${escapeHtml(between)}" placeholder="${escapeHtml(t("between"))}" />
-          <input type="text" name="relKind" value="${escapeHtml(kind)}" placeholder="${escapeHtml(t("kind"))}" />
-          <select name="relDir">
-            <option value="out" ${isSource ? "selected" : ""}>${escapeHtml(t("outgoing"))}</option>
-            <option value="in" ${!isSource ? "selected" : ""}>${escapeHtml(t("incoming"))}</option>
-          </select>
-          <button type="button" class="btn-ghost remove-item"><i class="fa-solid fa-trash"></i></button>
-        </div>
-      `;
-    })
-    .join("");
-}
-
-function renderPersonOptions(selectedId) {
-  return (allNodes || [])
-    .map((n) => `<option value="${escapeHtml(n.id)}" ${n.id === selectedId ? "selected" : ""}>${escapeHtml(n.name || n.id)}</option>`)
-    .join("");
-}
-
 const EDIT_LOCK_KEY = "cm_edit_lock";
 const EDIT_LOCK_TTL = 30000;
 const EDIT_LOCK_REFRESH = 10000;
@@ -13092,7 +12663,7 @@ window.addEventListener("storage", (event) => {
         // Another tab acquired the lock
         if (editingPersonId) {
           alert((window.t || ((k) => k))("editLockTaken"));
-          editingPersonId = null;
+          window.closePersonEditor();
           hideCharacterSheet();
         }
       }
@@ -13105,645 +12676,6 @@ window.addEventListener("beforeunload", () => {
   releaseEditLock();
 });
 
-function openPersonEditor(person) {
-  const t = window.t || ((k) => k);
-  if (isEditLocked()) {
-    alert((window.t || ((k) => k))("editLockedOtherTab"));
-    return;
-  }
-  if (!acquireEditLock()) {
-    alert((window.t || ((k) => k))("editLockFailed"));
-    return;
-  }
-  editingPersonId = person.id;
-
-  const sexLabel = person.sex === "M" ? "M" : person.sex === "F" ? "F" : person.sex || "";
-  const birthDate = person.birth?.date ? formatDateForUi(person.birth.date) : "";
-  const birthPlace = person.birth?.place || "";
-  const deathDate = person.death?.date ? formatDateForUi(person.death.date) : "";
-  const deathPlace = person.death?.place || "";
-  const aliases = Array.isArray(person.nicknames) ? person.nicknames.slice() : [];
-  const quotes = Array.isArray(person.quotes) ? person.quotes.slice() : [];
-  const events = Array.isArray(person.events) ? person.events.slice() : [];
-  const notes = Array.isArray(person.notes) ? person.notes.slice() : [];
-
-  const modal = document.getElementById("modalContainer");
-  const content = document.getElementById("modalContent");
-  modal.classList.remove("hidden");
-  document.body.style.overflow = "hidden";
-  content.innerHTML = `
-    <article class="person-editor">
-      <header class="sheet-hero">
-        <div class="sheet-hero-text">
-          <h2 class="sheet-name">${escapeHtml(person.name)}</h2>
-          <span class="sheet-aka">${escapeHtml(t("edit"))}</span>
-        </div>
-      </header>
-      <form id="personEditorForm">
-        <div class="editor-section">
-          <h3>${escapeHtml(t("identity"))}</h3>
-          <div class="editor-grid">
-            <div class="editor-field">
-              <label>${escapeHtml(t("name"))}</label>
-              <input type="text" name="name" value="${escapeHtml(person.name || "")}" required />
-            </div>
-            <div class="editor-field">
-              <label>${escapeHtml(t("sex"))}</label>
-              <select name="sex">
-                <option value="">--</option>
-                <option value="M" ${sexLabel === "M" ? "selected" : ""}>M</option>
-                <option value="F" ${sexLabel === "F" ? "selected" : ""}>F</option>
-                <option value="U" ${!sexLabel || sexLabel === "U" ? "selected" : ""}>U</option>
-              </select>
-            </div>
-            <div class="editor-field">
-              <label>${escapeHtml(t("birthDate"))}</label>
-              <input type="text" name="birthDate" value="${escapeHtml(birthDate)}" placeholder="${escapeHtml(t("birthDatePlaceholder"))}" />
-            </div>
-            <div class="editor-field">
-              <label>${escapeHtml(t("birthPlace"))}</label>
-              <input type="text" name="birthPlace" value="${escapeHtml(birthPlace)}" />
-            </div>
-            <div class="editor-field">
-              <label>${escapeHtml(t("deathDate"))}</label>
-              <input type="text" name="deathDate" value="${escapeHtml(deathDate)}" placeholder="${escapeHtml(t("deathDatePlaceholder"))}" />
-            </div>
-            <div class="editor-field">
-              <label>${escapeHtml(t("deathPlace"))}</label>
-              <input type="text" name="deathPlace" value="${escapeHtml(deathPlace)}" />
-            </div>
-            <div class="editor-field">
-              <label>${escapeHtml(t("occupation"))}</label>
-              <input type="text" name="occupation" value="${escapeHtml(person.occupation || "")}" />
-            </div>
-            <div class="editor-field">
-              <label>${escapeHtml(t("alive"))}</label>
-              <select name="deathStatus">
-                <option value="alive" ${!person.death?.date ? "selected" : ""}>${escapeHtml(t("alive"))}</option>
-                <option value="deceased" ${person.death?.date ? "selected" : ""}>${escapeHtml(t("deceased"))}</option>
-              </select>
-            </div>
-          </div>
-        </div>
-
-        <div class="editor-section">
-          <h3>${escapeHtml(t("aliases"))}</h3>
-          <div class="editor-list" id="editorAliases">
-            ${aliases.map((a) => `<div class="editor-item"><input type="text" value="${escapeHtml(a)}" /><button type="button" class="btn-ghost remove-item"><i class="fa-solid fa-trash"></i></button></div>`).join("")}
-          </div>
-          <button type="button" class="btn-ghost add-item" data-list="aliases">${escapeHtml(t("addAlias"))}</button>
-        </div>
-
-        <div class="editor-section">
-          <h3>${escapeHtml(t("quotes"))}</h3>
-          <div class="editor-list" id="editorQuotes">
-            ${quotes.map((q) => `<div class="editor-item"><textarea name="quotes">${escapeHtml(q)}</textarea><button type="button" class="btn-ghost remove-item"><i class="fa-solid fa-trash"></i></button></div>`).join("")}
-          </div>
-          <button type="button" class="btn-ghost add-item" data-list="quotes">${escapeHtml(t("addQuote"))}</button>
-        </div>
-
-        <div class="editor-section">
-          <h3>${escapeHtml(t("events"))}</h3>
-          <div class="editor-list" id="editorEvents">
-            ${events.map((ev) => `<div class="editor-item"><div class="editor-item-row"><input type="text" name="eventType" value="${escapeHtml(ev.type || "")}" placeholder="${escapeHtml(t("type"))}" /><input type="text" name="eventDate" value="${escapeHtml(ev.date || "")}" placeholder="${escapeHtml(t("date"))}" /><input type="text" name="eventPlace" value="${escapeHtml(ev.place || "")}" placeholder="${escapeHtml(t("place"))}" /><textarea name="eventNote">${escapeHtml(Array.isArray(ev.notes) ? ev.notes.join("\n") : "")}</textarea><button type="button" class="btn-ghost remove-item"><i class="fa-solid fa-trash"></i></button></div></div>`).join("")}
-          </div>
-          <button type="button" class="btn-ghost add-item" data-list="events">${escapeHtml(t("addEvent"))}</button>
-        </div>
-
-        <div class="editor-section">
-          <h3>${escapeHtml(t("traits"))}</h3>
-          <div class="editor-grid">
-            <div class="editor-field full">
-              <label>${escapeHtml(t("traitsPhysical"))}</label>
-              <textarea name="physicalTraits">${escapeHtml(person.notes.find(n => n.toLowerCase().startsWith("traits physiques :") ? n.substring(n.indexOf(":")+1).trim() : "") || "")}</textarea>
-            </div>
-            <div class="editor-field full">
-              <label>${escapeHtml(t("traitsMental"))}</label>
-              <textarea name="mentalTraits">${escapeHtml(person.notes.find(n => n.toLowerCase().startsWith("traits mentaux :") ? n.substring(n.indexOf(":")+1).trim() : "") || "")}</textarea>
-            </div>
-            <div class="editor-field full">
-              <label>${escapeHtml(t("role"))}</label>
-              <textarea name="role">${escapeHtml(person.notes.find(n => n.toLowerCase().startsWith("r\u00f4le :") ? n.substring(n.indexOf(":")+1).trim() : "") || "")}</textarea>
-            </div>
-            <div class="editor-field full">
-              <label>${escapeHtml(t("opinions"))}</label>
-              <textarea name="opinions">${escapeHtml(person.notes.find(n => n.toLowerCase().startsWith("opinions :") ? n.substring(n.indexOf(":")+1).trim() : "") || "")}</textarea>
-            </div>
-            <div class="editor-field full">
-              <label>${escapeHtml(t("decisiveActions"))}</label>
-              <textarea name="decisiveActions">${escapeHtml(person.notes.find(n => n.toLowerCase().startsWith("actions d\u00e9cisives principales :") ? n.substring(n.indexOf(":")+1).trim() : "") || "")}</textarea>
-            </div>
-          </div>
-        </div>
-
-        <div class="editor-section">
-          <h3>${escapeHtml(t("firstMentions"))}</h3>
-          <div class="editor-list" id="editorFirstMentions">
-            ${(person.firstMentions || []).map((fm) => `<div class="editor-item"><textarea name="firstMentions">${escapeHtml(fm)}</textarea><button type="button" class="btn-ghost remove-item"><i class="fa-solid fa-trash"></i></button></div>`).join("")}
-          </div>
-          <button type="button" class="btn-ghost add-item" data-list="firstMentions">${escapeHtml(t("addFirstMention"))}</button>
-        </div>
-
-        <div class="editor-section">
-          <h3>${escapeHtml(t("visibleFrom"))}</h3>
-          <div class="editor-grid">
-            <div class="editor-field">
-              <label>${escapeHtml(t("bookIndex"))}</label>
-              <input type="number" name="visibleBookIndex" value="${escapeHtml(person.visibleFrom?.book_index ?? "")}" />
-            </div>
-            <div class="editor-field">
-              <label>${escapeHtml(t("chapterIndex"))}</label>
-              <input type="number" name="visibleChapterIndex" value="${escapeHtml(person.visibleFrom?.chapter_index ?? "")}" />
-            </div>
-            <div class="editor-field">
-              <label>${escapeHtml(t("pageHint"))}</label>
-              <input type="number" name="visiblePageHint" value="${escapeHtml(person.visibleFrom?.page_hint ?? "")}" />
-            </div>
-            <div class="editor-field">
-              <label>${escapeHtml(t("chapterPct"))}</label>
-              <input type="number" step="0.0001" name="visibleChapterPct" value="${escapeHtml(person.visibleFrom?.chapter_pct ?? "")}" />
-            </div>
-            <div class="editor-field">
-              <label>${escapeHtml(t("chStartPage"))}</label>
-              <input type="number" name="visibleChStartPage" value="${escapeHtml(person.visibleFrom?.ch_start_page ?? "")}" />
-            </div>
-            <div class="editor-field">
-              <label>${escapeHtml(t("chEndPage"))}</label>
-              <input type="number" name="visibleChEndPage" value="${escapeHtml(person.visibleFrom?.ch_end_page ?? "")}" />
-            </div>
-          </div>
-        </div>
-
-        <div class="editor-section">
-          <h3>${escapeHtml(t("personLinks"))}</h3>
-
-        <div class="editor-actions">
-          <label class="editor-action-row">
-            <input type="checkbox" name="applyAcrossSeries" id="applyAcrossSeries" />
-            <span>${escapeHtml(t("applyAcrossSeries"))}</span>
-          </label>
-          <button type="button" class="btn-ghost cancel-editor">${escapeHtml(t("cancel"))}</button>
-          <button type="button" class="btn-danger delete-person-btn">${escapeHtml(t("deletePerson"))}</button>
-          <button type="submit" class="btn btn-primary save-editor">${escapeHtml(t("save"))}</button>
-        </div>
-      </form>
-    </article>
-  `;
-
-  bindEditorForm(content, person);
-}
-
-function bindEditorForm(root, person) {
-  const form = root.querySelector("#personEditorForm");
-  if (!form) return;
-
-  // Add item handlers
-  root.querySelectorAll(".add-item").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const listName = btn.getAttribute("data-list");
-      const listEl = root.querySelector(`#editor${listName[0].toUpperCase() + listName.slice(1)}`);
-      if (!listEl) return;
-      const item = document.createElement("div");
-      item.className = "editor-item";
-      item.innerHTML = listName === "relationship"
-        ? `<div class="editor-item editor-item-row relationship-item"><select name="relOther">${renderPersonOptions("")}</select><input type="text" name="relLabel" placeholder="${escapeHtml(t("label"))}" /><input type="text" name="relBetween" placeholder="${escapeHtml(t("between"))}" /><input type="text" name="relKind" placeholder="${escapeHtml(t("kind"))}" /><select name="relDir"><option value="out">${escapeHtml(t("outgoing"))}</option><option value="in">${escapeHtml(t("incoming"))}</option></select><button type="button" class="btn-ghost remove-item"><i class="fa-solid fa-trash"></i></button></div>`
-        : listName === "quotes" || listName === "aliases" || listName === "events" || listName === "firstMentions"
-        ? listName === "events"
-          ? `<div class="editor-item-row"><input type="text" name="eventType" placeholder="${escapeHtml(t("type"))}" /><input type="text" name="eventDate" placeholder="${escapeHtml(t("date"))}" /><input type="text" name="eventPlace" placeholder="${escapeHtml(t("place"))}" /><textarea name="eventNote"></textarea><button type="button" class="btn-ghost remove-item"><i class="fa-solid fa-trash"></i></button></div>`
-          : `<textarea name="${listName}"></textarea><button type="button" class="btn-ghost remove-item"><i class="fa-solid fa-trash"></i></button>`
-        : `<input type="text" /><button type="button" class="btn-ghost remove-item"><i class="fa-solid fa-trash"></i></button>`;
-      listEl.appendChild(item);
-    });
-  });
-
-  // Remove item handlers
-  root.querySelectorAll(".remove-item").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      btn.closest(".editor-item").remove();
-    });
-  });
-
-  // Delete person
-  root.querySelector(".delete-person-btn")?.addEventListener("click", () => {
-    if (!confirm(t("confirmDeletePerson"))) return;
-    deletePerson(person.id);
-  });
-
-  // Cancel
-  root.querySelector(".cancel-editor")?.addEventListener("click", () => {
-    editingPersonId = null;
-    releaseEditLock();
-    hideCharacterSheet();
-  });
-
-  // Save
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    savePersonEditor(person.id);
-  });
-}
-
-function validatePersonEditor(personId) {
-  const form = document.getElementById("personEditorForm");
-  if (!form) return [];
-  const t = window.t || ((k) => k);
-  const errors = [];
-  const data = new FormData(form);
-
-  // Name required
-  const name = (data.get("name") || "").trim();
-  if (!name) errors.push({ field: "name", msg: t("validationNameRequired") || "Name is required" });
-
-  // Sex must be M, F, or U (empty = unknown)
-  const sex = (data.get("sex") || "").trim();
-  if (sex && sex !== "M" && sex !== "F" && sex !== "U") {
-    errors.push({ field: "sex", msg: t("validationSexInvalid") || "Sex must be M, F, or U" });
-  }
-
-  // Birth date: if present, must be parseable
-  const birthDate = (data.get("birthDate") || "").trim();
-  const deathDate = (data.get("deathDate") || "").trim();
-  let birthParts = null;
-  if (birthDate) {
-    birthParts = parseGedDateParts(birthDate);
-    if (!birthParts) {
-      errors.push({ field: "birthDate", msg: t("validationBirthDateInvalid") || "Birth date is not valid" });
-    }
-  }
-
-  // Death date: if present, must be parseable and after birth date
-  let deathParts = null;
-  if (deathDate) {
-    deathParts = parseGedDateParts(deathDate);
-    if (!deathParts) {
-      errors.push({ field: "deathDate", msg: t("validationDeathDateInvalid") || "Death date is not valid" });
-    } else if (birthParts && deathParts) {
-      const by = birthParts.year;
-      const dy = deathParts.year;
-      if (by != null && dy != null && dy < by) {
-        errors.push({ field: "deathDate", msg: t("validationDeathBeforeBirth") || "Death date must be after birth date" });
-      }
-    }
-  }
-
-  // No duplicate names + birth year
-  const birthYear = birthDate ? (birthParts && birthParts.year != null ? String(birthParts.year) : birthDate.slice(0, 4)) : "";
-  const nodes = (window.allNodes || allNodes || []);
-  nodes.forEach((n) => {
-    if (n.id === personId) return;
-    const otherBirthYear = n.birth?.date ? (parseBirthYear(n.birth.date) != null ? String(parseBirthYear(n.birth.date)) : n.birth.date.slice(0, 4)) : "";
-    if (n.name === name && otherBirthYear === birthYear && name) {
-      errors.push({ field: "name", msg: t("validationDuplicateName") || "Duplicate name + birth year" });
-    }
-  });
-
-  // Relationship: source != target
-  const relItems = form.querySelectorAll(".relationship-item");
-  relItems.forEach((item) => {
-    const otherId = item.querySelector('select[name="relOther"]')?.value.trim();
-    if (otherId === personId) {
-      errors.push({ field: "relOther", msg: t("validationNoSelfLink") || "Cannot link a person to themselves" });
-    }
-    const label = item.querySelector('input[name="relLabel"]')?.value.trim();
-    if (!label) {
-      errors.push({ field: "relLabel", msg: t("validationRelationLabelRequired") || "Relationship label is required" });
-    }
-  });
-
-  return errors;
-}
-
-function validateLinkEditor(link) {
-  const form = document.getElementById("linkEditorForm");
-  if (!form) return [];
-  const t = window.t || ((k) => k);
-  const errors = [];
-  const data = new FormData(form);
-
-  const kind = data.get("relKind");
-  const from = (data.get("relFrom") || "").trim();
-  const to = (data.get("relTo") || "").trim();
-  const between = (data.get("relBetween") || "").trim();
-
-  // Association links need at least one of from/to/between to describe the relationship
-  if (kind === "association" && !from && !to && !between) {
-    errors.push({ field: "relFrom", msg: t("validationAssociationDescriptorRequired") || "At least one of From / To / Between is required" });
-  }
-
-  // Source and target must be different people
-  const ends = linkEnds(link);
-  if (ends.sourceId === ends.targetId) {
-    errors.push({ field: "relKind", msg: t("validationNoSelfLink") || "Cannot link a person to themselves" });
-  }
-
-  return errors;
-}
-
-function savePersonEditor(personId) {
-  const form = document.getElementById("personEditorForm");
-  if (!form) return;
-
-  // Clear previous validation styling
-  form.querySelectorAll("input, select, textarea").forEach((f) => {
-    f.style.borderColor = "";
-    f.title = "";
-  });
-
-  const errors = validatePersonEditor(personId);
-  if (errors.length > 0) {
-    errors.forEach((err) => {
-      const field = form.querySelector('[name="' + err.field + '"]');
-      if (field) {
-        field.style.borderColor = "var(--danger)";
-        field.title = err.msg;
-      }
-    });
-    alert(errors.map((e) => e.msg).join("\n"));
-    return;
-  }
-
-  const data = new FormData(form);
-
-  const person = allNodes.find((n) => n.id === personId);
-  if (!person) return;
-
-  // Identity
-  person.name = data.get("name") || person.name;
-  person.sex = data.get("sex") || null;
-  person.birth = person.birth || { date: null, place: null };
-  person.birth.date = data.get("birthDate") || null;
-  person.birth.place = data.get("birthPlace") || null;
-  person.death = person.death || { date: null, place: null, status: true };
-  person.death.date = data.get("deathDate") || null;
-  person.death.place = data.get("deathPlace") || null;
-  person.occupation = data.get("occupation") || null;
-  person.death.status = data.get("deathStatus") === "alive" ? false : true;
-
-  // Aliases
-  const aliasInputs = form.querySelectorAll('input[name="aliases"]');
-  person.nicknames = Array.from(aliasInputs).map((i) => i.value.trim()).filter(Boolean);
-  person.nickname = person.nicknames.length ? person.nicknames.join(" · ") : null;
-
-  // Quotes
-  const quoteTextareas = form.querySelectorAll('textarea[name="quotes"]');
-  person.quotes = Array.from(quoteTextareas).map((t) => t.value.trim()).filter(Boolean);
-
-  // Events
-  const eventRows = form.querySelectorAll(".editor-item-row");
-  person.events = [];
-  eventRows.forEach((row) => {
-    const type = row.querySelector('input[name="eventType"]')?.value.trim();
-    const date = row.querySelector('input[name="eventDate"]')?.value.trim();
-    const place = row.querySelector('input[name="eventPlace"]')?.value.trim();
-    const note = row.querySelector('textarea[name="eventNote"]')?.value.trim();
-    if (!type && !date && !place && !note) return;
-    person.events.push({ value: "", type: type || null, date: date || null, place: place || null, notes: note ? [note] : [] });
-  });
-
-  // Traits/notes from textareas
-  const setNote = (label, name) => {
-    const val = form.querySelector(`textarea[name="${name}"]`)?.value.trim();
-    const idx = person.notes.findIndex((n) => String(n).toLowerCase().startsWith(label.toLowerCase()));
-    const line = label + " : " + val;
-    if (val) {
-      if (idx >= 0) person.notes[idx] = line;
-      else person.notes.push(line);
-    } else if (idx >= 0) {
-      person.notes.splice(idx, 1);
-    }
-  };
-  setNote("traits physiques", "physicalTraits");
-  setNote("traits mentaux", "mentalTraits");
-  setNote("r\u00f4le", "role");
-  setNote("opinions", "opinions");
-  setNote("actions d\u00e9cisives principales", "decisiveActions");
-
-  // Relationships
-  const relItems = form.querySelectorAll(".relationship-item");
-  const seenLinkIds = new Set();
-  relItems.forEach((item) => {
-    const linkId = item.getAttribute("data-link-id") || "";
-    const otherId = item.querySelector('select[name="relOther"]')?.value.trim();
-    const label = item.querySelector('input[name="relLabel"]')?.value.trim();
-    const between = item.querySelector('input[name="relBetween"]')?.value.trim();
-    const kind = item.querySelector('input[name="relKind"]')?.value.trim();
-    const dir = item.querySelector('select[name="relDir"]')?.value || "out";
-
-    if (!otherId) return;
-
-    const isNew = !linkId || linkId.startsWith("new-");
-    if (isNew) {
-      const newId = "@N" + String(Math.floor(Math.random() * 100000)).padStart(5, "0") + "@";
-      masterLinks().push({
-        id: newId,
-        source: dir === "out" ? personId : otherId,
-        target: dir === "out" ? otherId : personId,
-        pairLabel: label || null,
-        between: between || null,
-        kind: kind || null,
-        label: label || null,
-      });
-    } else {
-      seenLinkIds.add(linkId);
-      const link = allLinks.find((l) => l.id === linkId);
-      if (link) {
-        const ends = linkEnds(link);
-        const isSource = ends.sourceId === personId;
-        link.source = dir === "out" ? personId : otherId;
-        link.target = dir === "out" ? otherId : personId;
-        link.pairLabel = label || null;
-        link.between = between || null;
-        link.kind = kind || null;
-        link.label = label || null;
-      }
-    }
-  });
-
-  // Remove deleted links
-  relItems.forEach((item) => {
-    const linkId = item.getAttribute("data-link-id") || "";
-    if (linkId && !seenLinkIds.has(linkId)) {
-      const idx = masterLinks().findIndex((l) => l.id === linkId);
-      if (idx >= 0) masterLinks().splice(idx, 1);
-    }
-  });
-
-  // First mentions
-  const firstMentionTextareas = form.querySelectorAll('textarea[name="firstMentions"]');
-  person.firstMentions = Array.from(firstMentionTextareas).map((t) => t.value.trim()).filter(Boolean);
-
-  // Visible from
-  const bookIndex = form.querySelector('input[name="visibleBookIndex"]')?.value.trim();
-  const chapterIndex = form.querySelector('input[name="visibleChapterIndex"]')?.value.trim();
-  const pageHint = form.querySelector('input[name="visiblePageHint"]')?.value.trim();
-  const chapterPct = form.querySelector('input[name="visibleChapterPct"]')?.value.trim();
-  const chStartPage = form.querySelector('input[name="visibleChStartPage"]')?.value.trim();
-  const chEndPage = form.querySelector('input[name="visibleChEndPage"]')?.value.trim();
-  if (bookIndex || chapterIndex || pageHint || chapterPct || chStartPage || chEndPage) {
-    person.visibleFrom = {
-      book_index: bookIndex ? Number(bookIndex) : null,
-      chapter_index: chapterIndex ? Number(chapterIndex) : null,
-      page_hint: pageHint ? Number(pageHint) : null,
-      chapter_pct: chapterPct ? Number(chapterPct) : null,
-      ch_start_page: chStartPage ? Number(chStartPage) : null,
-      ch_end_page: chEndPage ? Number(chEndPage) : null,
-    };
-  } else {
-    person.visibleFrom = null;
-  }
-
-  dirty = true;
-  window.dirty = true;
-  // Serialize and sync current chapter
-  const applyAcross = form.querySelector('input[name="applyAcrossSeries"]')?.checked === true;
-  const currentGedFile = lastImportedGedName || "";
-  const currentDir = currentGedFile ? currentGedFile.split("/").slice(0, -1).join("/") : "";
-
-  const serializedGed = serializeToGedcom(allNodes, masterLinks() || []);
-  const sidecar = serializeToSidecar({ nodes: allNodes, links: masterLinks() || [] }, window.currentSidecar || {});
-  const syncBody = { ged: serializedGed, sidecar: sidecar };
-
-  const doSync = (gedText, seriesSlug, fileLabel) => {
-    const token = companionToken();
-    return fetch("/api/live/sync" + (token ? `?token=${encodeURIComponent(token)}` : ""), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...syncBody, ged: gedText, series_slug: seriesSlug || "series" })
-    });
-  };
-
-  doSync(serializedGed, null, currentGedFile).then(async () => {
-    if (!applyAcross) {
-      editingPersonId = null;
-      rebuildCurrentGraph();
-      hideCharacterSheet();
-      return;
-    }
-
-    // Apply the same edits across all chapter files in the same book directory
-    try {
-      const listRes = await fetch("/ged");
-      const gedFiles = await listRes.json();
-      const chapterFiles = (gedFiles || []).filter((f) => {
-        const norm = f.startsWith("/ged/") ? f : "/ged/" + f.replace(/^\/+/, "");
-        return norm.startsWith(currentDir + "/") && norm !== currentGedFile;
-      });
-
-      for (const chFile of chapterFiles) {
-        const norm = chFile.startsWith("/ged/") ? chFile : "/ged/" + chFile.replace(/^\/+/, "");
-        const res = await fetch(resolveAppUrl(norm));
-        if (!res.ok) continue;
-        const gedText = await res.text();
-        const parsed = parseGedcom(gedText);
-        const targetPerson = parsed.nodes.find((n) => n.id === personId);
-        if (!targetPerson) continue;
-
-        // Apply the same field changes
-        targetPerson.name = person.name;
-        targetPerson.sex = person.sex;
-        targetPerson.birth = person.birth ? { ...person.birth } : null;
-        targetPerson.death = person.death ? { ...person.death } : null;
-        targetPerson.occupation = person.occupation;
-        targetPerson.nicknames = person.nicknames ? [...person.nicknames] : null;
-        targetPerson.nickname = person.nickname;
-        targetPerson.quotes = person.quotes ? [...person.quotes] : null;
-        targetPerson.events = person.events ? [...person.events.map((e) => ({ ...e }))] : null;
-        targetPerson.notes = person.notes ? [...person.notes] : null;
-
-        const chSerialized = serializeToGedcom(parsed.nodes, parsed.links || []);
-        await fetch("/api/live/write-ged-chapter" + (companionToken() ? `?token=${encodeURIComponent(companionToken())}` : ""), {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ path: norm, ged: chSerialized })
-        });
-      }
-    } catch (err) {
-      console.error("Cross-series apply failed:", err);
-    }
-
-    editingPersonId = null;
-    rebuildCurrentGraph();
-    hideCharacterSheet();
-  });
-}
-
-function deletePerson(personId) {
-  const matchesLink = (l) => {
-    const e = linkEnds(l);
-    return e.sourceId === personId || e.targetId === personId;
-  };
-  // Remove the person and every link involving them across every store,
-  // so deleted data does not survive in a store that getFilteredGraphData
-  // reads directly (window.allLinks / importedFullLinks / importedFullNodes).
-  window.allNodes = (window.allNodes || []).filter((n) => n.id !== personId);
-  allNodes = (allNodes || []).filter((n) => n.id !== personId);
-  importedFullNodes = (importedFullNodes || []).filter((n) => n.id !== personId);
-  window.allLinks = (window.allLinks || []).filter((l) => !matchesLink(l));
-  allLinks = (allLinks || []).filter((l) => !matchesLink(l));
-  importedFullLinks = (importedFullLinks || []).filter((l) => !matchesLink(l));
-
-  // Clear focus if the deleted person (or a link to them) was focused.
-  if (lastFocusedNode && lastFocusedNode.id === personId) lastFocusedNode = null;
-  if (lastFocusedLink) {
-    const e = linkEnds(lastFocusedLink);
-    if (e.sourceId === personId || e.targetId === personId) lastFocusedLink = null;
-  }
-
-  const nodes = masterNodes();
-  const links = masterLinks();
-  dirty = true;
-  window.dirty = true;
-  const serializedGed = serializeToGedcom(nodes, links);
-  const sidecar = serializeToSidecar({ nodes, links }, window.currentSidecar || {});
-  fetch("/api/live/sync" + (companionToken() ? `?token=${encodeURIComponent(companionToken())}` : ""), {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ged: serializedGed, sidecar: sidecar })
-  }).then(() => {
-    dirty = false;
-    window.dirty = false;
-    releaseEditLock();
-    rebuildCurrentGraph();
-    hideCharacterSheet();
-  });
-}
-
-function addPerson() {
-  const nodes = masterNodes();
-  // Generate new ID
-  const ids = nodes.map((n) => n.id).filter((id) => /^@I\d+@$/.test(id));
-  let maxNum = 0;
-  ids.forEach((id) => {
-    const m = id.match(/^@I(\d+)@$/);
-    if (m) maxNum = Math.max(maxNum, Number(m[1]));
-  });
-  const newId = "@I" + String(maxNum + 1).padStart(4, "0") + "@";
-  const newPerson = {
-    id: newId,
-    name: "New Person",
-    sex: null,
-    birth: null,
-    death: null,
-    occupation: null,
-    nicknames: [],
-    nickname: null,
-    quotes: [],
-    events: [],
-    notes: [],
-    firstMentions: [],
-    visibleFrom: null,
-    associations: [],
-  };
-  nodes.push(newPerson);
-  dirty = true;
-  window.dirty = true;
-  openPersonEditor(newPerson);
-}
-
-function masterNodes() {
-  return window.allNodes?.length ? window.allNodes : allNodes;
-}
-
 // Dirty flag visual indicator + beforeunload warning
 window.addEventListener("beforeunload", (event) => {
   if (dirty) {
@@ -13753,7 +12685,6 @@ window.addEventListener("beforeunload", (event) => {
 });
 
 // Update visual indicator when dirty state changes
-const _origDirtySetter = Object.getOwnPropertyDescriptor(window, "dirty");
 // Poll for dirty state changes to update UI
 setInterval(() => {
   const indicator = document.getElementById("dirtyIndicator");
@@ -13775,82 +12706,38 @@ setInterval(() => {
   }
 }, 500);
 
-async function pushEditToServer() {
-  if (!dirty) return;
-  const serializedGed = serializeToGedcom(allNodes, masterLinks() || []);
-  const sidecar = serializeToSidecar({ nodes: allNodes, links: masterLinks() || [] }, window.currentSidecar || {});
-  try {
-    const res = await fetch("/api/live/edit" + (companionToken() ? `?token=${encodeURIComponent(companionToken())}` : ""), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ged: serializedGed, sidecar: sidecar, series_slug: "series" })
-    });
-    if (res.ok) {
-      dirty = false;
-      window.dirty = false;
-    }
-  } catch (e) {
-    console.error("Auto-save failed:", e);
-  }
-}
-
-function scheduleAutoSave() {
-  if (autoSaveTimer) clearTimeout(autoSaveTimer);
-  autoSaveTimer = setTimeout(() => {
-    pushEditToServer();
-  }, 30000);
-}
-
-async function loadServerEdits() {
-  try {
-    const res = await fetch("/api/live/edit/status?series_slug=series");
-    if (!res.ok) return;
-    const status = await res.json();
-    if (status.has_unsynced_edits) {
-      // Load the server's .ged
-      const gedRes = await fetch("/ged/series.ged", { cache: "no-store" });
-      if (gedRes.ok) {
-        const gedText = await gedRes.text();
-        const parsed = parseGedcom(gedText);
-        allNodes = parsed.nodes;
-        allLinks = parsed.links;
-        window.allNodes = allNodes;
-        window.allLinks = parsed.links;
-        rebuildCurrentGraph();
-      }
-    }
-  } catch (e) {
-    console.error("Load server edits failed:", e);
-  }
-}
-
-// Schedule auto-save whenever dirty becomes true
-const _origDirtyCheck = setInterval(() => {
-  if (dirty && !autoSaveTimer) {
-    scheduleAutoSave();
-  }
-}, 1000);
-
-async function pushToDevice() {
+async function syncData() {
   const t = window.t || ((k) => k);
+  const token = companionToken() ? `?token=${encodeURIComponent(companionToken())}` : "";
+
+  // 1. Check server state for conflicts
+  let serverState = null;
   try {
-    const res = await fetch("/api/live/push-to-device" + (companionToken() ? `?token=${encodeURIComponent(companionToken())}` : ""), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ series_slug: "series" })
-    });
-    const data = await res.json();
-    if (data.ok) {
-      alert(t("pushToDeviceSuccess") || "Pushed to device successfully");
-    } else {
-      alert(t("pushToDeviceFailed") || "Push failed: " + (data.error || "unknown"));
+    const res = await fetch("/api/live/state" + token, { cache: "no-store" });
+    if (res.ok) {
+      const data = await res.json();
+      serverState = data.state;
     }
   } catch (e) {
-    alert(t("pushToDeviceFailed") || "Push failed: " + e.message);
+    console.error("Sync: failed to read server state:", e);
+    alert(t("syncFailed") || "Sync failed: could not reach server");
+    return;
+  }
+
+  window._conflictActive = Boolean(serverState && serverState.conflict);
+  if (serverState && serverState.conflict) {
+    showConflictModal(serverState);
+    return;
+  }
+
+  // 2. Pull from server (edits are sent as soon as they are saved)
+  try {
+    await window.graphDocument.reload();
+  } catch (e) {
+    console.error("Sync: reload failed:", e);
+    alert(t("syncFailed"));
   }
 }
-
-window.pushToDevice = pushToDevice;
 
 async function checkConflict() {
   try {
@@ -13863,7 +12750,8 @@ async function checkConflict() {
     const data = await res.json();
     const state = data.state;
     window._conflictActive = Boolean(state && state.conflict);
-    if (state && state.conflict) {
+    // Never replace an open editor: the next check shows it once that is closed
+    if (state && state.conflict && !editingPersonId) {
       showConflictModal(state);
     }
   } catch (e) {
@@ -13909,22 +12797,11 @@ async function resolveConflict(resolution) {
     const res = await fetch("/api/live/resolve" + (companionToken() ? `?token=${encodeURIComponent(companionToken())}` : ""), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ resolution, series_slug: "series" })
+      body: JSON.stringify({ resolution, series_slug: window.__liveState?.series_slug || "series" })
     });
     if (res.ok) {
-      if (resolution === "plugin") {
-        // Reload from server
-        const gedRes = await fetch("/ged/series.ged", { cache: "no-store" });
-        if (gedRes.ok) {
-          const gedText = await gedRes.text();
-          const parsed = parseGedcom(gedText);
-          allNodes = parsed.nodes;
-          allLinks = parsed.links;
-          window.allNodes = allNodes;
-          window.allLinks = parsed.links;
-          rebuildCurrentGraph();
-        }
-      }
+      window._conflictActive = false;
+      await window.graphDocument.reload();
       hideCharacterSheet();
     }
   } catch (e) {
@@ -13937,7 +12814,4 @@ setInterval(checkConflict, 15000);
 
 window.checkConflict = checkConflict;
 window.resolveConflict = resolveConflict;
-
-window.openPersonEditor = openPersonEditor;
-window.deletePerson = deletePerson;
-window.addPerson = addPerson;
+window.syncData = syncData;

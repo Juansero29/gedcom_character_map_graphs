@@ -6,6 +6,7 @@ const { execFile } = require("child_process");
 const { promisify } = require("util");
 const crypto = require("crypto");
 
+const GedPatch = require("./public/ged-patch.js");
 const execFileAsync = promisify(execFile);
 const app = express();
 const PORT = Number(process.env.PORT || 3000) || 3000;
@@ -92,6 +93,26 @@ function readJson(filePath, fallback) {
   }
 }
 
+/**
+ * Edits made on the website that the plugin has not taken in yet. Its snapshots do
+ * not contain them, so they are replayed on each one until it acknowledges them.
+ */
+function editsPath(dir, slug) {
+  return path.join(dir, `${slug}.edits.json`);
+}
+
+function pendingEdits(dir, slug) {
+  const saved = readJson(editsPath(dir, slug), []);
+  return Array.isArray(saved) ? saved : [];
+}
+
+function withEdits(ged, sidecar, edits) {
+  if (!edits.length) return { ged, sidecar, complete: true };
+  const doc = GedPatch.parse(ged);
+  const complete = GedPatch.applyEdits(doc, sidecar, edits);
+  return { ged: GedPatch.stringify(doc), sidecar, complete };
+}
+
 app.post("/api/live/sync", (req, res) => {
   if (!requireToken(req, res)) return;
   const body = req.body || {};
@@ -145,16 +166,19 @@ app.post("/api/live/sync", (req, res) => {
     return res.status(400).json({ error: "missing_ged" });
   }
   const sidePath = path.join(dir, sideName);
-  const nextSide = JSON.stringify(body.sidecar || {}, null, 2);
+  const queued = pendingEdits(dir, slug);
+  const applied = Number(body.applied_edits || 0);
+  const pending = queued.filter((edit) => Number(edit.id) > applied);
+  const next = withEdits(body.ged, body.sidecar || {}, pending);
+  const nextSide = JSON.stringify(next.sidecar, null, 2);
   const previousGed = fs.existsSync(gedPath) ? fs.readFileSync(gedPath, "utf8") : null;
   const previousSide = fs.existsSync(sidePath) ? fs.readFileSync(sidePath, "utf8") : null;
-  const unchanged = previousGed === body.ged && previousSide === nextSide;
-  // Conflict detection: if companion has unpushed edits and content differs, mark conflict
-  const companionHasUnsynced = Boolean(previous.has_unsynced_edits);
-  const contentDiffers = previousGed !== null && previousGed !== body.ged;
-  const conflict = companionHasUnsynced && contentDiffers;
+  const unchanged = previousGed === next.ged && previousSide === nextSide;
+  if (pending.length !== queued.length) {
+    fs.writeFileSync(editsPath(dir, slug), JSON.stringify(pending, null, 2));
+  }
   if (!unchanged) {
-    fs.writeFileSync(gedPath, body.ged);
+    fs.writeFileSync(gedPath, next.ged);
     fs.writeFileSync(sidePath, nextSide);
   }
   const state = {
@@ -181,7 +205,9 @@ app.post("/api/live/sync", (req, res) => {
       : new Date().toISOString(),
     position_updated_at: new Date().toISOString(),
     snapshot_pending: false,
-    conflict: conflict || Boolean(previous.conflict),
+    pending_edits: pending.length,
+    has_unsynced_edits: pending.length > 0,
+    conflict: false,
   };
   fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(state, null, 2));
   fs.writeFileSync(path.join(DATA_DIR, "live", "latest.json"), JSON.stringify(state));
@@ -221,6 +247,20 @@ app.post("/api/live/edit", (req, res) => {
   const sideName = `${slug}.xray.json`;
   const gedPath = path.join(dir, gedName);
   const sidePath = path.join(dir, sideName);
+  const queued = pendingEdits(dir, slug);
+  if (Array.isArray(body.edits)) {
+    if (!body.edits.length || !fs.existsSync(gedPath)) {
+      return res.status(400).json({ error: "nothing_to_edit" });
+    }
+    const next = withEdits(fs.readFileSync(gedPath, "utf8"), readJson(sidePath, {}), body.edits);
+    if (!next.complete) return res.status(409).json({ error: "missing_person" });
+    // Clock-based, so ids keep growing even if this file is ever lost
+    let id = Math.max(Date.now(), ...queued.map((edit) => Number(edit.id) + 1));
+    body.edits.forEach((edit) => queued.push({ ...edit, id: id++ }));
+    fs.writeFileSync(editsPath(dir, slug), JSON.stringify(queued, null, 2));
+    body.ged = next.ged;
+    body.sidecar = next.sidecar;
+  }
   if (!body.ged || typeof body.ged !== "string") {
     return res.status(400).json({ error: "missing_ged" });
   }
@@ -245,6 +285,7 @@ app.post("/api/live/edit", (req, res) => {
     position_updated_at: new Date().toISOString(),
     snapshot_pending: false,
     has_unsynced_edits: true,
+    pending_edits: queued.length,
   };
   fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(state, null, 2));
   fs.writeFileSync(path.join(DATA_DIR, "live", "latest.json"), JSON.stringify(state));
@@ -272,6 +313,14 @@ app.get("/api/live/sync/updated", (req, res) => {
   const dir = seriesDir(slug);
   const state = readJson(path.join(dir, "state.json"), null);
   if (!state) return res.status(404).json({ error: "no_state" });
+  if (req.query.edits_only === "1") {
+    return res.json({
+      ok: true,
+      series_slug: slug,
+      revision: Number(state.revision || 0),
+      edits: pendingEdits(dir, slug),
+    });
+  }
   const gedPath = path.join(dir, state.ged || `${slug}.ged`);
   const sidePath = path.join(dir, state.sidecar || `${slug}.xray.json`);
   if (!fs.existsSync(gedPath)) return res.status(404).json({ error: "no_ged" });

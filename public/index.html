@@ -23,7 +23,7 @@
       href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css"
     />
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-    <link rel="stylesheet" href="styles.css?v=20261228b" />
+    <link rel="stylesheet" href="styles.css?v=20261230c" />
     <script>
       (function () {
         try {
@@ -442,16 +442,16 @@
               </button>
               <button
                 type="button"
-                id="pushToDeviceBtn"
+                id="syncBtn"
                 class="place-chrome-toggle"
-                aria-label="Push to device"
-                title="Push to device"
-                onclick="pushToDevice()"
+                aria-label="Sync with Koreader"
+                title="Actualiser les données Koreader"
+                onclick="syncData()"
               >
-                <i class="fa-solid fa-mobile-screen-button" aria-hidden="true"></i>
+                <i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i>
               </button>
-               <span id="dirtyIndicator" style="display:none; width:8px; height:8px; border-radius:50%; background:var(--danger); margin-left:4px;" title="Unsaved changes"></span>
-               <span id="syncStatusIndicator" style="display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--success); margin-left:4px;" title="Synced"></span>
+<span id="dirtyIndicator" style="display:none; width:8px; height:8px; border-radius:50%; background:var(--danger); margin-left:4px;" title="Unsaved changes"></span>
+              <span id="syncStatusIndicator" style="display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--success); margin-left:4px;" title="Synced"></span>
               <button
                 type="button"
                 id="placeChromeToggle"
@@ -462,17 +462,6 @@
                 title="Show reading position"
               >
                 <i class="fa-solid fa-book-open" aria-hidden="true"></i>
-              </button>
-              <button
-                type="button"
-                id="liveRefresh"
-                class="place-chrome-toggle live-refresh"
-                data-i18n-aria="liveRefresh"
-                data-i18n-title="liveRefresh"
-                aria-label="Refresh KOReader data"
-                title="Refresh KOReader data"
-              >
-                <i class="fa-solid fa-rotate" aria-hidden="true"></i>
               </button>
               <div class="filters-anchor">
                 <button
@@ -1051,9 +1040,11 @@
 
     <script src="https://d3js.org/d3.v6.min.js"></script>
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-    <script src="i18n.js?v=20261228b"></script>
+    <script src="i18n.js?v=20261230c"></script>
     <script src="places-map.js?v=20261228a"></script>
-    <script src="graph.js?v=20261228b"></script>
+    <script src="ged-patch.js?v=20261230c"></script>
+    <script src="graph.js?v=20261230c"></script>
+    <script src="person-editor.js?v=20261230c"></script>
     <script>
       (function () {
         var loadedVersion = null;
