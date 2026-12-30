@@ -1190,7 +1190,7 @@ function beginFriezePreview(kind, id) {
     const node = narrativeRoster().find((item) => item.id === id);
     if (!node) return;
     showGraphLayoutForPerson();
-    focusNode(node);
+    focusNode(node, { frame: false }); // only passing over a name
     return;
   }
   showMapForPlace(id);
@@ -1206,7 +1206,7 @@ function endFriezePreview() {
     rebuildCurrentGraph();
   }
   if (preview.previousFocus) {
-    focusNode(preview.previousFocus);
+    focusNode(preview.previousFocus, { frame: false });
   } else {
     lastFocusedNode = null;
     lastFocusedLink = preview.previousLink || null;
@@ -1894,9 +1894,20 @@ function isAssocVisible(link) {
 
 /** Set by createGraph — redraws node transforms + link paths. */
 let redrawGraphGeometry = () => {};
+/** Find new places for the labels on the lines, after people have moved for good. */
+let relabelGraphLinks = () => {};
 /** Active d3.zoom behavior + svg selection (for focus fit). */
 let graphZoom = null;
 let graphSvg = null;
+
+/**
+ * A tap on a person stops its touchend, so d3-zoom never sees that touch end and keeps the
+ * gesture open. The next moves of the view would be sent to it, and lost after a redraw.
+ */
+function dropUnfinishedZoomGesture() {
+  const node = graphSvg?.node();
+  if (node) delete node.__zooming;
+}
 
 /** Manual zoom via chrome buttons (no auto-fit on load). */
 function zoomGraphBy(factor) {
@@ -1918,6 +1929,7 @@ function visibleStageFrame() {
   const chrome = [
     container.querySelector(".place-bar:not(.is-hidden)"),
     container.querySelector(".stage-topbar"),
+    document.querySelector(".focus-chip:not(.is-hidden)"),
   ];
   chrome.forEach((el) => {
     if (!el || el.hidden) return;
@@ -2219,15 +2231,107 @@ function clearBystandersFromRing(ring, center, bystanders) {
   return spots;
 }
 
+/** Where a person stands in the layered views, as FocusLayout expects it. */
+function focusLayoutPerson(node, tie, axis = { a: 1, b: 0 }) {
+  const y = axis.a * (node.homeY ?? node.y) + axis.b;
+  return { id: node.id, x: node.homeX ?? node.x, y, half: estimateNodeLabelHalfWidth(node), tie };
+}
+
 /**
- * On focus: separate stacked ASSO (lanes) and frame the neighborhood.
- * Layered layouts keep the packed tree — a radial fan was stacking labels
- * on top of unrelated nodes. Force layout still uses a ring fan.
+ * Heights of the layered views while a person is selected: y -> a * y + b. Years far apart are
+ * brought closer, all by the same factor and around the person, so the axis stays true.
  */
-function applyFocusNeighborSpread(egoId, { animate = true } = {}) {
+let focusAxis = { a: 1, b: 0 };
+
+function focusAxisFor(egoY, neighbors) {
+  const frame = visibleStageFrame();
+  if (!frame || !neighbors.length) return { a: 1, b: 0 };
+  const reach = Math.max(...neighbors.map((n) => Math.abs((n.homeY ?? n.y) - egoY)));
+  // What a view centered on the person can show at the smallest readable size
+  const room = ((frame.bottom - frame.top - 24) * 0.75) / 0.85 - 60;
+  const a = Math.max(0.12, Math.min(1, room / Math.max(reach, 1)));
+  return { a, b: egoY * (1 - a) };
+}
+
+function drawFocusAxis({ a, b }) {
+  focusAxis = { a, b };
+  d3.selectAll(".timeline-axis .timeline-guide, .timeline-axis .timeline-label").each(function () {
+    const label = this.classList.contains("timeline-label");
+    const names = label ? ["y"] : ["y1", "y2"];
+    if (this.dataset.y == null) this.dataset.y = String(Number(this.getAttribute(names[0])) - (label ? 4 : 0));
+    const y = a * Number(this.dataset.y) + b + (label ? 4 : 0);
+    names.forEach((name) => this.setAttribute(name, y));
+  });
+}
+
+/** How each direct relation is tied to the person: it decides on which side they go. */
+function focusTies(egoId, neighborIds) {
+  const ties = new Map([...neighborIds].map((id) => [id, "other"]));
+  (allLinks || []).forEach((l) => {
+    if (l.type !== "family") return;
+    const { sourceId, targetId } = linkEnds(l);
+    const other = sourceId === egoId ? targetId : targetId === egoId ? sourceId : null;
+    if (!ties.has(other)) return;
+    const relation = String(l.relation || "").toLowerCase();
+    if (relation === "spouse") ties.set(other, "spouse");
+    else if (ties.get(other) !== "spouse") ties.set(other, relation === "sibling" ? "sibling" : "family");
+  });
+  return ties;
+}
+
+/** Selected person whose place in the view is still to be set after the graph was redrawn. */
+let focusToFrame = null;
+
+/**
+ * Put the selected person in the middle of the visible area, at a size where their relations
+ * fit and names can be read. Uses the places people are moving to, not where they are now.
+ */
+function frameFocusedPerson(egoId, spots, { animate = true } = {}) {
+  focusToFrame = null;
+  syncFocusChip(); // it takes a part of the view
+  const ego = (allNodes || []).find((n) => n.id === egoId);
+  const svgNode = graphSvg?.node();
+  const frame = visibleStageFrame();
+  if (!ego || !svgNode || !graphZoom || !frame) return;
+  const place = (node) => spots?.get(node.id) || { x: node.homeX ?? node.x, y: node.homeY ?? node.y };
+  const center = place(ego);
+  const { neighborIds } = focusDirectNeighborIds(egoId);
+  const layered = isLayeredLayout();
+  const boxes = (allNodes || [])
+    .filter((n) => neighborIds.has(n.id))
+    .map((n) => {
+      const spot = place(n);
+      return layered
+        ? FocusLayout.boxOf({ y: spot.y, half: estimateNodeLabelHalfWidth(n) }, spot.x)
+        : focusNameBox(n, spot.x, spot.y);
+    });
+  const view = FocusLayout.viewOf(center, boxes, {
+    width: frame.box.width - 48,
+    height: frame.bottom - frame.top - 24,
+    // A ring of twenty people says nothing when only two of them can be seen
+  }, layered ? {} : { min: 0.6 });
+  const rect = svgNode.getBoundingClientRect();
+  const next = d3.zoomIdentity
+    .translate(frame.centerX - rect.left + view.dx, frame.centerY - rect.top + view.dy)
+    .scale(view.scale)
+    .translate(-center.x, -center.y);
+  graphSvg.interrupt();
+  dropUnfinishedZoomGesture();
+  // Same time and pace as the people sliding into place, so it reads as one movement
+  if (animate) graphSvg.transition().duration(420).ease(d3.easeCubicOut).call(graphZoom.transform, next);
+  else graphSvg.call(graphZoom.transform, next);
+}
+
+/**
+ * Arrange the graph around the selected person: a ring in the free view, sideways only in the
+ * layered ones, where the height is a generation or a birth year.
+ * @param {{animate?: boolean, frame?: boolean}} options `frame` also centers the view on them
+ */
+function applyFocusNeighborSpread(egoId, { animate = true, frame = true } = {}) {
   const ego = (allNodes || []).find((n) => n.id === egoId);
   if (!ego || ego.x == null) return;
 
+  focusToFrame = null; // arranged now, so not again at the next frame
   snapshotHomePositionsIfNeeded();
   clearFocusLinkLanes();
   d3.selection().interrupt("focus-fan");
@@ -2244,27 +2348,6 @@ function applyFocusNeighborSpread(egoId, { animate = true } = {}) {
   });
   assignFocusAssoLanes(assoLinks, neighbors);
 
-  // Genealogy / chrono: preserve readable packing; only lane ASSO (never auto-zoom)
-  if (isLayeredLayout()) {
-    const hadFan = focusFanActive || (allNodes || []).some((n) => n.focusYOffset);
-    focusFanActive = false;
-    if (hadFan) {
-      (allNodes || []).forEach((node) => {
-        if (node.homeX != null) {
-          node.x = node.homeX;
-          node.targetX = node.homeTargetX ?? node.homeX;
-        }
-        node.focusYOffset = 0;
-        if (node.homeY != null) {
-          node.y = node.homeY;
-          node.fy = node.homeY;
-        }
-      });
-      redrawGraphGeometry();
-    }
-    return;
-  }
-
   clearFocusLabelPlaces();
 
   const from = new Map(
@@ -2280,7 +2363,22 @@ function applyFocusNeighborSpread(egoId, { animate = true } = {}) {
 
   // Everyone goes home, except the ring and whoever stands in its way
   const spots = new Map([[egoId, { x: egoX, y: egoY }]]);
-  if (neighbors.length) {
+  const layered = isLayeredLayout();
+  syncFocusChip(); // it takes a part of the view
+  const axisFrom = focusAxis;
+  const axis = layered ? focusAxisFor(egoY, neighbors) : { a: 1, b: 0 };
+  if (layered) {
+    const ties = focusTies(egoId, neighborIds);
+    const everybody = (allNodes || []).filter((n) => n.id !== egoId);
+    FocusLayout.gather(
+      focusLayoutPerson(ego, undefined, axis),
+      everybody.filter((n) => neighborIds.has(n.id)).map((n) => focusLayoutPerson(n, ties.get(n.id), axis)),
+      everybody.filter((n) => !neighborIds.has(n.id)).map((n) => focusLayoutPerson(n, undefined, axis))
+    ).forEach((x, id) => {
+      const node = (allNodes || []).find((n) => n.id === id);
+      spots.set(id, { x, y: axis.a * (node.homeY ?? node.y) + axis.b });
+    });
+  } else if (neighbors.length) {
     const center = { x: egoX, y: egoY };
     const ring = solveFocusRing(ego, center, neighbors);
     ring.spots.forEach((spot, id) => spots.set(id, spot));
@@ -2294,9 +2392,10 @@ function applyFocusNeighborSpread(egoId, { animate = true } = {}) {
     ).forEach((spot, id) => spots.set(id, spot));
   }
 
-  focusFanEgoId = egoId;
+  focusFanEgoId = layered ? null : egoId; // only the ring straightens its lines
   focusFanProgress = 0;
   focusFanActive = true;
+  if (frame) frameFocusedPerson(egoId, spots, { animate });
 
   const applyAt = (t) => {
     focusFanProgress = t;
@@ -2311,7 +2410,11 @@ function applyFocusNeighborSpread(egoId, { animate = true } = {}) {
       const homeY = node.homeY ?? f.y - f.yo;
       node.y = homeY + node.focusYOffset;
       node.targetX = destX;
+      if (layered) node.fy = node.y;
     });
+    if (layered) drawFocusAxis({ a: axisFrom.a + (axis.a - axisFrom.a) * t, b: axisFrom.b + (axis.b - axisFrom.b) * t });
+    // The labels of the lines were placed for the previous positions
+    if (layered && t >= 1) relabelGraphLinks();
     redrawGraphGeometry({ hiddenLabels: t >= 1 });
   };
 
@@ -2342,8 +2445,10 @@ function restoreFocusNeighborSpread({ animate = true } = {}) {
   );
 
   const fromProgress = focusFanProgress;
+  const axisFrom = focusAxis;
 
   const finish = () => {
+    if (isLayeredLayout()) drawFocusAxis({ a: 1, b: 0 });
     (allNodes || []).forEach((node) => {
       if (node.homeX != null) {
         node.x = node.homeX;
@@ -2357,6 +2462,7 @@ function restoreFocusNeighborSpread({ animate = true } = {}) {
     focusFanEgoId = null;
     focusFanProgress = 0;
     clearFocusLabelPlaces();
+    if (isLayeredLayout()) relabelGraphLinks();
     redrawGraphGeometry();
     // The chapter cast is a fixed layout: physics would pull it into a knot
     if (simulation && !isChapterScope()) simulation.alpha(0.12).restart();
@@ -2384,6 +2490,7 @@ function restoreFocusNeighborSpread({ animate = true } = {}) {
         node.targetX = toX;
         if (isLayeredLayout()) node.fy = node.y;
       });
+      if (isLayeredLayout()) drawFocusAxis({ a: axisFrom.a + (1 - axisFrom.a) * t, b: axisFrom.b * (1 - t) });
       redrawGraphGeometry({ hiddenLabels: false });
     })
     .on("end", finish);
@@ -2607,10 +2714,22 @@ function rebuildCurrentGraph() {
       }
     : null;
 
+  // With a person selected, a redrawn graph must not throw everybody somewhere else
+  const before = focusedId ? new Map((allNodes || []).filter((n) => n.x != null).map((n) => [n.id, n])) : new Map();
+  const egoBefore = before.get(focusedId);
+  const heldAt = egoBefore && graphSvg?.node() ? d3.zoomTransform(graphSvg.node()).apply([egoBefore.x, egoBefore.y]) : null;
+  const startAt = (id) => {
+    if (!egoBefore) return {};
+    const known = before.get(id);
+    if (known) return { startX: known.homeX ?? known.x, startY: known.homeY ?? known.y };
+    return { startX: (egoBefore.homeX ?? egoBefore.x) + (Math.random() - 0.5) * 120, startY: (egoBefore.homeY ?? egoBefore.y) + (Math.random() - 0.5) * 120 };
+  };
+
   const filtered = getFilteredGraphData();
   createGraph({
     nodes: filtered.nodes.map((n) => ({
       ...n,
+      ...startAt(n.id),
       fx: null,
       fy: null,
       vx: 0,
@@ -2632,6 +2751,12 @@ function rebuildCurrentGraph() {
     if (!lastFocusedNode) {
       // Focused character hidden by filters — clear pin, keep modal closed later
       lastFocusedNode = null;
+    } else if (heldAt) {
+      // Keep them under the pointer: the move to the middle starts from there
+      const { k } = d3.zoomTransform(graphSvg.node());
+      const next = d3.zoomIdentity.translate(heldAt[0] - k * lastFocusedNode.x, heldAt[1] - k * lastFocusedNode.y).scale(k);
+      graphSvg.interrupt();
+      graphSvg.call(graphZoom.transform, next);
     }
   }
   if (focusedLink) {
@@ -2801,6 +2926,28 @@ function assignGenerations(nodes, links) {
       );
       if (next > (componentGen.get(childRoot) ?? 0) && next <= maxGen) {
         componentGen.set(childRoot, next);
+        changed = true;
+      }
+    });
+  }
+
+  // Counted from the oldest ancestors, a parent whose own parents are unknown is in the first
+  // generation, however late their children come. Bring them just above their eldest child.
+  const componentChildren = new Map();
+  componentParents.forEach((parents, childRoot) => {
+    parents.forEach((delta, parentRoot) => {
+      if (!componentChildren.has(parentRoot)) componentChildren.set(parentRoot, []);
+      componentChildren.get(parentRoot).push([childRoot, delta]);
+    });
+  });
+  changed = true;
+  guard = 0;
+  while (changed && guard++ < maxIter) {
+    changed = false;
+    componentChildren.forEach((children, parentRoot) => {
+      const latest = Math.min(...children.map(([child, delta]) => (componentGen.get(child) ?? 0) - delta));
+      if (latest > (componentGen.get(parentRoot) ?? 0)) {
+        componentGen.set(parentRoot, latest);
         changed = true;
       }
     });
@@ -5117,8 +5264,8 @@ function createGraph(data) {
       n.fy = null;
       n.fx = null;
       n.targetX = null;
-      n.x = worldCenterX + (Math.random() - 0.5) * layoutWidth * 0.55;
-      n.y = height / 2 + (Math.random() - 0.5) * height * 0.45;
+      n.x = n.startX ?? worldCenterX + (Math.random() - 0.5) * layoutWidth * 0.55;
+      n.y = n.startY ?? height / 2 + (Math.random() - 0.5) * height * 0.45;
     }
   });
   if (isLayeredLayout(layoutMode)) {
@@ -5155,6 +5302,7 @@ function createGraph(data) {
   focusFanActive = false;
   focusFanEgoId = null;
   focusFanProgress = 0;
+  focusAxis = { a: 1, b: 0 };
   chapterLinkShown = null;
   if (chapterView) {
     // This layout is final: remember it as home for the focus fan
@@ -5218,6 +5366,11 @@ function createGraph(data) {
     });
   svg.call(zoom)
     .on("dblclick.zoom", null);
+  // The new drawing starts where the view was with a person selected, else from the origin:
+  // the zoom remembers its last position, which has to match what is on screen
+  dropUnfinishedZoomGesture();
+  if (!lastFocusedNode) svg.node().__zoom = d3.zoomIdentity;
+  zoomRoot.attr("transform", d3.zoomTransform(svg.node()));
   graphZoom = zoom;
   graphSvg = svg;
   svg.on("click.clearFocus", (event) => {
@@ -5828,7 +5981,7 @@ function createGraph(data) {
         event.preventDefault();
         clearHoverPreview(tooltip);
         cancelHoverRestore();
-        focusNode(d);
+        focusNode(d, { arrange: false });
         showFamilyCore(d.id);
         touchSuppressClick = true;
         setTimeout(() => {
@@ -5887,15 +6040,15 @@ function createGraph(data) {
     if (lastFocusedNode?.id === d.id) {
       clearTimeout(nodeClickTimer);
       nodeClickTimer = setTimeout(() => {
-        runFocus();
+        runFocus({ arrange: false });
         showFamilyCore(d.id);
       }, NODE_CLICK_DELAY_MS);
       return;
     }
 
     clearTimeout(nodeClickTimer);
-    runFocus({ redraw: false });
-    // New people move the graph: wait, or the second click of a double-click would miss
+    runFocus({ redraw: false, arrange: false });
+    // The view and the people move then: wait, or the second click of a double-click would miss
     nodeClickTimer = setTimeout(() => {
       nodeClickTimer = null;
       showFamilyCore(d.id);
@@ -5953,6 +6106,7 @@ function createGraph(data) {
     });
   };
   redrawGraphGeometry();
+  relabelGraphLinks = () => {};
   if (chapterLinkLabels) {
     const samplePath = (path, along) => {
       try {
@@ -5972,16 +6126,20 @@ function createGraph(data) {
         return null;
       }
     };
-    placeChapterLinkLabels(
-      chapterLinkLabels,
-      data.nodes,
-      linkEndNode,
-      (label, along) => samplePath(labelPath(label), along),
-      [...pathByLink].map(([datum, path]) => ({
-        link: datum,
-        sample: (along) => samplePath(path, along),
-      }))
-    );
+    relabelGraphLinks = () => {
+      link.attr("d", linkPath);
+      placeChapterLinkLabels(
+        chapterLinkLabels,
+        data.nodes,
+        linkEndNode,
+        (label, along) => samplePath(labelPath(label), along),
+        [...pathByLink].map(([datum, path]) => ({
+          link: datum,
+          sample: (along) => samplePath(path, along),
+        }))
+      );
+    };
+    relabelGraphLinks();
     redrawGraphGeometry();
     syncChapterLinkLabelVisibility();
   }
@@ -6046,7 +6204,14 @@ function createGraph(data) {
     }
   });
 
-  if (chapterView) {
+  // The view goes to the selected person when there is one, otherwise to the whole chapter
+  focusToFrame = data.nodes.some((n) => n.id === lastFocusedNode?.id) ? lastFocusedNode.id : null;
+  if (focusToFrame) {
+    requestAnimationFrame(() => {
+      // Whoever asked for the new graph usually arranges it at once
+      if (focusToFrame && focusToFrame === lastFocusedNode?.id) applyFocusNeighborSpread(focusToFrame, { animate: false });
+    });
+  } else if (chapterView) {
     requestAnimationFrame(() => fitGraphNodesInView(data.nodes, width, height));
   }
 
@@ -6328,10 +6493,6 @@ function applyNodeHoverPreview(d, tooltip, event) {
 
 function applyLinkHoverPreview(d, tooltip, event) {
   if (!d || !isPinnedLink(d)) return false;
-  // Fat link-hit strokes sit around nodes. While a character is focused,
-  // relation flyouts come from hovering other nodes only — otherwise leaving
-  // a neighbor immediately re-enters a link-hit and the flyout sticks.
-  if (lastFocusedNode && !lastFocusedLink) return false;
   const key = `${linkEnds(d).sourceId}→${linkEnds(d).targetId}`;
   const now = Date.now();
   if (linkHoverThrottle.key === key && now - linkHoverThrottle.at < 60) return false;
@@ -6373,11 +6534,12 @@ function endFocusedPairHover(tooltip) {
 
 /**
  * Reliable clear: mouseleave on nodes is often stolen by fat link-hits.
- * While a pair flyout is open, any pointer position not over that neighbor
- * (and not over another node that will replace the hover) closes it.
+ * While a character is focused and a flyout is open, any pointer position not over
+ * its neighbor or its link (nor over another node, which replaces the hover) closes it.
  */
 function guardFocusedPairHover(tooltip, event) {
-  if (!pairHoverNeighborId || !lastFocusedNode || lastFocusedLink) return;
+  const onLink = activeHover?.kind === "link";
+  if ((!pairHoverNeighborId && !onLink) || !lastFocusedNode || lastFocusedLink) return;
   const src = event?.sourceEvent || event;
   const x = src?.clientX;
   const y = src?.clientY;
@@ -6389,6 +6551,11 @@ function guardFocusedPairHover(tooltip, event) {
     if (id === pairHoverNeighborId) return;
     // Different node (including ego): mouseenter handler switches the preview
     return;
+  }
+  const linkEl = onLink && el?.closest?.("path.link-hit");
+  if (linkEl) {
+    const { sourceId, targetId } = linkEnds(d3.select(linkEl).datum());
+    if (activeHover.key === `${sourceId}→${targetId}`) return;
   }
   endFocusedPairHover(tooltip);
 }
@@ -6930,14 +7097,13 @@ function enrichLinkTooltips() {
       applyLinkHoverPreview(d, tooltip, event);
     })
     .on("mousemove.hover", function (event, d) {
-      if (lastFocusedNode && !lastFocusedLink) return;
       if (!isPinnedLink(d)) return;
       placeTooltipAtPointer(tooltip, event);
     })
     .on("mouseleave.hover", function (event, d) {
-      // Character focus: link flyouts are disabled (see applyLinkHoverPreview)
-      if (lastFocusedNode && !lastFocusedLink) return;
       if (!isPinnedLink(d) && isSelectionPinned()) return;
+      // While a character is focused: close it and show their relations again
+      if (lastFocusedNode && !lastFocusedLink) return endFocusedPairHover(tooltip);
       clearHoverPreview(tooltip);
     })
     .on("touchstart.interact", function (event, d) {
@@ -8807,7 +8973,7 @@ function drag(sim) {
  * @param {{redraw?: boolean}} options `redraw: false` leaves the graph in place under the
  *   pointer; call showFamilyCore afterwards to draw the people the selection needs
  */
-function focusNode(clickedNode, { redraw = true } = {}) {
+function focusNode(clickedNode, { redraw = true, arrange = true, frame = true } = {}) {
   cancelHoverRestore();
   activeHover = null;
   pairHoverNeighborId = null;
@@ -8821,7 +8987,7 @@ function focusNode(clickedNode, { redraw = true } = {}) {
   lastFocusedLink = null;
 
   prioritizeClickOverFilters();
-  const rebuilt = redraw && syncDrawnPeople();
+  if (redraw) syncDrawnPeople();
 
   lastFocusedNode = allNodes.find((n) => n.id === id) || master;
   if (!lastFocusedNode) return;
@@ -8834,11 +9000,7 @@ function focusNode(clickedNode, { redraw = true } = {}) {
     duration: 220,
     raise: true,
   });
-  // Layered: lanes only; force: optional ring. Never auto-zoom.
-  // The chapter cast has its places at once; a larger graph fans out when it settles.
-  if (!rebuilt || isChapterScope()) {
-    applyFocusNeighborSpread(lastFocusedNode.id, { animate: true });
-  }
+  if (arrange) applyFocusNeighborSpread(lastFocusedNode.id, { animate: true, frame });
   syncKinControl();
   syncFocusChip();
 }
@@ -8847,7 +9009,7 @@ function focusNode(clickedNode, { redraw = true } = {}) {
 function showFamilyCore(personId) {
   if (lastFocusedNode?.id !== personId || focusScope === "nucleus") return;
   inviteFamilyCore(personId);
-  if (!syncDrawnPeople()) return;
+  syncDrawnPeople();
   applyFocusNeighborSpread(personId, { animate: true });
   syncKinControl();
   syncFocusChip();
@@ -8914,6 +9076,7 @@ function activateFamilyNucleus(personId, kind = "all") {
     raise: true,
     kind: nucleusKind,
   });
+  applyFocusNeighborSpread(personId, { animate: true });
   // Show nucleus on the graph (chip), not behind an open sheet
   hideCharacterSheet({ refit: false });
   syncFocusChip();
@@ -9214,7 +9377,6 @@ function bindSheetEntityLinks(root) {
       showGraphLayoutForPerson();
       focusNode(person);
       showModalContent(person);
-      scheduleCenterGraphOnNode(person);
       return;
     }
     if (entity.dataset.place) {
