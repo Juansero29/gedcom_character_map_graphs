@@ -58,6 +58,7 @@ Create it as `.env` in `xray-companion/` — `docker compose` picks it up automa
 | Container | Host path | Container path | Purpose |
 |-----------|-----------|----------------|---------|
 | companion | `./data` | `/app/data` | Persists companion config (`companion.json`) and live sync state (`data/live/`) |
+| companion | `./public/ged` | `/app/public/ged` | The demonstration library. Edits made on the website are written to these files, so they show up in git |
 
 The `data/` directory is mounted so token state and live session data survive container recreation.
 

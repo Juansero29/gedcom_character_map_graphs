@@ -132,7 +132,7 @@ Before declaring a feature done:
 
 ## 10. Common pitfalls
 
-- **Frontend edits need a Docker rebuild** — `public/` is baked into the image, not live-mounted.
+- **Frontend edits need a Docker rebuild** — `public/` is baked into the image, not live-mounted. The exception is `public/ged/`, which is mounted: library files change without a rebuild, and website edits are written to them.
 - **`allLinks` vs `allNodes`** — `allLinks` is the raw full set; `drawableLinks` is the filtered/deduplicated set used for rendering. Always filter through `isLinkInDepth` / `focusedLinkKeep` before drawing.
 - **`barePersonId` / `bareGedId`** — strip `@` from IDs before comparing; GEDCOM IDs include `@` but DOM keys don't.
 - **French-specific legacy code** — `splitChapterRolePair` splits on `" et "` and `chapterRolesDiffer` treats trailing `"e"` as a gender variant. Prefer the explicit `from`/`to`/`between` model for new data.

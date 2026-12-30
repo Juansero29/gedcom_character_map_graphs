@@ -23,8 +23,16 @@ const TABLET_ROOTS = [
 app.use(cors());
 app.use(express.json({ limit: "20mb" }));
 
-const DATA_DIR = path.join(__dirname, "data");
+const DATA_DIR = process.env.COMPANION_DATA_DIR || path.join(__dirname, "data");
 const COMPANION_FILE = path.join(DATA_DIR, "companion.json");
+/** The hand-made books. Docker mounts the project's own folder here, so edits outlive the container. */
+const LIBRARY_DIR = path.resolve(process.env.COMPANION_LIBRARY_DIR || path.join(__dirname, "public", "ged"));
+
+/** A path inside the library, or null when it would lead out of it. */
+function libraryPath(relative) {
+  const target = path.resolve(LIBRARY_DIR, String(relative || "").replace(/^[\\/]+/, ""));
+  return target.startsWith(LIBRARY_DIR + path.sep) ? target : null;
+}
 
 function ensureDataDir() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -79,10 +87,9 @@ function safeSlug(slug) {
   return clean || "series";
 }
 
+/** Where a series is kept. Only a snapshot creates the folder. */
 function seriesDir(slug) {
-  const dir = path.join(DATA_DIR, "live", safeSlug(slug));
-  fs.mkdirSync(dir, { recursive: true });
-  return dir;
+  return path.join(DATA_DIR, "live", safeSlug(slug));
 }
 
 function readJson(filePath, fallback) {
@@ -106,6 +113,104 @@ function pendingEdits(dir, slug) {
   return Array.isArray(saved) ? saved : [];
 }
 
+/** Written next to the file, then swapped in: a reader never sees half a file. */
+function saveFile(filePath, text) {
+  const temporary = `${filePath}.tmp`;
+  fs.writeFileSync(temporary, text);
+  fs.renameSync(temporary, filePath);
+}
+
+function saveState(dir, state) {
+  saveFile(path.join(dir, "state.json"), JSON.stringify(state, null, 2));
+  saveFile(path.join(DATA_DIR, "live", "latest.json"), JSON.stringify(state));
+}
+
+/**
+ * The same sidecar always gives the same text: the plugin stamps each one with the time it
+ * was sent, and writes keys and link labels in no fixed order.
+ */
+function sidecarFingerprint(sidecar) {
+  const sorted = (value) => {
+    if (Array.isArray(value)) return value.map(sorted);
+    if (!value || typeof value !== "object") return value;
+    return Object.fromEntries(Object.keys(value).sort().map((key) => [key, sorted(value[key])]));
+  };
+  const { exported_at, ...content } = sidecar || {};
+  const plain = sorted(content);
+  if (Array.isArray(plain.pair_labels)) {
+    plain.pair_labels = plain.pair_labels.map((label) => JSON.stringify(label)).sort();
+  }
+  return JSON.stringify(plain);
+}
+
+/** Edits the plugin received but could not apply. Kept until the reader dismisses them. */
+function rejectedPath(dir, slug) {
+  return path.join(dir, `${slug}.rejected.json`);
+}
+
+function rejectedEdits(dir, slug) {
+  const saved = readJson(rejectedPath(dir, slug), []);
+  return Array.isArray(saved) ? saved : [];
+}
+
+/** When each series' tablet last called, by slug. Polls are too frequent to save each one. */
+const tabletSeen = new Map();
+
+function withTablet(state) {
+  return { ...state, tablet_seen_at: tabletSeen.get(state.series_slug) || state.tablet_seen_at || null };
+}
+
+function noteTablet(slug) {
+  tabletSeen.set(slug, new Date().toISOString());
+  return tabletSeen.get(slug);
+}
+
+const HISTORY_SIZE = 10;
+const HISTORY_INTERVAL_MS = 60 * 60 * 1000;
+
+function countPeople(ged) {
+  return (String(ged || "").match(/^\s*0\s+@[^@]+@\s+INDI\b/gm) || []).length;
+}
+
+/**
+ * Keep the files about to be replaced, in history/<time>-r<revision>/. Reading changes them
+ * every few minutes, so one an hour is enough; when many people disappear at once, the
+ * fuller version is always kept.
+ */
+function archiveVersion(dir, slug, state, nextGed) {
+  try {
+    const gedPath = path.join(dir, `${slug}.ged`);
+    if (!fs.existsSync(gedPath)) return;
+    const people = countPeople(fs.readFileSync(gedPath, "utf8"));
+    if (!people) return;
+    const history = path.join(dir, "history");
+    fs.mkdirSync(history, { recursive: true });
+    const kept = () =>
+      fs.readdirSync(history).filter((name) => /^\d{8}T\d{6}Z-r\d+$/.test(name)).sort();
+    const newest = kept().pop();
+    const recent =
+      newest && Date.now() - fs.statSync(path.join(history, newest)).mtimeMs < HISTORY_INTERVAL_MS;
+    if (recent && countPeople(nextGed) >= people * 0.9) return;
+
+    const stamp = new Date().toISOString().replace(/[-:]|\.\d+/g, "");
+    const target = path.join(history, `${stamp}-r${Number(state.revision || 0)}`);
+    const temporary = `${target}.tmp`;
+    fs.rmSync(temporary, { recursive: true, force: true });
+    fs.mkdirSync(temporary);
+    [`${slug}.ged`, `${slug}.xray.json`, "state.json"].forEach((name) => {
+      const from = path.join(dir, name);
+      if (fs.existsSync(from)) fs.copyFileSync(from, path.join(temporary, name));
+    });
+    fs.renameSync(temporary, target);
+    kept().slice(0, -HISTORY_SIZE).forEach((name) => {
+      fs.rmSync(path.join(history, name), { recursive: true, force: true });
+    });
+  } catch (error) {
+    // Losing one copy must not stop the tablet from syncing
+    console.error("Could not keep the previous version:", error.message);
+  }
+}
+
 function withEdits(ged, sidecar, edits) {
   if (!edits.length) return { ged, sidecar, complete: true };
   const doc = GedPatch.parse(ged);
@@ -116,23 +221,37 @@ function withEdits(ged, sidecar, edits) {
 app.post("/api/live/sync", (req, res) => {
   if (!requireToken(req, res)) return;
   const body = req.body || {};
-  const slug = safeSlug(body.series_slug || body.series_name || "series");
+  const series = String(body.series_slug || body.series_name || "").trim();
+  if (!series) {
+    // The page follows the last series that spoke: a nameless one would blank it
+    console.warn("Refused a message without a series name");
+    return res.status(422).json({ error: "missing_series" });
+  }
+  const slug = safeSlug(series);
   const dir = seriesDir(slug);
   const gedName = `${slug}.ged`;
   const sideName = `${slug}.xray.json`;
   const gedPath = path.join(dir, gedName);
   const previous = readJson(path.join(dir, "state.json"), { revision: 0 });
   const mode = String(body.mode || "snapshot");
+  const seenAt = noteTablet(slug);
 
   if (mode === "position") {
     if (!fs.existsSync(gedPath)) {
       return res.status(409).json({ error: "need_snapshot" });
     }
+    const bookIndex = Number(body.book_index || previous.book_index || 0);
+    const chapterIndex = Number(body.chapter_index ?? previous.chapter_index ?? 0);
+    // The chapter the files were made for; before that was recorded, the last known position.
+    const held = previous.snapshot_at
+      ? { book: previous.snapshot_book, chapter: previous.snapshot_chapter }
+      : { book: previous.book_index, chapter: previous.chapter_index };
     const state = {
       ...previous,
       format: "xray-character-map-bundle",
       series_slug: slug,
       series_name: body.series_name || previous.series_name || slug,
+      tablet_seen_at: seenAt,
       book_index: Number(body.book_index || previous.book_index || 0),
       chapter_index: body.chapter_index == null || body.chapter_index === ""
         ? Number(previous.chapter_index || 0)
@@ -152,34 +271,49 @@ app.post("/api/live/sync", (req, res) => {
       updated_at: previous.updated_at || new Date().toISOString(),
       snapshot_pending:
         Boolean(body.snapshot_pending) ||
-        Number(body.book_index || previous.book_index || 0) !==
-          Number(previous.book_index || 0) ||
-        Number(body.chapter_index ?? previous.chapter_index ?? 0) !==
-          Number(previous.chapter_index ?? 0),
+        bookIndex !== Number(held.book || 0) ||
+        chapterIndex !== Number(held.chapter ?? 0),
     };
-    fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(state, null, 2));
-    fs.writeFileSync(path.join(DATA_DIR, "live", "latest.json"), JSON.stringify(state));
+    saveState(dir, state);
     return res.json({ ok: true, mode: "position", state });
   }
 
   if (!body.ged || typeof body.ged !== "string") {
     return res.status(400).json({ error: "missing_ged" });
   }
+  const previousGed = fs.existsSync(gedPath) ? fs.readFileSync(gedPath, "utf8") : null;
+  // A new book may start with nobody in it, but a tree with people never becomes empty
+  if (!countPeople(body.ged) && countPeople(previousGed)) {
+    console.warn(`Refused an empty snapshot for ${slug}`);
+    return res.status(422).json({ error: "empty_snapshot" });
+  }
+  fs.mkdirSync(dir, { recursive: true });
   const sidePath = path.join(dir, sideName);
   const queued = pendingEdits(dir, slug);
   const applied = Number(body.applied_edits || 0);
   const pending = queued.filter((edit) => Number(edit.id) > applied);
   const next = withEdits(body.ged, body.sidecar || {}, pending);
-  const nextSide = JSON.stringify(next.sidecar, null, 2);
-  const previousGed = fs.existsSync(gedPath) ? fs.readFileSync(gedPath, "utf8") : null;
-  const previousSide = fs.existsSync(sidePath) ? fs.readFileSync(sidePath, "utf8") : null;
-  const unchanged = previousGed === next.ged && previousSide === nextSide;
+  const unchanged =
+    previousGed === next.ged &&
+    sidecarFingerprint(readJson(sidePath, null)) === sidecarFingerprint(next.sidecar);
+  const failed = new Map(
+    (Array.isArray(body.failed_edits) ? body.failed_edits : []).map((item) => [Number(item.id), item.reason])
+  );
+  const refused = queued.filter((edit) => Number(edit.id) <= applied && failed.has(Number(edit.id)));
+  const rejected = rejectedEdits(dir, slug);
+  if (refused.length) {
+    refused.forEach((edit) =>
+      rejected.push({ ...edit, reason: failed.get(Number(edit.id)) || "error", rejected_at: seenAt })
+    );
+    saveFile(rejectedPath(dir, slug), JSON.stringify(rejected.slice(-50), null, 2));
+  }
   if (pending.length !== queued.length) {
-    fs.writeFileSync(editsPath(dir, slug), JSON.stringify(pending, null, 2));
+    saveFile(editsPath(dir, slug), JSON.stringify(pending, null, 2));
   }
   if (!unchanged) {
-    fs.writeFileSync(gedPath, next.ged);
-    fs.writeFileSync(sidePath, nextSide);
+    archiveVersion(dir, slug, previous, next.ged);
+    saveFile(gedPath, next.ged);
+    saveFile(sidePath, JSON.stringify(next.sidecar, null, 2));
   }
   const state = {
     format: "xray-character-map-bundle",
@@ -204,13 +338,20 @@ app.post("/api/live/sync", (req, res) => {
       ? previous.updated_at || new Date().toISOString()
       : new Date().toISOString(),
     position_updated_at: new Date().toISOString(),
+    // What the files hold, and when the tablet last confirmed it, changed or not.
+    snapshot_at: seenAt,
+    snapshot_book: Number(body.book_index || 0),
+    snapshot_chapter: Number(body.chapter_index ?? 0),
+    tablet_seen_at: seenAt,
+    sync_requested_at: null,
     snapshot_pending: false,
     pending_edits: pending.length,
+    rejected_edits: Math.min(rejected.length, 50),
     has_unsynced_edits: pending.length > 0,
-    conflict: false,
+    version: Number(previous.version || 0),
+    version_synced: Number(previous.version_synced || 0),
   };
-  fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(state, null, 2));
-  fs.writeFileSync(path.join(DATA_DIR, "live", "latest.json"), JSON.stringify(state));
+  saveState(dir, state);
   res.json({ ok: true, mode: "snapshot", state });
 });
 
@@ -222,16 +363,15 @@ app.post("/api/live/write-ged-chapter", (req, res) => {
   if (!filePath || !ged) {
     return res.status(400).json({ error: "missing_path_or_ged" });
   }
-  const gedDir = path.resolve(__dirname, "public", "ged");
-  const target = path.resolve(gedDir, filePath.replace(/^\/+/, ""));
-  if (!target.startsWith(gedDir + path.sep) && target !== gedDir) {
+  const target = libraryPath(filePath);
+  if (!target) {
     return res.status(403).json({ error: "path_outside_ged" });
   }
   if (!target.endsWith(".ged")) {
     return res.status(400).json({ error: "not_a_ged_file" });
   }
   try {
-    fs.writeFileSync(target, ged, "utf8");
+    saveFile(target, ged);
     res.json({ ok: true, path: filePath });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -247,17 +387,16 @@ app.post("/api/live/edit", (req, res) => {
   const sideName = `${slug}.xray.json`;
   const gedPath = path.join(dir, gedName);
   const sidePath = path.join(dir, sideName);
+  if (!fs.existsSync(gedPath)) return res.status(400).json({ error: "nothing_to_edit" });
   const queued = pendingEdits(dir, slug);
   if (Array.isArray(body.edits)) {
-    if (!body.edits.length || !fs.existsSync(gedPath)) {
-      return res.status(400).json({ error: "nothing_to_edit" });
-    }
+    if (!body.edits.length) return res.status(400).json({ error: "nothing_to_edit" });
     const next = withEdits(fs.readFileSync(gedPath, "utf8"), readJson(sidePath, {}), body.edits);
     if (!next.complete) return res.status(409).json({ error: "missing_person" });
     // Clock-based, so ids keep growing even if this file is ever lost
     let id = Math.max(Date.now(), ...queued.map((edit) => Number(edit.id) + 1));
     body.edits.forEach((edit) => queued.push({ ...edit, id: id++ }));
-    fs.writeFileSync(editsPath(dir, slug), JSON.stringify(queued, null, 2));
+    saveFile(editsPath(dir, slug), JSON.stringify(queued, null, 2));
     body.ged = next.ged;
     body.sidecar = next.sidecar;
   }
@@ -266,8 +405,9 @@ app.post("/api/live/edit", (req, res) => {
   }
   const previous = readJson(path.join(dir, "state.json"), { revision: 0, version: 0, version_synced: 0 });
   const nextSide = JSON.stringify(body.sidecar || {}, null, 2);
-  fs.writeFileSync(gedPath, body.ged);
-  fs.writeFileSync(sidePath, nextSide);
+  archiveVersion(dir, slug, previous, body.ged);
+  saveFile(gedPath, body.ged);
+  saveFile(sidePath, nextSide);
   const newVersion = Number(previous.version || 0) + 1;
   const state = {
     ...previous,
@@ -282,14 +422,45 @@ app.post("/api/live/edit", (req, res) => {
     version_at: new Date().toISOString(),
     version_synced: previous.version_synced || 0,
     updated_at: new Date().toISOString(),
-    position_updated_at: new Date().toISOString(),
-    snapshot_pending: false,
     has_unsynced_edits: true,
     pending_edits: queued.length,
   };
-  fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(state, null, 2));
-  fs.writeFileSync(path.join(DATA_DIR, "live", "latest.json"), JSON.stringify(state));
+  saveState(dir, state);
   res.json({ ok: true, state });
+});
+
+/**
+ * The server cannot call the tablet. It leaves a note instead, which the plugin finds in the
+ * next answer it gets, and clears by sending a snapshot.
+ */
+app.post("/api/live/request-sync", (req, res) => {
+  if (!requireToken(req, res)) return;
+  const slug = safeSlug((req.body || {}).series_slug);
+  const dir = path.join(DATA_DIR, "live", slug);
+  const state = readJson(path.join(dir, "state.json"), null);
+  if (!state) return res.status(404).json({ error: "no_state" });
+  state.sync_requested_at = new Date().toISOString();
+  saveState(dir, state);
+  res.json({ ok: true, state: withTablet(state) });
+});
+
+app.get("/api/live/edits", (req, res) => {
+  if (!requireToken(req, res)) return;
+  const slug = safeSlug(req.query.series_slug);
+  const dir = path.join(DATA_DIR, "live", slug);
+  res.json({ pending: pendingEdits(dir, slug), rejected: rejectedEdits(dir, slug) });
+});
+
+app.post("/api/live/edits/dismiss", (req, res) => {
+  if (!requireToken(req, res)) return;
+  const slug = safeSlug((req.body || {}).series_slug);
+  const dir = path.join(DATA_DIR, "live", slug);
+  const state = readJson(path.join(dir, "state.json"), null);
+  if (!state) return res.status(404).json({ error: "no_state" });
+  if (fs.existsSync(rejectedPath(dir, slug))) fs.unlinkSync(rejectedPath(dir, slug));
+  state.rejected_edits = 0;
+  saveState(dir, state);
+  res.json({ ok: true });
 });
 
 app.get("/api/live/edit/status", (req, res) => {
@@ -314,7 +485,9 @@ app.get("/api/live/sync/updated", (req, res) => {
   const state = readJson(path.join(dir, "state.json"), null);
   if (!state) return res.status(404).json({ error: "no_state" });
   if (req.query.edits_only === "1") {
+    noteTablet(slug); // only the plugin asks this
     return res.json({
+      sync_requested: Boolean(state.sync_requested_at),
       ok: true,
       series_slug: slug,
       revision: Number(state.revision || 0),
@@ -340,44 +513,12 @@ app.get("/api/live/sync/updated", (req, res) => {
   });
 });
 
-app.post("/api/live/resolve", (req, res) => {
-  if (!requireToken(req, res)) return;
-  const body = req.body || {};
-  const slug = safeSlug(body.series_slug || body.series_name || "series");
-  const dir = seriesDir(slug);
-  const state = readJson(path.join(dir, "state.json"), null);
-  if (!state) return res.status(404).json({ error: "no_state" });
-  const resolution = body.resolution;
-  if (resolution === "companion") {
-    // Keep companion version: mark as synced
-    state.conflict = false;
-    state.has_unsynced_edits = false;
-    state.version_synced = Number(state.version || 0);
-    state.version_source = "companion";
-    state.resolved_at = new Date().toISOString();
-    state.resolved_by = "companion";
-  } else if (resolution === "plugin") {
-    // Keep plugin version: accept plugin's, discard companion edits
-    state.conflict = false;
-    state.has_unsynced_edits = false;
-    state.version_synced = Number(state.version || 0);
-    state.version_source = "plugin";
-    state.resolved_at = new Date().toISOString();
-    state.resolved_by = "plugin";
-  } else {
-    return res.status(400).json({ error: "invalid_resolution" });
-  }
-  fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(state, null, 2));
-  fs.writeFileSync(path.join(DATA_DIR, "live", "latest.json"), JSON.stringify(state));
-  res.json({ ok: true, state });
-});
-
 app.get("/api/live/state", (req, res) => {
   if (!requireToken(req, res)) return;
   const latest = readJson(path.join(DATA_DIR, "live", "latest.json"), null);
   if (!latest) return res.json({ state: null });
   const fresh = readJson(path.join(seriesDir(latest.series_slug), "state.json"), latest);
-  res.json({ state: fresh });
+  res.json({ state: withTablet(fresh) });
 });
 
 app.get("/api/live/sync/updated", (req, res) => {
@@ -441,7 +582,7 @@ function getGedFiles(dir, fileList = []) {
     if (stat.isDirectory()) {
       getGedFiles(filePath, fileList);
     } else if (file.endsWith(".ged")) {
-      fileList.push(filePath.replace(path.join(__dirname, "public"), ""));
+      fileList.push(`/ged/${path.relative(LIBRARY_DIR, filePath).split(path.sep).join("/")}`);
     }
   });
   return fileList;
@@ -588,9 +729,8 @@ app.post("/api/live/push-to-device", async (req, res) => {
 });
 
 app.get("/ged", (req, res) => {
-  const gedDir = path.join(__dirname, "public", "ged");
   try {
-    const gedFiles = getGedFiles(gedDir);
+    const gedFiles = getGedFiles(LIBRARY_DIR);
     res.json(gedFiles);
   } catch (err) {
     res.status(500).send("Unable to scan directory");
@@ -599,11 +739,9 @@ app.get("/ged", (req, res) => {
 
 app.get("/ged/*", (req, res) => {
   const rel = req.params[0];
-  const candidates = [
-    path.join(__dirname, "public", rel),
-    path.join(__dirname, "public", "ged", rel),
-  ];
-  const filePath = candidates.find((p) => fs.existsSync(p));
+  const filePath = [rel, rel.replace(/^ged\//, "")]
+    .map(libraryPath)
+    .find((p) => p && fs.existsSync(p) && fs.statSync(p).isFile());
   if (!filePath) {
     return res.status(404).send("File not found");
   }
@@ -683,7 +821,7 @@ app.get("/api/koreader/file", async (req, res) => {
 
 function appAssetVersion() {
   const root = path.join(__dirname, "public");
-  const names = ["index.html", "graph.js", "i18n.js", "styles.css", "places-map.js"];
+  const names = fs.readdirSync(root).filter((name) => /\.(?:html|js|css)$/.test(name)).sort();
   const hash = require("crypto").createHash("sha1");
   names.forEach((name) => {
     try {

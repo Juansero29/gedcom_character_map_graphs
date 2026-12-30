@@ -10,6 +10,7 @@ services:
       - "${COMPANION_HOST_PORT:-3010}:3000"
     volumes:
       - ./data:/app/data
+      - ./public/ged:/app/public/ged
     environment:
       PORT: "3000"
       NODE_ENV: production

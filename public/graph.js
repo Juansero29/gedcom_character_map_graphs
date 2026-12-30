@@ -9666,11 +9666,9 @@ function formatLiveSyncTime(iso) {
 }
 
 function latestLiveSyncIso(state) {
-  const stamps = [state?.position_updated_at, state?.updated_at]
-    .map((value) => Date.parse(value || ""))
-    .filter((value) => Number.isFinite(value));
-  if (!stamps.length) return "";
-  return new Date(Math.max(...stamps)).toISOString();
+  // Only the tablet moves the position; updated_at also changes when an edit is saved here
+  const stamp = Date.parse(state?.position_updated_at || state?.updated_at || "");
+  return Number.isFinite(stamp) ? new Date(stamp).toISOString() : "";
 }
 
 function isPublicStaticHost() {
@@ -12693,125 +12691,13 @@ setInterval(() => {
   }
   const sync = document.getElementById("syncStatusIndicator");
   if (sync) {
-    if (window._conflictActive) {
-      sync.style.background = "var(--danger)";
-      sync.title = "Conflict";
-    } else if (dirty) {
+    if (dirty) {
       sync.style.background = "var(--warning, #f59e0b)";
       sync.title = "Unsaved changes";
     } else {
-      sync.style.background = "var(--success)";
-      sync.title = "Synced";
+      const { colour, text } = window.syncStatus();
+      sync.style.background = colour;
+      sync.title = text;
     }
   }
 }, 500);
-
-async function syncData() {
-  const t = window.t || ((k) => k);
-  const token = companionToken() ? `?token=${encodeURIComponent(companionToken())}` : "";
-
-  // 1. Check server state for conflicts
-  let serverState = null;
-  try {
-    const res = await fetch("/api/live/state" + token, { cache: "no-store" });
-    if (res.ok) {
-      const data = await res.json();
-      serverState = data.state;
-    }
-  } catch (e) {
-    console.error("Sync: failed to read server state:", e);
-    alert(t("syncFailed") || "Sync failed: could not reach server");
-    return;
-  }
-
-  window._conflictActive = Boolean(serverState && serverState.conflict);
-  if (serverState && serverState.conflict) {
-    showConflictModal(serverState);
-    return;
-  }
-
-  // 2. Pull from server (edits are sent as soon as they are saved)
-  try {
-    await window.graphDocument.reload();
-  } catch (e) {
-    console.error("Sync: reload failed:", e);
-    alert(t("syncFailed"));
-  }
-}
-
-async function checkConflict() {
-  try {
-    const token = companionToken();
-    const url = token
-      ? `/api/live/state?token=${encodeURIComponent(token)}`
-      : "/api/live/state";
-    const res = await fetch(url, { cache: "no-store" });
-    if (!res.ok) return;
-    const data = await res.json();
-    const state = data.state;
-    window._conflictActive = Boolean(state && state.conflict);
-    // Never replace an open editor: the next check shows it once that is closed
-    if (state && state.conflict && !editingPersonId) {
-      showConflictModal(state);
-    }
-  } catch (e) {
-    console.error("Conflict check failed:", e);
-  }
-}
-
-function showConflictModal(state) {
-  const t = window.t || ((k) => k);
-  const modal = document.getElementById("modalContainer");
-  const content = document.getElementById("modalContent");
-  modal.classList.remove("hidden");
-  document.body.style.overflow = "hidden";
-  content.innerHTML = `
-    <article class="person-editor">
-      <header class="sheet-hero">
-        <div class="sheet-hero-text">
-          <h2 class="sheet-name">${escapeHtml(t("conflictTitle"))}</h2>
-          <span class="sheet-aka">${escapeHtml(t("conflictSubtitle"))}</span>
-        </div>
-      </header>
-      <div class="editor-section">
-        <p style="margin:0 0 12px 0; color:var(--ink-soft); font-size:0.9rem;">
-          ${escapeHtml(t("conflictCompanion"))}: v${state.version || 0}, ${escapeHtml(state.version_at || "")}
-        </p>
-        <p style="margin:0 0 12px 0; color:var(--ink-soft); font-size:0.9rem;">
-          ${escapeHtml(t("conflictPlugin"))}: v${state.version_synced || 0}
-        </p>
-      </div>
-      <div class="editor-actions">
-        <button type="button" class="btn btn-primary" id="keepCompanionBtn">${escapeHtml(t("keepCompanion"))}</button>
-        <button type="button" class="btn-ghost" id="keepPluginBtn">${escapeHtml(t("keepPlugin"))}</button>
-      </div>
-    </article>
-  `;
-
-  document.getElementById("keepCompanionBtn")?.addEventListener("click", () => resolveConflict("companion"));
-  document.getElementById("keepPluginBtn")?.addEventListener("click", () => resolveConflict("plugin"));
-}
-
-async function resolveConflict(resolution) {
-  try {
-    const res = await fetch("/api/live/resolve" + (companionToken() ? `?token=${encodeURIComponent(companionToken())}` : ""), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ resolution, series_slug: window.__liveState?.series_slug || "series" })
-    });
-    if (res.ok) {
-      window._conflictActive = false;
-      await window.graphDocument.reload();
-      hideCharacterSheet();
-    }
-  } catch (e) {
-    console.error("Resolve conflict failed:", e);
-  }
-}
-
-// Poll for conflicts every 15s
-setInterval(checkConflict, 15000);
-
-window.checkConflict = checkConflict;
-window.resolveConflict = resolveConflict;
-window.syncData = syncData;

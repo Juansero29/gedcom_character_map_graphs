@@ -11,6 +11,8 @@
   --accent-hover: #14657a;
   --accent-soft: rgba(26, 127, 153, 0.12);
   --danger: #8d3f45;
+  --success: #3f7d5a;
+  --warning: #b7791f;
   --family: #c0392b;
   --shadow: 0 18px 50px rgba(10, 24, 34, 0.12);
   --shadow-soft: 0 8px 24px rgba(10, 24, 34, 0.08);
@@ -64,6 +66,8 @@ html[data-theme="dark"] {
   --accent-hover: #b7ecf8;
   --accent-soft: rgba(126, 215, 238, 0.14);
   --danger: #e0a4a8;
+  --success: #8fcfa9;
+  --warning: #e6b566;
   --family: #ff7a72;
   --shadow: 0 18px 50px rgba(0, 0, 0, 0.46);
   --shadow-soft: 0 8px 24px rgba(0, 0, 0, 0.32);
@@ -788,12 +792,12 @@ html[data-theme="dark"] .sheet-avatar {
   position: absolute;
   top: 14px;
   left: 14px;
-  right: 196px;
+  right: 300px;
   z-index: 17;
   display: flex;
   align-items: center;
   gap: 8px;
-  max-width: min(640px, calc(100% - 218px));
+  max-width: 640px;
   padding: 8px 10px;
   border-radius: 16px;
   background: color-mix(in srgb, var(--panel) 94%, var(--lift));
@@ -980,8 +984,44 @@ html[data-theme="dark"] .sheet-avatar {
 }
 
 @media (min-width: 901px) {
+  #graphContainer {
+    container: stage / inline-size;
+  }
+
   .app-shell.library-collapsed .place-bar {
     left: 156px;
+  }
+
+  /* An open sheet or library leaves too little room beside the toolbar: go under it */
+  @container stage (max-width: 820px) {
+    .place-bar,
+    .app-shell.library-collapsed .place-bar {
+      top: 66px;
+      left: 14px;
+      right: 14px;
+    }
+  }
+}
+
+/* The selected person's chip goes under the reading bar, not over its menus */
+@media (min-width: 901px) {
+  #graphContainer:has(> .place-bar:not(.is-hidden)) ~ .focus-chip {
+    top: 148px;
+  }
+
+  #graphContainer:has(> .place-bar.is-minimized:not(.is-hidden)) ~ .focus-chip {
+    top: 72px;
+  }
+}
+
+/* With the library open, the bar itself is one row lower (see above) */
+@media (min-width: 901px) and (max-width: 1160px) {
+  .app-shell:not(.library-collapsed) #graphContainer:has(> .place-bar:not(.is-hidden)) ~ .focus-chip {
+    top: 200px;
+  }
+
+  .app-shell:not(.library-collapsed) #graphContainer:has(> .place-bar.is-minimized:not(.is-hidden)) ~ .focus-chip {
+    top: 124px;
   }
 }
 
@@ -3998,23 +4038,6 @@ body.is-resizing-cols {
   flex: 0 0 auto;
 }
 
-/* —— Conflict dialog —— */
-.person-editor .sheet-hero {
-  padding: 4px 2px 14px;
-  border-bottom: 1px solid var(--line);
-}
-
-.editor-section {
-  padding: 16px 2px 0;
-}
-
-.editor-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 10px;
-  padding-top: 12px;
-}
-
 /* —— Character editor —— */
 #modalContainer.is-editing {
   width: min(560px, 46vw);
@@ -4617,16 +4640,27 @@ body.is-editing-person #graphContainer {
   cursor: default;
 }
 
+/* First row: options and number of changes. Its height is reserved, so typing never moves the buttons. */
 .pe-foot {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: auto 1fr auto auto;
   align-items: center;
-  gap: 8px;
-  padding: 12px 20px;
+  gap: 6px 8px;
+  padding: 8px 20px 12px;
   border-top: 1px solid var(--line);
 }
 
+.pe-foot > [data-act="cancel"] {
+  grid-area: 2 / 3;
+}
+
+.pe-foot > [data-save] {
+  grid-area: 2 / 4;
+}
+
 .pe-delete {
+  grid-area: 2 / 1;
+  justify-self: start;
   margin-left: -10px;
   color: var(--slate);
 }
@@ -4636,7 +4670,10 @@ body.is-editing-person #graphContainer {
 }
 
 .pe-status {
-  flex: 1 1 0;
+  grid-column: 3 / -1;
+  grid-row: 1;
+  min-height: 1.4em;
+  line-height: 1.4;
   color: var(--slate);
   font-size: 0.83rem;
   text-align: right;
@@ -4644,10 +4681,10 @@ body.is-editing-person #graphContainer {
 
 .pe-check {
   display: flex;
-  flex: 1 0 100%;
+  grid-column: 1 / 3;
+  grid-row: 1;
   align-items: center;
   gap: 8px;
-  order: -1;
   color: var(--ink-soft);
   font-size: 0.85rem;
 }
@@ -4732,4 +4769,105 @@ body.is-editing-person #graphContainer {
 
 .app-toast.is-error {
   border-color: var(--danger);
+}
+
+/* Sync window */
+.sync-dialog {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  overflow-y: auto;
+  background: color-mix(in srgb, var(--paper) 70%, transparent);
+  backdrop-filter: blur(6px);
+}
+
+.sync-dialog[hidden] {
+  display: none;
+}
+
+.sync-card {
+  width: min(440px, 100%);
+  display: grid;
+  gap: 14px;
+  padding: 22px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+
+.sync-card h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.2rem;
+}
+
+.sync-steps {
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+  list-style: none;
+}
+
+.sync-step {
+  display: grid;
+  grid-template-columns: 22px 1fr;
+  gap: 8px;
+  align-items: baseline;
+  color: var(--ink-soft);
+}
+
+.sync-step.is-active,
+.sync-step.is-done {
+  color: var(--ink);
+}
+
+.sync-step.is-active span {
+  font-weight: 650;
+}
+
+.sync-step.is-done i {
+  color: var(--success);
+}
+
+.sync-step.is-failed i {
+  color: var(--danger);
+}
+
+.sync-step small {
+  display: block;
+  color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.sync-result {
+  margin: 0;
+  padding: 10px 12px;
+  border-left: 3px solid var(--success);
+  background: color-mix(in srgb, var(--success) 10%, transparent);
+}
+
+.sync-result.is-warn {
+  border-color: var(--warning, #f59e0b);
+  background: color-mix(in srgb, var(--warning, #f59e0b) 12%, transparent);
+}
+
+.sync-result.is-error {
+  border-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+
+.sync-edits h3 {
+  margin: 0 0 4px;
+  font-size: 0.9rem;
+}
+
+.sync-edits ul {
+  margin: 0 0 8px;
+  padding-left: 18px;
+  font-size: 0.88rem;
 }
