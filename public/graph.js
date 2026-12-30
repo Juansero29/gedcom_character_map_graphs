@@ -151,10 +151,6 @@ let currentLayoutMode = normalizeLayoutMode(
 );
 let lastGraphLayout = currentLayoutMode === "map" ? "genealogy" : currentLayoutMode;
 let friezePreview = null;
-let currentHorizontalSpread = (() => {
-  const raw = Number(localStorage.getItem("cm_h_spread"));
-  return Number.isFinite(raw) ? Math.min(3.5, Math.max(1, raw)) : 2;
-})();
 /**
  * Family depth of the selected person. Steps are counted in the whole tree known at the
  * chapter being viewed, so an ancestor missing from the chapter still links two of its people.
@@ -608,6 +604,19 @@ function isNarrativeFriseOpen() {
   return !panel.classList.contains("is-collapsed");
 }
 
+/** The event for which the reader asked to see everybody, with the timeline closed. */
+let pausedFollowKey = "";
+
+/**
+ * Whether the people of the current event stand out: always with the timeline open, and also with
+ * it closed while the page follows the reading (`followKey`), so that no event text has to be seen.
+ */
+function isNarrativeCastShown() {
+  if (isNarrativeFriseOpen()) return true;
+  const key = currentNarrative?.followKey;
+  return Boolean(key) && key !== pausedFollowKey;
+}
+
 /** Drop event-cast highlight and restore free graph exploration (or pinned focus). */
 function releaseNarrativeFriseHighlight() {
   cancelHoverRestore();
@@ -628,7 +637,7 @@ function releaseNarrativeFriseHighlight() {
 
 function emphasizeNarrativeCast(ids, { duration = 160 } = {}) {
   const cast = ids instanceof Set ? ids : new Set(ids || []);
-  if (!isNarrativeFriseOpen()) {
+  if (!isNarrativeCastShown()) {
     activeNarrativeCast = null;
     return;
   }
@@ -659,8 +668,8 @@ function syncNarrativeCastFromTime({ force = false } = {}) {
     d3.selectAll(".node, .node-label-root").classed("is-event-cast", false);
     return;
   }
-  if (!isNarrativeFriseOpen()) {
-    // Keep time/ages, but never leave a cast highlight while collapsed
+  if (!isNarrativeCastShown()) {
+    // Keep time/ages, but no highlight that nothing on the page explains
     if (activeNarrativeCast) releaseNarrativeFriseHighlight();
     else activeNarrativeCast = null;
     return;
@@ -699,7 +708,7 @@ function frameNarrativeCast() {
   if (isLayeredLayout()) {
     const heights = cast.map(homeY);
     const midY = (Math.min(...heights) + Math.max(...heights)) / 2;
-    const axis = focusAxisFor(midY, cast);
+    const axis = focusAxisFor(midY, cast, 0.5);
     // Around the one nearest to the middle
     const near = (n) => Math.abs(homeY(n) - midY);
     const first = cast.reduce((best, n) => (near(n) < near(best) ? n : best));
@@ -983,7 +992,12 @@ function updateNarrativePanelUI() {
     const momentLabel = moment
       ? localizeNarrativeField(moment.label)
       : when?.textContent || "";
-    whenCollapsed.textContent = momentLabel;
+    // The title tells what happens: not to somebody who follows with the timeline closed
+    const all = sortedNarrativeMoments(currentNarrative);
+    whenCollapsed.textContent =
+      currentNarrative.followKey && moment
+        ? t("narrativeEventOf", { n: String(all.indexOf(moment) + 1), total: String(all.length) })
+        : momentLabel;
   }
   if (span) {
     const spanLabel = localizeNarrativeField(currentNarrative.spanLabel);
@@ -1409,6 +1423,8 @@ function bindNarrativePanel() {
 function setChapterNarrative(narrative) {
   currentNarrative = narrative || null;
   window.__chapterNarrative = currentNarrative;
+  // The people of the previous chapter's event must not stay highlighted in this one
+  if (activeNarrativeCast && !isSelectionPinned()) clearGraphEmphasis(0);
   activeNarrativeCast = null;
   const panel = document.getElementById("narrativePanel");
   const ticks = document.getElementById("narrativeTicks");
@@ -1689,23 +1705,6 @@ function clearOverlayFront(root) {
   if (!root) return;
   root.classList.remove("is-overlay-front");
   root.style.zIndex = "";
-}
-
-function getHorizontalSpread() {
-  return currentHorizontalSpread;
-}
-
-function setHorizontalSpread(value) {
-  const n = Number(value);
-  currentHorizontalSpread = Number.isFinite(n)
-    ? Math.min(3.5, Math.max(1, n))
-    : 2;
-  localStorage.setItem("cm_h_spread", String(currentHorizontalSpread));
-  const slider = document.getElementById("spreadSlider");
-  if (slider) slider.value = String(Math.round(currentHorizontalSpread * 100));
-  const readout = document.getElementById("spreadValue");
-  if (readout) readout.textContent = `${currentHorizontalSpread.toFixed(1)}×`;
-  return currentHorizontalSpread;
 }
 
 function setFamilyTree(nodes, links) {
@@ -2025,7 +2024,6 @@ function visibleStageFrame() {
   let top = box.top;
   let bottom = box.bottom;
   const chrome = [
-    container.querySelector(".place-bar:not(.is-hidden)"),
     container.querySelector(".stage-topbar"),
     document.querySelector(".focus-chip:not(.is-hidden)"),
   ];
@@ -2341,12 +2339,13 @@ function focusLayoutPerson(node, tie, axis = { a: 1, b: 0 }) {
  */
 let focusAxis = { a: 1, b: 0 };
 
-function focusAxisFor(egoY, neighbors) {
+function focusAxisFor(egoY, neighbors, share = 0.75) {
   const frame = visibleStageFrame();
   if (!frame || !neighbors.length) return { a: 1, b: 0 };
   const reach = Math.max(...neighbors.map((n) => Math.abs((n.homeY ?? n.y) - egoY)));
-  // What a view centered on the person can show at the smallest readable size
-  const room = ((frame.bottom - frame.top - 24) * 0.75) / 0.85 - 60;
+  // What the view can show on one side of the person at the smallest readable size. A person may
+  // stand off the middle (three quarters of the view), the people of an event are in the middle.
+  const room = ((frame.bottom - frame.top - 24) * share) / 0.85 - 60;
   const a = Math.max(0.12, Math.min(1, room / Math.max(reach, 1)));
   return { a, b: egoY * (1 - a) };
 }
@@ -4185,7 +4184,6 @@ function graphCaptionY() {
     bottom = Math.max(bottom, rect.bottom - hostTop);
   };
   consider(document.getElementById("sidebarToggle"));
-  consider(document.getElementById("placeBar"));
   return Math.max(22, Math.round(bottom + 16));
 }
 
@@ -5198,6 +5196,18 @@ function layoutChapterCast(nodes, width, height, links) {
   orderChapterCast(list, chapterVisibleEdges(list, links), cols, rows, left, right, top, bottom);
 }
 
+/** After a redraw: the current event while following the reading, otherwise the whole chapter. */
+function showChapterInView(nodes, width, height) {
+  if (currentNarrative?.followKey && !isSelectionPinned() && isNarrativeCastShown()) {
+    syncNarrativeCastFromTime({ force: true });
+    if ((nodes || []).some((n) => activeNarrativeCast?.has(n.id))) {
+      frameNarrativeCast();
+      return;
+    }
+  }
+  fitGraphNodesInView(nodes, width, height);
+}
+
 function fitGraphNodesInView(nodes, width, height) {
   if (!nodes?.length || !graphSvg || !graphZoom) return;
   const panel = document.getElementById("narrativePanel");
@@ -5295,9 +5305,6 @@ function createGraph(data) {
   const maxGen = gens.length ? Math.max(...gens) : 0;
 
   const chapterView = readingScopeValue(graphFilters.scope) === "chapter";
-  const spread = chapterView
-    ? Math.min(getHorizontalSpread(), 1.2)
-    : getHorizontalSpread();
   const genCount = Math.max(1, maxGen - minGen + 1);
   const margin = {
     top: 72,
@@ -5347,9 +5354,7 @@ function createGraph(data) {
   // Virtual canvas — layered layouts grow with label sizes (pan/zoom to explore)
   let layoutWidth = Math.max(
     (width - margin.left - margin.right) *
-      (isLayeredLayout(layoutMode)
-        ? Math.max(spread, chapterView ? 1.05 : 2.4)
-        : spread),
+      (isLayeredLayout(layoutMode) ? (chapterView ? 1.05 : 2.4) : 1),
     isLayeredLayout(layoutMode) ? (chapterView ? Math.max(width * 0.72, 480) : 1100) : 320
   );
   let worldCenterX = margin.left + layoutWidth / 2;
@@ -5672,17 +5677,17 @@ function createGraph(data) {
         d3
           .forceLink(forceLinks)
           .id((d) => d.id)
-          .distance(160 * Math.sqrt(spread))
+          .distance(160)
           .strength(0.28)
       )
-      .force("charge", d3.forceManyBody().strength(-320 * spread))
+      .force("charge", d3.forceManyBody().strength(-320))
       .force(
         "collide",
         d3
           .forceCollide()
           .radius(
             (d) =>
-              30 + Math.min(String(d.name || "").length, 20) * (0.9 + spread * 0.25)
+              30 + Math.min(String(d.name || "").length, 20) * 1.15
           )
           .strength(0.85)
       )
@@ -6303,14 +6308,14 @@ function createGraph(data) {
           raise: true,
         });
       } else if (chapterView) {
-        fitGraphNodesInView(data.nodes, width, height);
+        showChapterInView(data.nodes, width, height);
       }
     } catch (_) {
       /* ignore */
     }
   });
 
-  // The view goes to the selected person when there is one, otherwise to the whole chapter
+  // The view goes to the selected person when there is one, otherwise to the event or the chapter
   focusToFrame = data.nodes.some((n) => n.id === lastFocusedNode?.id) ? lastFocusedNode.id : null;
   if (focusToFrame) {
     requestAnimationFrame(() => {
@@ -6318,7 +6323,7 @@ function createGraph(data) {
       if (focusToFrame && focusToFrame === lastFocusedNode?.id) applyFocusNeighborSpread(focusToFrame, { animate: false });
     });
   } else if (chapterView) {
-    requestAnimationFrame(() => fitGraphNodesInView(data.nodes, width, height));
+    requestAnimationFrame(() => showChapterInView(data.nodes, width, height));
   }
 
   enrichLinkTooltips();
@@ -7101,7 +7106,7 @@ function restorePersistentEmphasis() {
     emphasizeNodePair(sourceId, targetId, { duration: 120, raise: true });
     return;
   }
-  if (activeNarrativeCast?.size && isNarrativeFriseOpen()) {
+  if (activeNarrativeCast?.size && isNarrativeCastShown()) {
     emphasizeNarrativeCast(activeNarrativeCast, { duration: 120 });
     return;
   }
@@ -9548,12 +9553,22 @@ function clearGraphSelection() {
       .transition()
       .duration(220)
       .attr("fill", (d) => nodeSexFill(d.sex));
-    if (activeNarrativeCast?.size && isNarrativeFriseOpen()) {
+    if (activeNarrativeCast?.size && isNarrativeCastShown()) {
       emphasizeNarrativeCast(activeNarrativeCast, { duration: 220 });
+      frameNarrativeCast(); // back to following the event
     } else {
       clearGraphEmphasis(220);
     }
-  } else if (activeNarrativeCast?.size && isNarrativeFriseOpen()) {
+  } else if (activeNarrativeCast?.size && !isNarrativeFriseOpen()) {
+    // Nobody was selected: show everybody, until the next event
+    pausedFollowKey = currentNarrative?.followKey || "";
+    releaseNarrativeFriseHighlight();
+    const box = document.getElementById("graphContainer")?.getBoundingClientRect();
+    if (box) {
+      const at = (n) => ({ ...n, x: n.homeX ?? n.x, y: n.homeY ?? n.y });
+      fitGraphNodesInView((allNodes || []).map(at), box.width, box.height);
+    }
+  } else if (activeNarrativeCast?.size) {
     restoreFocusNeighborSpread({ animate: false });
     emphasizeNarrativeCast(activeNarrativeCast, { duration: 120 });
   } else {
@@ -10749,23 +10764,25 @@ document.addEventListener("DOMContentLoaded", function () {
     setLiveCompanionBanner(state);
   }
 
+  /** Back in the chapter being read: go to the reader's place in it. */
+  function resumeLiveReadingPosition() {
+    lastLiveMomentKey = "";
+    applyLiveReadingPosition(window.__liveState);
+  }
+
   let lastLiveMomentKey = "";
-  let lastLiveMomentChapter = ""; // kept when a new snapshot of the same chapter arrives
   function applyLiveReadingPosition(state) {
     if (!state || !isViewingLiveChapter(state) || !currentNarrative) return;
     const chapter = `${state.book_index || 0}:${state.chapter_index || 0}`;
-    const sameChapter = lastLiveMomentChapter === chapter;
-    lastLiveMomentChapter = chapter;
     const idx = momentIndexForReadingPage(currentNarrative, state);
     if (idx < 0) return;
     const key = `${chapter}:${idx}`;
+    currentNarrative.followKey = key;
     if (key === lastLiveMomentKey) return;
-    // A chapter that opens shows everybody first; the view then follows the reading
     lastLiveMomentKey = key;
     goToNarrativeMoment(idx, {
       clearFocus: false,
       forceCast: !isSelectionPinned(),
-      frame: sameChapter,
     });
   }
 
@@ -10775,7 +10792,7 @@ document.addEventListener("DOMContentLoaded", function () {
     if (!state) {
       el.classList.add("is-hidden");
       el.textContent = "";
-      applyPlaceChromeMode();
+      syncPlaceCard();
       return;
     }
     if (state.series_slug || state.book_index || state.chapter_index || state.chapter_index === 0) {
@@ -10820,8 +10837,7 @@ document.addEventListener("DOMContentLoaded", function () {
       el.dataset.liveHtml = html;
       el.innerHTML = html;
     }
-    applyPlaceChromeMode();
-    refreshPlaceMinLabel();
+    syncPlaceCard();
   }
 
   function handleFile(event) {
@@ -11310,8 +11326,6 @@ document.addEventListener("DOMContentLoaded", function () {
     const emptyBody = document.querySelector("#emptyState p");
     if (emptyTitle) emptyTitle.textContent = window.t(live ? "liveLoadTitle" : "koreaderEmptyTitle");
     if (emptyBody) emptyBody.textContent = window.t(live ? "liveEmptyBody" : "koreaderEmptyBody");
-    const helpLibrary = document.querySelector("[data-i18n='helpLibraryBody']");
-    if (helpLibrary) helpLibrary.textContent = window.t("helpLibraryBodyKoreader");
     if (live) {
       setKoreaderPanelOpen(false);
       setLibraryStatus("");
@@ -11465,22 +11479,6 @@ document.addEventListener("DOMContentLoaded", function () {
     }
   });
 
-  function setHelpPopoverOpen(open) {
-    const pop = document.getElementById("helpPopover");
-    const toggle = document.getElementById("helpToggle");
-    if (!pop || !toggle) return;
-    pop.classList.toggle("is-hidden", !open);
-    toggle.setAttribute("aria-expanded", open ? "true" : "false");
-    const library = document.getElementById("library");
-    if (open) {
-      setFiltersPopoverOpen(false);
-      setSettingsPopoverOpen(false);
-      bringOverlayToFront(library);
-    } else if (document.getElementById("settingsPopover")?.classList.contains("is-hidden")) {
-      clearOverlayFront(library);
-    }
-  }
-
   function setSettingsPopoverOpen(open) {
     const pop = document.getElementById("settingsPopover");
     const toggle = document.getElementById("settingsToggle");
@@ -11490,22 +11488,11 @@ document.addEventListener("DOMContentLoaded", function () {
     const library = document.getElementById("library");
     if (open) {
       setFiltersPopoverOpen(false);
-      setHelpPopoverOpen(false);
       bringOverlayToFront(library);
-    } else if (document.getElementById("helpPopover")?.classList.contains("is-hidden")) {
+    } else {
       clearOverlayFront(library);
     }
   }
-
-  document.getElementById("helpToggle")?.addEventListener("click", (event) => {
-    event.stopPropagation();
-    const pop = document.getElementById("helpPopover");
-    const open = pop?.classList.contains("is-hidden");
-    setHelpPopoverOpen(Boolean(open));
-  });
-  document.getElementById("helpClose")?.addEventListener("click", () => {
-    setHelpPopoverOpen(false);
-  });
 
   document.getElementById("settingsToggle")?.addEventListener("click", (event) => {
     event.stopPropagation();
@@ -11548,15 +11535,6 @@ document.addEventListener("DOMContentLoaded", function () {
     rebuildCurrentGraph();
   });
 
-  let spreadTimer = null;
-  const spreadSlider = document.getElementById("spreadSlider");
-  setHorizontalSpread(getHorizontalSpread());
-  spreadSlider?.addEventListener("input", () => {
-    setHorizontalSpread(Number(spreadSlider.value) / 100);
-    clearTimeout(spreadTimer);
-    spreadTimer = setTimeout(() => rebuildCurrentGraph(), 140);
-  });
-
   const linkDepthSlider = document.getElementById("linkDepthSlider");
   linkDepthSlider?.addEventListener("input", () => {
     changeKin({ depth: linkDepthSlider.value });
@@ -11581,7 +11559,6 @@ document.addEventListener("DOMContentLoaded", function () {
     setFiltersPopoverOpen(Boolean(open));
     if (open) {
       setSettingsPopoverOpen(false);
-      setHelpPopoverOpen(false);
     }
   });
   document.getElementById("filtersClose")?.addEventListener("click", () => {
@@ -11636,22 +11613,11 @@ document.addEventListener("DOMContentLoaded", function () {
     ) {
       setSettingsPopoverOpen(false);
     }
-    const helpAnchor = document.querySelector(".help-anchor");
-    const helpPop = document.getElementById("helpPopover");
-    if (
-      helpAnchor &&
-      helpPop &&
-      !helpPop.classList.contains("is-hidden") &&
-      !helpAnchor.contains(event.target)
-    ) {
-      setHelpPopoverOpen(false);
-    }
   });
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
     setFiltersPopoverOpen(false);
     setSettingsPopoverOpen(false);
-    setHelpPopoverOpen(false);
     const narrativePanel = document.getElementById("narrativePanel");
     if (
       narrativePanel &&
@@ -11704,7 +11670,8 @@ document.addEventListener("DOMContentLoaded", function () {
     panel.classList.toggle("is-collapsed", collapsed);
     toggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
     localStorage.setItem("cm_narrative_collapsed", collapsed ? "1" : "0");
-    if (collapsed) {
+    if (!collapsed) pausedFollowKey = "";
+    if (collapsed && !isNarrativeCastShown()) {
       releaseNarrativeFriseHighlight();
     } else {
       syncNarrativeCastFromTime({
@@ -11757,8 +11724,7 @@ document.addEventListener("DOMContentLoaded", function () {
     const now = window.__nowPlaying;
     if (!now && !entry) {
       document.body.classList.remove("has-place");
-      applyPlaceChromeMode();
-      refreshPlaceMinLabel();
+      syncPlaceCard();
       return;
     }
     document.body.classList.add("has-place");
@@ -11780,8 +11746,6 @@ document.addEventListener("DOMContentLoaded", function () {
           ? `${series} · ${bookTitle}`
           : series || bookTitle;
     }
-    const titleEl = document.getElementById("placeChapterTitle");
-    if (titleEl) titleEl.textContent = chapterTitle;
     const tomeSelect = document.getElementById("placeTomeSelect");
     const chapterSelect = document.getElementById("placeChapterSelect");
     const tomes = [];
@@ -11834,63 +11798,15 @@ document.addEventListener("DOMContentLoaded", function () {
     const next = document.getElementById("placeNextChapter");
     if (prev) prev.disabled = chapterCursor <= 0;
     if (next) next.disabled = chapterCursor < 0 || chapterCursor >= chapterSequence.length - 1;
-    applyPlaceChromeMode();
-    refreshPlaceMinLabel();
+    syncPlaceCard();
   }
 
-  const PLACE_CHROME_KEY = "cm_place_chrome";
-
-  function getPlaceChromeMode() {
-    const stored = localStorage.getItem(PLACE_CHROME_KEY);
-    return stored === "min" || stored === "closed" ? stored : "open";
-  }
-
-  function placeChromeHasContent() {
+  /** The reading position in the library: shown when there is a chapter or a tablet to speak of. */
+  function syncPlaceCard() {
     const live = document.getElementById("liveCompanion");
-    return (
-      document.body.classList.contains("has-place") ||
-      Boolean(live && !live.classList.contains("is-hidden"))
-    );
-  }
-
-  function applyPlaceChromeMode() {
-    const bar = document.getElementById("placeBar");
-    const toggle = document.getElementById("placeChromeToggle");
-    const minimize = document.getElementById("placeBarMinimize");
-    if (!bar) return;
-    const mode = getPlaceChromeMode();
-    const hasContent = placeChromeHasContent();
-    bar.classList.toggle("is-minimized", mode === "min");
-    bar.classList.toggle("is-hidden", !hasContent || mode === "closed");
-    if (toggle) toggle.classList.toggle("is-hidden", !hasContent || mode === "open");
-    if (minimize) {
-      const expand = mode === "min";
-      const key = expand ? "placeChromeExpand" : "placeChromeMinimize";
-      minimize.setAttribute("aria-label", window.t(key));
-      minimize.setAttribute("title", window.t(key));
-      const icon = minimize.querySelector("i");
-      if (icon) icon.className = expand ? "fa-solid fa-plus" : "fa-solid fa-minus";
-    }
-  }
-
-  function setPlaceChromeMode(mode) {
-    const next = mode === "min" || mode === "closed" ? mode : "open";
-    localStorage.setItem(PLACE_CHROME_KEY, next);
-    applyPlaceChromeMode();
-  }
-
-  function refreshPlaceMinLabel() {
-    const label = document.getElementById("placeBarMinLabel");
-    if (!label) return;
-    const entry = chapterSequence[chapterCursor] || null;
-    const live = window.__liveState;
-    const parts = [];
-    if (entry?.bookIndex) parts.push(window.t("placeTomeOnly", { n: entry.bookIndex }));
-    if (entry?.chapterIndex) {
-      parts.push(window.t("placeChapterOnly", { n: entry.chapterIndex }));
-    }
-    if (live?.page) parts.push(window.t("livePageShort", { page: live.page }));
-    label.textContent = parts.join(" · ") || window.t("liveCompanion");
+    const hasContent =
+      document.body.classList.contains("has-place") || Boolean(live && !live.classList.contains("is-hidden"));
+    document.getElementById("placeBar")?.classList.toggle("is-hidden", !hasContent);
   }
 
   function refreshChapterNav() {
@@ -11947,6 +11863,7 @@ document.addEventListener("DOMContentLoaded", function () {
     if (select) select.value = `${entry.bookIndex || 0}:${entry.chapterIndex || 0}`;
     refreshChapterNav();
     if (window.__liveState) setLiveCompanionBanner(window.__liveState);
+    resumeLiveReadingPosition();
   }
 
   async function goChapter(delta) {
@@ -11996,7 +11913,6 @@ document.addEventListener("DOMContentLoaded", function () {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       const isMobile = window.innerWidth <= 900;
-      if (typeof applyPlaceChromeMode === "function") applyPlaceChromeMode();
     if (isMobile !== wasMobileLibrary) {
         wasMobileLibrary = isMobile;
         // Crossing breakpoint: keep drawer closed on phone, restore desktop column logic
@@ -12102,6 +12018,7 @@ document.addEventListener("DOMContentLoaded", function () {
         )
       );
       if (window.__liveState) setLiveCompanionBanner(window.__liveState);
+      resumeLiveReadingPosition();
     };
   }
 
@@ -12242,16 +12159,7 @@ document.addEventListener("DOMContentLoaded", function () {
       followLiveChapter = true;
       goToLiveChapter();
     });
-    document.getElementById("placeBarMinimize")?.addEventListener("click", () => {
-      setPlaceChromeMode(getPlaceChromeMode() === "min" ? "open" : "min");
-    });
-    document.getElementById("placeBarClose")?.addEventListener("click", () => {
-      setPlaceChromeMode("closed");
-    });
-    document.getElementById("placeChromeToggle")?.addEventListener("click", () => {
-      setPlaceChromeMode("open");
-    });
-    applyPlaceChromeMode();
+    syncPlaceCard();
     if (isKoreaderMode()) {
       applyKoreaderModeChrome();
       if (!wantsLiveCompanion()) {
@@ -12633,7 +12541,6 @@ document.addEventListener("DOMContentLoaded", function () {
   window.setLang(window.getLang());
   window.applyStaticI18n();
   setLayoutMode(getLayoutMode());
-  setHorizontalSpread(getHorizontalSpread());
   // Phone: drawer starts closed (toggle opens it). Desktop: respect stored collapse.
   if (window.innerWidth <= 900 || localStorage.getItem("cm_library_collapsed") === "1") {
     setLibraryCollapsed(true);

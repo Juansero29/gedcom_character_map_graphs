@@ -199,7 +199,6 @@
     let top = 0;
     let bottom = 0;
     const chrome = [
-      document.querySelector("#graphContainer .place-bar:not(.is-hidden)"),
       document.querySelector("#graphContainer .stage-topbar"),
     ];
     chrome.forEach((el) => {
