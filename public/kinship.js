@@ -16,6 +16,7 @@
   function index(nodes, links) {
     const moves = new Map((nodes || []).map((node) => [node.id, []]));
     const pairs = new Map();
+    const parents = new Map();
     (links || []).forEach((link) => {
       if (link.type !== "family") return;
       const a = endId(link.source);
@@ -27,13 +28,26 @@
       if (link.relation === "Parent") {
         moves.get(a).push({ id: b, step: "child" });
         moves.get(b).push({ id: a, step: "parent" });
+        if (!parents.has(b)) parents.set(b, new Set());
+        parents.get(b).add(a);
       } else if (link.relation === "Sibling" || link.relation === "Spouse") {
         const step = link.relation.toLowerCase();
         moves.get(a).push({ id: b, step });
         moves.get(b).push({ id: a, step });
       }
     });
-    return { moves, pairs };
+    return { moves, pairs, parents };
+  }
+
+  const parentCount = (tree, id) => tree.parents.get(id)?.size || 0;
+
+  /**
+   * One parent in common while each has another one on record. With an unknown parent on either
+   * side nothing says that they are only half-siblings.
+   */
+  function isHalf(tree, a, b) {
+    if (parentCount(tree, a) < 2 || parentCount(tree, b) < 2) return false;
+    return [...tree.parents.get(a)].filter((id) => tree.parents.get(b).has(id)).length === 1;
   }
 
   /** The way on after a step, or null when it would leave the blood line. */
@@ -88,14 +102,50 @@
     return { path, steps };
   }
 
-  /** How two people are related: by blood when they are, else through marriages, else null. */
+  /** The way to someone, half-siblings told apart, and a sibling met through a parent as one step. */
+  function describeWay(tree, entry) {
+    const way = wayTo(entry);
+    const path = [way.path[0]];
+    const steps = [];
+    way.steps.forEach((step, i) => {
+      const id = way.path[i + 1];
+      if (step === "child" && steps[steps.length - 1] === "parent") {
+        path.pop();
+        steps.pop();
+        step = "sibling";
+      }
+      if (step === "sibling" && isHalf(tree, path[path.length - 1], id)) step = "half";
+      path.push(id);
+      steps.push(step);
+    });
+    return { path, steps };
+  }
+
+  /**
+   * Everyone `from` is related to, by id: by marriage to them first, else by blood, else through
+   * marriages. `also` is a shorter way through a marriage, when a blood relative has one too.
+   * @returns {Map<string, {path, steps, blood, also?: {path, steps}}>}
+   */
+  function relatives(tree, from) {
+    const byBlood = reach(tree, from);
+    const found = new Map();
+    reach(tree, from, { marriages: true }).forEach((near, id) => {
+      if (id === from) return;
+      const kin = byBlood.get(id);
+      const way = describeWay(tree, near);
+      if (!kin || way.steps.join() === "spouse") found.set(id, { ...way, blood: false });
+      else {
+        const own = { ...describeWay(tree, kin), blood: true };
+        if (near.steps < kin.steps) own.also = way;
+        found.set(id, own);
+      }
+    });
+    return found;
+  }
+
+  /** How two people are related, or null. */
   function between(tree, from, to) {
-    if (from === to) return null;
-    for (const marriages of [false, true]) {
-      const entry = reach(tree, from, { marriages }).get(to);
-      if (entry) return { ...wayTo(entry), blood: !marriages };
-    }
-    return null;
+    return from === to ? null : relatives(tree, from).get(to) || null;
   }
 
   /**
@@ -138,5 +188,5 @@
     return max;
   }
 
-  return { index, reach, between, select, longest, edgeKey };
+  return { index, reach, between, relatives, select, longest, edgeKey, isHalf, parentCount };
 });

@@ -986,18 +986,15 @@ function updateNarrativePanelUI() {
       currentNarrative
     );
   }
+  // Closed, the button says when and where, never what happens: that would tell the story ahead
   const whenCollapsed = document.getElementById("narrativeWhenCollapsed");
-  if (whenCollapsed) {
-    const moment = momentAtTime(currentNarrative, currentNarrativeTime);
-    const momentLabel = moment
-      ? localizeNarrativeField(moment.label)
-      : when?.textContent || "";
-    // The title tells what happens: not to somebody who follows with the timeline closed
-    const all = sortedNarrativeMoments(currentNarrative);
-    whenCollapsed.textContent =
-      currentNarrative.followKey && moment
-        ? t("narrativeEventOf", { n: String(all.indexOf(moment) + 1), total: String(all.length) })
-        : momentLabel;
+  const whereCollapsed = document.getElementById("narrativeWhereCollapsed");
+  if (whenCollapsed && whereCollapsed) {
+    const now = momentAtTime(currentNarrative, currentNarrativeTime);
+    const clock = formatNarrativeClock(currentNarrativeTime, currentNarrative);
+    const where = localizeNarrativeField(now?.place || now?.location || currentNarrative.location) || "";
+    whenCollapsed.textContent = localizeNarrativeField(clock) || "";
+    whereCollapsed.textContent = where === whenCollapsed.textContent ? "" : where;
   }
   if (span) {
     const spanLabel = localizeNarrativeField(currentNarrative.spanLabel);
@@ -2006,9 +2003,11 @@ function dropUnfinishedZoomGesture() {
   if (node) delete node.__zooming;
 }
 
-/** Manual zoom via chrome buttons (no auto-fit on load). */
+/** The + and − buttons: they act on what is shown, the map or the graph. */
 function zoomGraphBy(factor) {
+  if (window.PlacesMap?.zoomBy?.(factor > 1 ? 1 : -1)) return;
   if (!graphZoom || !graphSvg) return;
+  dropUnfinishedZoomGesture();
   graphSvg
     .transition()
     .duration(220)
@@ -4663,6 +4662,11 @@ function familyPairFallback(link, src, tgt, t) {
   const a = nodePairSex(src);
   const b = nodePairSex(tgt);
   if (link.relation === "Sibling") {
+    if (src && tgt && Kinship.isHalf(familyIndex().tree, src.id, tgt.id)) {
+      if (a === "M" && b === "M") return t("pairHalfBrothers");
+      if (a === "F" && b === "F") return t("pairHalfSisters");
+      return t("pairHalfSiblings");
+    }
     if (a === "M" && b === "M") return t("pairBrothers");
     if (a === "F" && b === "F") return t("pairSisters");
     return t("pairSiblings");
@@ -6782,12 +6786,15 @@ function applyPinnedNodePairHover(focusedId, hoveredNode, tooltip, event) {
     hoveredId,
     t
   );
-  if (blood?.path?.length >= 2) {
+  if (blood) {
     activeHover = { kind: "pair", ids: [focusedId, hoveredId] };
     emphasizeNodePair(focusedId, hoveredId, { duration: 100, raise: true });
-    const phrases = [blood.forwardPhraseHtml, blood.reversePhraseHtml].filter(
-      Boolean
-    );
+    const phrases = [
+      blood.forwardPhraseHtml,
+      blood.reversePhraseHtml,
+      blood.also?.forwardPhraseHtml,
+      blood.also?.reversePhraseHtml,
+    ].filter(Boolean);
     let html = renderRelationPhraseListHtml(phrases);
     if (blood.forwardDetailHtml) {
       html += `<div class="evidence-block"><div class="evidence-label">${escapeHtml(
@@ -7507,7 +7514,7 @@ function familyStepKind(fromId, toId, link) {
   if (!link) return "family";
   const { sourceId, targetId } = linkEnds(link);
   if (link.relation === "Spouse") return "spouse";
-  if (link.relation === "Sibling") return "sibling";
+  if (link.relation === "Sibling") return Kinship.isHalf(familyIndex().tree, fromId, toId) ? "half" : "sibling";
   if (link.relation === "Parent") {
     if (sourceId === fromId && targetId === toId) return "child";
     if (sourceId === toId && targetId === fromId) return "parent";
@@ -7516,7 +7523,7 @@ function familyStepKind(fromId, toId, link) {
 }
 
 function invertKinSteps(steps) {
-  const inv = { parent: "child", child: "parent", spouse: "spouse", sibling: "sibling", family: "family" };
+  const inv = { parent: "child", child: "parent", spouse: "spouse", sibling: "sibling", half: "half", family: "family" };
   return steps.map((s) => inv[s] || "family").reverse();
 }
 
@@ -7531,210 +7538,14 @@ function formatOfObject(name) {
   return `of ${n}`;
 }
 
-/**
- * Steps are traversal directions on Parent edges:
- * - "child"  = walked parent→child  → subject is a parent of object
- * - "parent" = walked child→parent  → subject is a child of object
- */
-function kinshipRoleKeyFromSteps(steps) {
-  if (!steps.length) return "kinFamilyDegreeOf";
-  const key = steps.join(".");
-  const exact = {
-    child: "kinParentOf",
-    parent: "kinChildOf",
-    spouse: "spouseOf",
-    sibling: "siblingOf",
-    "child.child": "kinGrandparentOf",
-    "parent.parent": "kinGrandchildOf",
-    "child.child.child": "kinGreatGrandparentOf",
-    "parent.parent.parent": "kinGreatGrandchildOf",
-    "child.child.child.child": "kinGreatGreatGrandparentOf",
-    "parent.parent.parent.parent": "kinGreatGreatGrandchildOf",
-    // subject → parent → parent's sibling = uncle/aunt of that sibling? 
-    // subject walked up then sideways: subject is nephew/niece of the uncle
-    "parent.sibling": "kinNephewNieceOf",
-    // subject → sibling → sibling's child = uncle/aunt
-    "sibling.child": "kinUncleAuntOf",
-    "parent.sibling.child": "kinCousinOf",
-    // subject → child → child's spouse = parent-in-law
-    "child.spouse": "kinParentInLawOf",
-    // subject → spouse → spouse's parent = child-in-law
-    "spouse.parent": "kinChildInLawOf",
-    // subject → spouse → spouse's child
-    "spouse.child": "kinSpouseChildOf",
-    // subject → parent → parent's spouse = stepchild of that spouse / child of step-parent
-    "parent.spouse": "kinStepParentOf",
-    "sibling.spouse": "kinSiblingInLawOf",
-    "spouse.sibling": "kinSiblingInLawOf",
+/** The words of KinTerms, for the tree and the language of the page. */
+function kinAbout() {
+  const { tree } = familyIndex();
+  return {
+    lang: window.getLang ? window.getLang() : "en",
+    sexOf: resolvePersonSex,
+    parentCount: (id) => Kinship.parentCount(tree, id),
   };
-  if (exact[key]) return exact[key];
-  // walked only upward toward ancestors → subject is descendant
-  if (steps.every((s) => s === "parent")) return "kinDescendantDegreeOf";
-  // walked only downward toward descendants → subject is ancestor
-  if (steps.every((s) => s === "child")) return "kinAncestorDegreeOf";
-  return "kinFamilyDegreeOf";
-}
-
-function kinshipRoleLabel(steps, t) {
-  const roleKey = kinshipRoleKeyFromSteps(steps);
-  return t(roleKey, { degree: steps.length });
-}
-
-/**
- * Lineal ancestor label (subject is parent / grand-parent / arrière-… of object).
- * degree = number of parent→child hops from subject down to object.
- */
-function linealAncestorRoleLabel(degree, sex, t) {
-  const lang = window.getLang ? window.getLang() : "en";
-  if (degree <= 0) return t("kinRoleRelative");
-  if (lang === "fr") {
-    if (degree === 1) {
-      return sex === "M"
-        ? t("kinRoleFather")
-        : sex === "F"
-          ? t("kinRoleMother")
-          : t("kinRoleParent");
-    }
-    if (degree === 2) {
-      return sex === "M"
-        ? "grand-père"
-        : sex === "F"
-          ? "grand-mère"
-          : "grand-parent";
-    }
-    const prefix = "arrière-".repeat(degree - 2);
-    return sex === "M"
-      ? `${prefix}grand-père`
-      : sex === "F"
-        ? `${prefix}grand-mère`
-        : `${prefix}grand-parent`;
-  }
-  if (lang === "es") {
-    if (degree === 1) {
-      return sex === "M"
-        ? t("kinRoleFather")
-        : sex === "F"
-          ? t("kinRoleMother")
-          : t("kinRoleParent");
-    }
-    if (degree === 2) {
-      return sex === "M" ? "abuelo" : sex === "F" ? "abuela" : "abuelo/a";
-    }
-    if (degree === 3) {
-      return sex === "M"
-        ? "bisabuelo"
-        : sex === "F"
-          ? "bisabuela"
-          : "bisabuelo/a";
-    }
-    if (degree === 4) {
-      return sex === "M"
-        ? "tatarabuelo"
-        : sex === "F"
-          ? "tatarabuela"
-          : "tatarabuelo/a";
-    }
-    return t("kinAncestorDegreeOf", { degree });
-  }
-  // English
-  if (degree === 1) {
-    return sex === "M"
-      ? t("kinRoleFather")
-      : sex === "F"
-        ? t("kinRoleMother")
-        : t("kinRoleParent");
-  }
-  if (degree === 2) {
-    return sex === "M"
-      ? "grandfather"
-      : sex === "F"
-        ? "grandmother"
-        : "grandparent";
-  }
-  const greats = "great-".repeat(degree - 2);
-  return sex === "M"
-    ? `${greats}grandfather`
-    : sex === "F"
-      ? `${greats}grandmother`
-      : `${greats}grandparent`;
-}
-
-/**
- * Lineal descendant label (subject is child / petit-fils / arrière-… of object).
- * degree = number of child→parent hops from subject up to object.
- */
-function linealDescendantRoleLabel(degree, sex, t) {
-  const lang = window.getLang ? window.getLang() : "en";
-  if (degree <= 0) return t("kinRoleRelative");
-  if (lang === "fr") {
-    if (degree === 1) {
-      return sex === "M"
-        ? t("kinRoleSon")
-        : sex === "F"
-          ? t("kinRoleDaughter")
-          : t("kinRoleChild");
-    }
-    if (degree === 2) {
-      return sex === "M"
-        ? "petit-fils"
-        : sex === "F"
-          ? "petite-fille"
-          : "petit-enfant";
-    }
-    const prefix = "arrière-".repeat(degree - 2);
-    return sex === "M"
-      ? `${prefix}petit-fils`
-      : sex === "F"
-        ? `${prefix}petite-fille`
-        : `${prefix}petit-enfant`;
-  }
-  if (lang === "es") {
-    if (degree === 1) {
-      return sex === "M"
-        ? t("kinRoleSon")
-        : sex === "F"
-          ? t("kinRoleDaughter")
-          : t("kinRoleChild");
-    }
-    if (degree === 2) {
-      return sex === "M" ? "nieto" : sex === "F" ? "nieta" : "nieto/a";
-    }
-    if (degree === 3) {
-      return sex === "M"
-        ? "bisnieto"
-        : sex === "F"
-          ? "bisnieta"
-          : "bisnieto/a";
-    }
-    if (degree === 4) {
-      return sex === "M"
-        ? "tataranieto"
-        : sex === "F"
-          ? "tataranieta"
-          : "tataranieto/a";
-    }
-    return t("kinDescendantDegreeOf", { degree });
-  }
-  if (degree === 1) {
-    return sex === "M"
-      ? t("kinRoleSon")
-      : sex === "F"
-        ? t("kinRoleDaughter")
-        : t("kinRoleChild");
-  }
-  if (degree === 2) {
-    return sex === "M"
-      ? "grandson"
-      : sex === "F"
-        ? "granddaughter"
-        : "grandchild";
-  }
-  const greats = "great-".repeat(degree - 2);
-  return sex === "M"
-    ? `${greats}grandson`
-    : sex === "F"
-      ? `${greats}granddaughter`
-      : `${greats}grandchild`;
 }
 
 /** Resolve M/F from a person object or id (master + live graph). */
@@ -7765,137 +7576,27 @@ function personRefName(subjectRef) {
 }
 
 /** Sex-aware label for a kinshipRoleKeyFromSteps key. */
-function genderedRoleFromKey(roleKey, sex, degree, t) {
-  switch (roleKey) {
-    case "spouseOf":
-      return sex === "M"
-        ? t("kinRoleHusband")
-        : sex === "F"
-          ? t("kinRoleWife")
-          : t("kinRoleSpouse");
-    case "siblingOf":
-      return sex === "M"
-        ? t("kinRoleBrother")
-        : sex === "F"
-          ? t("kinRoleSister")
-          : t("kinRoleSibling");
-    case "kinParentOf":
-      return sex === "M"
-        ? t("kinRoleFather")
-        : sex === "F"
-          ? t("kinRoleMother")
-          : t("kinRoleParent");
-    case "kinChildOf":
-      return sex === "M"
-        ? t("kinRoleSon")
-        : sex === "F"
-          ? t("kinRoleDaughter")
-          : t("kinRoleChild");
-    case "kinGrandparentOf":
-      return linealAncestorRoleLabel(2, sex, t);
-    case "kinGrandchildOf":
-      return linealDescendantRoleLabel(2, sex, t);
-    case "kinGreatGrandparentOf":
-      return linealAncestorRoleLabel(3, sex, t);
-    case "kinGreatGrandchildOf":
-      return linealDescendantRoleLabel(3, sex, t);
-    case "kinGreatGreatGrandparentOf":
-      return linealAncestorRoleLabel(4, sex, t);
-    case "kinGreatGreatGrandchildOf":
-      return linealDescendantRoleLabel(4, sex, t);
-    case "kinUncleAuntOf":
-      return sex === "M"
-        ? t("kinRoleUncle")
-        : sex === "F"
-          ? t("kinRoleAunt")
-          : t("kinUncleAuntOf");
-    case "kinNephewNieceOf":
-      return sex === "M"
-        ? t("kinRoleNephew")
-        : sex === "F"
-          ? t("kinRoleNiece")
-          : t("kinNephewNieceOf");
-    case "kinCousinOf":
-      return sex === "M"
-        ? t("kinRoleCousinM")
-        : sex === "F"
-          ? t("kinRoleCousinF")
-          : t("kinCousinOf");
-    case "kinSiblingInLawOf":
-      return sex === "M"
-        ? t("kinRoleBrotherInLaw")
-        : sex === "F"
-          ? t("kinRoleSisterInLaw")
-          : t("kinSiblingInLawOf");
-    case "kinChildInLawOf":
-      return sex === "M"
-        ? t("kinRoleSonInLaw")
-        : sex === "F"
-          ? t("kinRoleDaughterInLaw")
-          : t("kinChildInLawOf");
-    case "kinParentInLawOf":
-      return sex === "M"
-        ? t("kinRoleFatherInLaw")
-        : sex === "F"
-          ? t("kinRoleMotherInLaw")
-          : t("kinParentInLawOf");
-    case "kinSpouseChildOf":
-      return sex === "M"
-        ? t("kinRoleStepfather")
-        : sex === "F"
-          ? t("kinRoleStepmother")
-          : t("kinSpouseChildOf");
-    case "kinStepParentOf":
-      return sex === "M"
-        ? t("kinRoleStepson")
-        : sex === "F"
-          ? t("kinRoleStepdaughter")
-          : t("kinStepParentOf");
-    case "kinAncestorDegreeOf":
-      return linealAncestorRoleLabel(degree, sex, t);
-    case "kinDescendantDegreeOf":
-      return linealDescendantRoleLabel(degree, sex, t);
-    default:
-      return t(roleKey, { degree });
-  }
+/** One sentence for a direct link (`steps` holds one step), or for a whole way with its `path`. */
+function kinRoleText(subjectRef, steps, path) {
+  return path ? KinTerms.describe({ path, steps }, kinAbout()).text : atomicStepRoleLabel(subjectRef, steps[0]);
 }
 
-/** Compact role for a path: lineal arrière-/great- labels, else mapped kinship role. */
-function compactKinshipRoleLabel(steps, subjectRef, t) {
-  const sex = resolvePersonSex(subjectRef);
-  if (steps.length && steps.every((s) => s === "child")) {
-    return linealAncestorRoleLabel(steps.length, sex, t);
-  }
-  if (steps.length && steps.every((s) => s === "parent")) {
-    return linealDescendantRoleLabel(steps.length, sex, t);
-  }
-  if (steps.length === 1) {
-    return atomicStepRoleLabel(subjectRef, steps[0], t);
-  }
-  return genderedRoleFromKey(
-    kinshipRoleKeyFromSteps(steps),
-    sex,
-    steps.length,
-    t
-  );
-}
-
-function formatCompactKinshipPhrase(subjectRef, objectName, steps, t) {
+function formatCompactKinshipPhrase(subjectRef, objectName, steps, t, path) {
   return formatRelationSentencePlain(
     formatRelationSentenceParts(
       personRefName(subjectRef),
-      compactKinshipRoleLabel(steps, subjectRef, t),
+      kinRoleText(subjectRef, steps, path),
       objectName,
       t
     )
   );
 }
 
-function formatCompactKinshipPhraseHtml(subjectRef, objectName, steps, t) {
+function formatCompactKinshipPhraseHtml(subjectRef, objectName, steps, t, path) {
   return formatRelationSentenceHtml(
     formatRelationSentenceParts(
       personRefName(subjectRef),
-      compactKinshipRoleLabel(steps, subjectRef, t),
+      kinRoleText(subjectRef, steps, path),
       objectName,
       t
     )
@@ -7907,29 +7608,8 @@ function formatCompactKinshipPhraseHtml(subjectRef, objectName, steps, t) {
  * step "child"  = subject is parent of object
  * step "parent" = subject is child of object
  */
-function atomicStepRoleLabel(subjectRef, step, t) {
-  const sex = resolvePersonSex(subjectRef);
-  if (step === "child") {
-    if (sex === "M") return t("kinRoleFather");
-    if (sex === "F") return t("kinRoleMother");
-    return t("kinRoleParent");
-  }
-  if (step === "parent") {
-    if (sex === "M") return t("kinRoleSon");
-    if (sex === "F") return t("kinRoleDaughter");
-    return t("kinRoleChild");
-  }
-  if (step === "spouse") {
-    if (sex === "M") return t("kinRoleHusband");
-    if (sex === "F") return t("kinRoleWife");
-    return t("kinRoleSpouse");
-  }
-  if (step === "sibling") {
-    if (sex === "M") return t("kinRoleBrother");
-    if (sex === "F") return t("kinRoleSister");
-    return t("kinRoleSibling");
-  }
-  return t("kinRoleRelative");
+function atomicStepRoleLabel(subjectRef, step) {
+  return KinTerms.step(step, resolvePersonSex(subjectRef), window.getLang ? window.getLang() : "en");
 }
 
 /**
@@ -7985,18 +7665,6 @@ function formatRelationSentenceHtml(parts) {
   )} <strong class="rel-role">${escapeHtml(parts.relation)}</strong> ${escapeHtml(
     parts.ofObject
   )}`;
-}
-
-function formatKinshipPhrase(subject, object, steps, t) {
-  return formatRelationSentencePlain(
-    formatRelationSentenceParts(subject, kinshipRoleLabel(steps, t), object, t)
-  );
-}
-
-function formatKinshipPhraseHtml(subject, object, steps, t) {
-  return formatRelationSentenceHtml(
-    formatRelationSentenceParts(subject, kinshipRoleLabel(steps, t), object, t)
-  );
 }
 
 function formatAssocPhrase(subject, object, relationLabel, t) {
@@ -8128,13 +7796,6 @@ function formatLinkRelationPhrases(link, reverseLink, source, target, t) {
       phrases.push(
         formatCompactKinshipPhrase(target, source.name, ["spouse"], t)
       );
-    } else if (rel === "Sibling") {
-      phrases.push(
-        formatCompactKinshipPhrase(source, target.name, ["sibling"], t)
-      );
-      phrases.push(
-        formatCompactKinshipPhrase(target, source.name, ["sibling"], t)
-      );
     } else {
       const step = familyStepKind(source.id, target.id, link);
       phrases.push(
@@ -8244,13 +7905,6 @@ function formatLinkRelationPhrasesHtml(link, reverseLink, source, target, t) {
       htmls.push(
         formatCompactKinshipPhraseHtml(target, source.name, ["spouse"], t)
       );
-    } else if (rel === "Sibling") {
-      htmls.push(
-        formatCompactKinshipPhraseHtml(source, target.name, ["sibling"], t)
-      );
-      htmls.push(
-        formatCompactKinshipPhraseHtml(target, source.name, ["sibling"], t)
-      );
     } else {
       const step = familyStepKind(source.id, target.id, link);
       htmls.push(
@@ -8346,10 +8000,12 @@ function formatLinkRelationHeaderHtml(link, reverseLink, source, target, t) {
   );
 }
 
-/** How two people are related, by blood first. Uses the tree, not only the people on screen. */
-function describeBloodRelation(fromId, toId, t) {
+/**
+ * How two people are related, by blood first. Uses the tree, not only the people on screen.
+ * `found` is the way between them, when Kinship.relatives() already gave it.
+ */
+function describeBloodRelation(fromId, toId, t, found = Kinship.between(familyIndex().tree, fromId, toId)) {
   const { tree } = familyIndex();
-  const found = Kinship.between(tree, fromId, toId);
   if (!found) return null;
   const { path, steps } = found;
   const edgeLinks = path.slice(1).flatMap((id, i) => tree.pairs.get(Kinship.edgeKey(path[i], id)) || []);
@@ -8361,25 +8017,31 @@ function describeBloodRelation(fromId, toId, t) {
   // Compact label (e.g. arrière-arrière-grand-père); detail chain on demand.
   const fromPerson = nodeById(fromId) || { id: fromId, name: fromName };
   const toPerson = nodeById(toId) || { id: toId, name: toName };
-  const forwardPhrase = formatCompactKinshipPhrase(fromPerson, toName, steps, t);
+  const forwardPhrase = formatCompactKinshipPhrase(fromPerson, toName, steps, t, path);
   const reversePhrase = formatCompactKinshipPhrase(
     toPerson,
     fromName,
     revSteps,
-    t
+    t,
+    revPath
   );
   const forwardPhraseHtml = formatCompactKinshipPhraseHtml(
     fromPerson,
     toName,
     steps,
-    t
+    t,
+    path
   );
   const reversePhraseHtml = formatCompactKinshipPhraseHtml(
     toPerson,
     fromName,
     revSteps,
-    t
+    t,
+    revPath
   );
+  // A blood relative can also be nearer through a marriage: a cousin who married one's sister
+  const near = found.also && KinTerms.describe(found.also, kinAbout());
+  const also = near && near.kind !== "compound" && near.kind !== "distant" ? found.also : null;
   const forwardDetailPlain =
     steps.length >= 2 ? formatKinshipPathChainPlain(path, steps, t) : null;
   const reverseDetailPlain =
@@ -8406,6 +8068,9 @@ function describeBloodRelation(fromId, toId, t) {
   return {
     otherId: toId,
     degree: steps.length,
+    blood: found.blood,
+    also: also && describeBloodRelation(fromId, toId, t, { ...also, blood: false }),
+    terms: [KinTerms.describe(found, kinAbout()), KinTerms.describe({ path: revPath, steps: revSteps }, kinAbout())],
     path,
     forwardPhrase,
     reversePhrase,
@@ -8422,9 +8087,11 @@ function describeBloodRelation(fromId, toId, t) {
 
 function collectBloodRelationsFor(personId, t) {
   const rows = [];
-  masterNodes().forEach(({ id }) => {
-    const row = id !== personId && describeBloodRelation(personId, id, t);
-    if (row) rows.push(row);
+  const relatives = Kinship.relatives(familyIndex().tree, personId);
+  // Everyone met so far, in this chapter or not
+  (familyTree.nodes.length ? familyTree.nodes : masterNodes()).forEach(({ id }) => {
+    if (id === personId || !relatives.has(id)) return;
+    rows.push(describeBloodRelation(personId, id, t, relatives.get(id)));
   });
   rows.sort(
     (a, b) =>
@@ -8436,6 +8103,51 @@ function collectBloodRelationsFor(personId, t) {
       )
   );
   return rows;
+}
+
+/**
+ * An association without the words that the tree already proves: "Rival / Uncle" of an uncle is
+ * only "Rival". Null when nothing is left. The recorded data does not change.
+ */
+function withoutProvenKin(link, terms) {
+  if (!link || !terms?.length) return link;
+  const proven = (word) => terms.some((term) => KinTerms.says(word, term) || KinTerms.says(word.replace(/s$/i, ""), term));
+  const copy = { ...link };
+  let left = 0;
+  ["relation", "from", "to", "between", "pairLabel", "label"].forEach((field) => {
+    if (!link[field]) return;
+    copy[field] = splitPairAspects(link[field])
+      .filter((aspect) => !aspect.split(/\s+(?:et|and|y)\s+/i).every(proven))
+      .join(" / ");
+    if (copy[field]) left += 1;
+  });
+  return left ? copy : null;
+}
+
+/**
+ * The family of a person and their other ties, each relation said once.
+ * @returns {{blood: object[], marriage: object[], assoc: object[]}}
+ */
+function collectPersonRelations(personId, t) {
+  const family = collectBloodRelationsFor(personId, t);
+  const byId = new Map(family.map((row) => [row.otherId, row]));
+  const assoc = [];
+  collectAssocRelationsFor(personId).forEach((row) => {
+    const kin = byId.get(row.otherId);
+    const terms = kin && [...kin.terms, ...(kin.also?.terms || [])];
+    const forward = withoutProvenKin(row.forward, terms);
+    const reverse = withoutProvenKin(row.reverse, terms);
+    if (forward || reverse) {
+      assoc.push({ ...row, forward, reverse });
+      return;
+    }
+    // Its reason and its quotation still explain the deduced relation
+    const { notes, citations } = collectRelationEvidence(row.forward, row.reverse);
+    kin.notes.push(...notes);
+    kin.citations.push(...citations);
+  });
+  const near = (row) => row.blood || row.path.length === 2;
+  return { blood: family.filter(near), marriage: family.filter((row) => !near(row)), assoc };
 }
 
 function collectAssocRelationsFor(personId) {
@@ -8501,8 +8213,7 @@ function relationSearchHaystack(name, phrases = []) {
     .replace(/\p{M}/gu, "");
 }
 
-function renderBloodRelationsBody(person, t) {
-  const rows = collectBloodRelationsFor(person.id, t);
+function renderBloodRelationsBody(rows, t) {
   if (!rows.length) {
     return `<p class="sheet-empty">${escapeHtml(t("noBloodLinks"))}</p>`;
   }
@@ -8535,7 +8246,9 @@ function renderBloodRelationsBody(person, t) {
         row.reversePhrase,
         row.forwardDetailPlain,
         row.reverseDetailPlain,
-      ]);
+        row.also?.forwardPhrase,
+        row.also?.reversePhrase,
+      ].filter(Boolean));
       return `
         <li class="sheet-rel sheet-rel--blood" data-rel-item data-search="${escapeHtml(
           haystack
@@ -8544,9 +8257,6 @@ function renderBloodRelationsBody(person, t) {
             <button type="button" class="sheet-rel-name" data-jump-person="${escapeHtml(
               row.otherId
             )}">${escapeHtml(otherName)}</button>
-            <span class="sheet-rel-degree">${escapeHtml(
-              t("kinDegree", { degree: row.degree })
-            )}</span>
           </header>
           ${renderBloodPhraseListHtml(
             [
@@ -8558,6 +8268,8 @@ function renderBloodRelationsBody(person, t) {
                 compactHtml: row.reversePhraseHtml,
                 detailHtml: row.reverseDetailHtml,
               },
+              row.also && { compactHtml: row.also.forwardPhraseHtml, detailHtml: row.also.forwardDetailHtml },
+              row.also && { compactHtml: row.also.reversePhraseHtml, detailHtml: row.also.reverseDetailHtml },
             ],
             t
           )}
@@ -8567,9 +8279,8 @@ function renderBloodRelationsBody(person, t) {
     .join("")}</ul>`;
 }
 
-function renderAssocRelationsBody(person, t) {
+function renderAssocRelationsBody(person, rows, t) {
   const tr = window.translateRelation || ((r) => r || t("unknown"));
-  const rows = collectAssocRelationsFor(person.id);
   if (!rows.length) {
     return `<p class="sheet-empty">${escapeHtml(t("noOtherLinks"))}</p>`;
   }
@@ -8621,23 +8332,29 @@ function renderAssocRelationsBody(person, t) {
 }
 
 function renderPersonLinksSection(person, t) {
-  const bloodRows = collectBloodRelationsFor(person.id, t);
-  const assocRows = collectAssocRelationsFor(person.id);
-  const total = bloodRows.length + assocRows.length;
+  const { blood: bloodRows, marriage: marriageRows, assoc: assocRows } = collectPersonRelations(person.id, t);
+  const total = bloodRows.length + marriageRows.length + assocRows.length;
   const bloodInner = renderCollapsibleSheetSection(
     "blood",
     t("bloodLinks"),
-    renderBloodRelationsBody(person, t),
+    renderBloodRelationsBody(bloodRows, t),
     {
       open: false,
       count: bloodRows.length,
       extraClass: "sheet-section--blood sheet-section--nested",
     }
   );
+  const marriageInner = marriageRows.length
+    ? renderCollapsibleSheetSection("blood", t("marriageLinks"), renderBloodRelationsBody(marriageRows, t), {
+        open: false,
+        count: marriageRows.length,
+        extraClass: "sheet-section--blood sheet-section--nested",
+      })
+    : "";
   const assocInner = renderCollapsibleSheetSection(
     "link",
     t("otherLinks"),
-    renderAssocRelationsBody(person, t),
+    renderAssocRelationsBody(person, assocRows, t),
     {
       open: false,
       count: assocRows.length,
@@ -8665,6 +8382,7 @@ function renderPersonLinksSection(person, t) {
     <p class="sheet-rel-search-status" data-sheet-rel-status hidden></p>
     <div class="sheet-rel-groups">
       ${bloodInner}
+      ${marriageInner}
       ${assocInner}
     </div>
   `;
@@ -12393,10 +12111,27 @@ document.addEventListener("DOMContentLoaded", function () {
       return true;
     })();
     try {
-      return await livePullInFlight;
+      const done = await livePullInFlight;
+      showRequestedPlace(window.__liveState?.show_place);
+      return done;
     } finally {
       livePullInFlight = null;
     }
+  }
+
+  const SHOW_PLACE_FOR_MS = 2 * 60 * 1000;
+
+  /** The reader pressed "show on the map" on a place of the tablet: do it once, while it is recent. */
+  function showRequestedPlace(place) {
+    if (!place?.id || !(place.age_ms < SHOW_PLACE_FOR_MS) || !window.L) return;
+    if (sessionStorage.getItem("cm_shown_place") === String(place.id)) return;
+    sessionStorage.setItem("cm_shown_place", String(place.id));
+    if (!document.getElementById("modalContainer")?.classList.contains("hidden")) clearGraphSelection();
+    if (getLayoutMode() !== "map") {
+      setLayoutMode("map");
+      rebuildCurrentGraph();
+    }
+    window.PlacesMap?.showPlace(place);
   }
 
   const isCatalogDocument = () => Boolean(catalogFullNodes && !importedFullNodes);

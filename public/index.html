@@ -23,7 +23,7 @@
       href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css"
     />
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-    <link rel="stylesheet" href="styles.css?v=20261230k" />
+    <link rel="stylesheet" href="styles.css?v=20261230o" />
     <script>
       (function () {
         try {
@@ -707,8 +707,11 @@
                 title="Show or hide chapter timeline"
               >
                 <i class="fa-solid fa-timeline" aria-hidden="true"></i>
-                <span data-i18n="narrativeTitle">Chapter timeline</span>
-                <span id="narrativeWhenCollapsed" class="narrative-toggle-when"></span>
+                <span class="narrative-toggle-title" data-i18n="narrativeTitle">Chapter timeline</span>
+                <span class="narrative-toggle-now">
+                  <span id="narrativeWhenCollapsed" class="narrative-toggle-when"></span>
+                  <span id="narrativeWhereCollapsed" class="narrative-toggle-where"></span>
+                </span>
               </button>
               <div id="narrativeBody" class="narrative-body">
                 <header class="narrative-head">
@@ -954,14 +957,16 @@
 
     <script src="https://d3js.org/d3.v6.min.js"></script>
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-    <script src="i18n.js?v=20261230t"></script>
-    <script src="places-map.js?v=20261230a"></script>
+    <script src="i18n.js?v=20261230v"></script>
+    <script src="place-labels.js?v=20261230b"></script>
+    <script src="places-map.js?v=20261230d"></script>
     <script src="ged-patch.js?v=20261230c"></script>
-    <script src="kinship.js?v=20261230a"></script>
+    <script src="kinship.js?v=20261230b"></script>
+    <script src="kin-terms.js?v=20261230a"></script>
     <script src="ged-date.js?v=20261230a"></script>
     <script src="edit-clash.js?v=20261230a"></script>
     <script src="focus-layout.js?v=20261230a"></script>
-    <script src="graph.js?v=20261230t"></script>
+    <script src="graph.js?v=20261230w"></script>
     <script src="person-editor.js?v=20261230d"></script>
     <script src="sync-dialog.js?v=20261230f"></script>
     <script>

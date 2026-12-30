@@ -431,6 +431,7 @@ app.post("/api/live/sync", (req, res) => {
     snapshot_book: Number((restored ? previous.snapshot_book : body.book_index) || 0),
     snapshot_chapter: Number((restored ? previous.snapshot_chapter : body.chapter_index) ?? 0),
     restored,
+    show_place: previous.show_place || null,
     tablet_seen_at: seenAt,
     sync_requested_at: null,
     snapshot_pending: false,
@@ -649,12 +650,54 @@ app.get("/api/live/sync/updated", (req, res) => {
   res.json({ ok: true, series_slug: slug, ged, sidecar, revision: Number(state.revision || 0), content_hash: contentHash });
 });
 
+/** When a page last asked for the state: tells the tablet whether one is open. */
+let pageSeenAt = 0;
+const PAGE_OPEN_MS = 15000;
+
+/** The place of a request, with only the fields the map uses, or null when it cannot be shown. */
+function readPlace(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const text = (value, max) => (typeof value === "string" ? value.trim().slice(0, max) : "");
+  const number = (value) => (value === null || value === undefined || value === "" ? NaN : Number(value));
+  const place = {
+    name: text(raw.name, 200),
+    aliases: (Array.isArray(raw.aliases) ? raw.aliases : []).slice(0, 50).map((alias) => text(alias, 200)).filter(Boolean),
+    description: text(raw.description, 4000),
+    lat: number(raw.lat),
+    lon: number(raw.lon),
+    geo_accuracy_km: Math.max(0, number(raw.geo_accuracy_km) || 0),
+    geo_status: text(raw.geo_status, 40),
+    wikipedia_title: text(raw.wikipedia_title, 300),
+    wikipedia_url: text(raw.wikipedia_url, 1000),
+    wikipedia_lang: text(raw.wikipedia_lang, 20),
+  };
+  return place.name && Math.abs(place.lat) <= 90 && Math.abs(place.lon) <= 180 ? place : null;
+}
+
+/** The reader asked on the tablet to see a place on the map: the open page finds it in the state. */
+app.post("/api/live/show-place", (req, res) => {
+  if (!requireToken(req, res)) return;
+  const body = req.body || {};
+  const dir = seriesDir(body.series_slug || body.series_name);
+  const state = readJson(path.join(dir, "state.json"), null);
+  if (!state) return res.status(404).json({ error: "no_state" });
+  const place = readPlace(body.place);
+  if (!place) return res.status(400).json({ error: "bad_place" });
+  const now = Date.now();
+  state.show_place = { ...place, id: now, at: new Date(now).toISOString() };
+  saveState(dir, state);
+  res.json({ ok: true, page_open: now - pageSeenAt < PAGE_OPEN_MS });
+});
+
 app.get("/api/live/state", (req, res) => {
   if (!requireToken(req, res)) return;
+  pageSeenAt = Date.now();
   const latest = readJson(path.join(DATA_DIR, "live", "latest.json"), null);
   if (!latest) return res.json({ state: null });
-  const fresh = readJson(path.join(seriesDir(latest.series_slug), "state.json"), latest);
-  res.json({ state: withTablet(fresh) });
+  const state = withTablet(readJson(path.join(seriesDir(latest.series_slug), "state.json"), latest));
+  // Its age by this clock: the page may be on a device whose clock is wrong
+  if (state.show_place) state.show_place.age_ms = Date.now() - Number(state.show_place.id);
+  res.json({ state });
 });
 
 /** The family tree and the sheets of one revision, together: two requests could straddle an update. */

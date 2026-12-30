@@ -7,7 +7,11 @@
     route: null,
     visible: false,
     focusPlace: null,
+    guest: null, // a place shown on request that the chapter does not have
+    framedRoute: "",
     markers: new Map(),
+    labels: null,
+    labelled: [], // what drawLabels() has to name: { place, kind, radius }
   };
 
   function t(key, fallback) {
@@ -31,6 +35,12 @@
     return (state.places || []).filter(
       (place) => Number.isFinite(Number(place.lat)) && Number.isFinite(Number(place.lon))
     );
+  }
+
+  /** Those of the chapter, and the one shown on request. */
+  function shownPlaces() {
+    const places = mappedPlaces();
+    return state.guest ? places.concat(state.guest) : places;
   }
 
   function resolvePlace(text) {
@@ -151,13 +161,62 @@
     const host = document.getElementById("placesMap");
     if (!host || !window.L) return null;
     if (state.map) return state.map;
-    state.map = L.map(host, { zoomControl: true, attributionControl: true });
+    state.map = L.map(host, { zoomControl: false, attributionControl: true });
     L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
       maxZoom: 18,
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
     }).addTo(state.map);
     state.layer = L.layerGroup().addTo(state.map);
+    state.labels = L.layerGroup().addTo(state.map);
+    state.map.on("zoomend", drawLabels);
     return state.map;
+  }
+
+  const LABEL_MAX_WIDTH = 170;
+  let labelPen = null;
+
+  /** Size of a name on the map; the styles of .place-label use the same font and limits. */
+  function labelWidth(name, strong) {
+    labelPen = labelPen || document.createElement("canvas").getContext("2d");
+    const family = getComputedStyle(document.body).fontFamily || "sans-serif";
+    labelPen.font = `${strong ? 700 : 600} 12px ${family}`;
+    return Math.min(LABEL_MAX_WIDTH, Math.ceil(labelPen.measureText(name).width) + (strong ? 14 : 4));
+  }
+
+  /** Write the names that fit at this zoom. They stay right while the map is only moved. */
+  function drawLabels() {
+    if (!state.map || !state.labels) return;
+    state.labels.clearLayers();
+    if (state.map.getZoom() == null) return;
+    const items = state.labelled.map(({ place, kind, radius }, index) => {
+      const pin = state.map.project([Number(place.lat), Number(place.lon)]);
+      const strong = kind !== "other";
+      const name = String(place.name || "");
+      return { id: String(index), place, kind, radius, name, x: pin.x, y: pin.y, width: labelWidth(name, strong), height: strong ? 20 : 16 };
+    });
+    // First come, first served: a town before the approximate places and the long names around it
+    const order = items
+      .filter((item) => item.name)
+      .sort((a, b) => Math.sign(accuracyKm(a.place)) - Math.sign(accuracyKm(b.place)) || a.name.length - b.name.length);
+    const spots = PlaceLabels.arrange(order);
+    items.forEach((item) => {
+      const spot = spots.get(item.id);
+      if (!spot) return;
+      const text = document.createElement("span");
+      text.textContent = item.name; // book data, never read as HTML
+      const label = L.marker([Number(item.place.lat), Number(item.place.lon)], {
+        icon: L.divIcon({
+          className: `place-label is-${item.kind}`,
+          html: text,
+          iconSize: [item.width, item.height],
+          iconAnchor: [item.x - spot.left, item.y - spot.top],
+        }),
+        keyboard: false,
+        zIndexOffset: item.kind === "active" ? 2000 : item.kind === "route" ? 1000 : 0,
+      });
+      label.on("click", () => window.PlacesMap.focusPlace(item.place));
+      label.addTo(state.labels);
+    });
   }
 
   function accuracyKm(place) {
@@ -165,9 +224,22 @@
     return Number.isFinite(km) && km > 0 ? km : 0;
   }
 
+  /** The address when it is one of Wikipedia, safe to put in HTML; otherwise "". */
+  function wikipediaLink(raw) {
+    try {
+      const url = new URL(String(raw || ""));
+      if (url.protocol !== "https:" && url.protocol !== "http:") return "";
+      if (!/(^|\.)wikipedia\.org$/i.test(url.hostname)) return "";
+      return url.href.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+    } catch (_) {
+      return "";
+    }
+  }
+
   function popupHtml(place) {
-    const wiki = place.wikipedia_url
-      ? `<a href="${place.wikipedia_url}" target="_blank" rel="noopener noreferrer">${t(
+    const link = wikipediaLink(place.wikipedia_url);
+    const wiki = link
+      ? `<a href="${link}" target="_blank" rel="noopener noreferrer">${t(
           "placeWikipedia",
           "Wikipedia"
         )}</a>`
@@ -233,11 +305,12 @@
     const map = ensureMap();
     if (!map || !state.layer) return;
     state.layer.clearLayers();
-    const places = mappedPlaces();
+    const places = shownPlaces();
     const route = chapterRoute();
     const active = state.focusPlace || currentStop(route);
     const bounds = [];
     state.markers = new Map();
+    state.labelled = [];
 
     places.forEach((place) => {
       const lat = Number(place.lat);
@@ -275,8 +348,10 @@
         });
         area.addTo(state.layer);
       }
+      const radius = isActive ? 10 : onRoute ? 8 : 6;
+      state.labelled.push({ place, kind: isActive ? "active" : onRoute ? "route" : "other", radius });
       const marker = L.circleMarker([lat, lon], {
-        radius: isActive ? 10 : onRoute ? 8 : 6,
+        radius,
         color: stroke,
         weight: 2,
         dashArray: km ? "3 3" : null,
@@ -333,7 +408,7 @@
       } else {
         status.textContent = places.length
           ? t("placeMapCount", "{n} places on the map").replace("{n}", String(places.length))
-          : t("placeMapEmpty", "No real places have coordinates yet. In X-Ray, use Locate real places.");
+          : t("placeMapEmpty", "No real places have coordinates yet. In X-Ray, open the list of places and use Get missing coordinates.");
       }
     }
 
@@ -349,12 +424,23 @@
       const marker = state.markers.get(state.focusPlace.name);
       if (marker) marker.openPopup();
     } else if (active) {
-      centerMapOn(
-        map,
-        Number(active.lat),
-        Number(active.lon),
-        Math.max(map.getZoom() || 6, 7)
-      );
+      let zoom = Math.max(map.getZoom() || 6, 7);
+      // A new route starts close enough to see each of its places; then the reader's zoom stays
+      const signature = route.map((place) => place.name).join("|");
+      if (signature !== state.framedRoute) {
+        state.framedRoute = signature;
+        const stops = [...new Set(route)].map((place) => [Number(place.lat), Number(place.lon)]);
+        // ...but not so close that some of them leave the view, with the current place in its middle
+        const around = L.latLngBounds([[Number(active.lat), Number(active.lon)]]);
+        stops.forEach(([lat, lon]) => {
+          around.extend([lat, lon]);
+          around.extend([2 * Number(active.lat) - lat, 2 * Number(active.lon) - lon]);
+        });
+        const whole = map.getBoundsZoom(around, false, L.point(120, 60 + insets.top + insets.bottom));
+        const pins = stops.map((stop) => map.project(stop, 0));
+        zoom = PlaceLabels.zoomToTellApart(pins, { gap: 30, min: Math.min(7, whole), max: Math.min(whole, 12) });
+      }
+      centerMapOn(map, Number(active.lat), Number(active.lon), zoom);
     } else if (bounds.length) {
       map.fitBounds(bounds, {
         paddingTopLeft: [28, Math.max(28, insets.top)],
@@ -362,6 +448,7 @@
         maxZoom: 8,
       });
     } else map.setView([46.6, 2.4], 5);
+    drawLabels();
   }
 
   function findPlace(text) {
@@ -373,6 +460,12 @@
   }
 
   window.PlacesMap = {
+    /** One step closer (1) or farther (-1). False when the map is not shown. */
+    zoomBy(step) {
+      if (!state.visible || !state.map) return false;
+      state.map.setZoom(state.map.getZoom() + step);
+      return true;
+    },
     setPlaces(places) {
       state.places = Array.isArray(places) ? places : [];
       if (state.visible) render();
@@ -418,9 +511,17 @@
       if (state.visible) render();
       return place;
     },
+    /** Show a place on request, whether the chapter has it or not. */
+    showPlace(raw) {
+      const place = { ...raw, lat: Number(raw?.lat), lon: Number(raw?.lon) };
+      const known = mappedPlaces().find((item) => fold(item.name) === fold(place.name));
+      state.guest = known ? null : place;
+      return this.focusPlace(known || place);
+    },
     clearFocus() {
       if (!state.focusPlace) return;
       state.focusPlace = null;
+      state.guest = null;
       if (state.visible) render();
     },
   };

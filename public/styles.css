@@ -1695,18 +1695,7 @@ body.live-companion-mode #libraryStatus {
 }
 
 .places-map .leaflet-bar a,
-.places-map .leaflet-control-zoom a {
-  background: var(--panel);
-  color: var(--ink);
-  border-bottom-color: var(--line);
-}
-
 .places-map .leaflet-bar a:hover,
-.places-map .leaflet-control-zoom a:hover {
-  background: var(--panel-deep);
-  color: var(--ink);
-}
-
 .places-map .leaflet-control-attribution {
   background: color-mix(in srgb, var(--panel) 88%, transparent);
   color: var(--ink-soft);
@@ -1714,6 +1703,40 @@ body.live-companion-mode #libraryStatus {
 
 .places-map .leaflet-control-attribution a {
   color: var(--accent);
+}
+
+/* Names of the places; their size is worked out in places-map.js */
+.places-map .place-label {
+  display: flex;
+  align-items: center;
+  color: var(--ink);
+  font-family: var(--font-body);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  text-shadow: 0 0 3px var(--panel), 0 0 3px var(--panel), 0 0 4px var(--panel);
+}
+
+.places-map .place-label span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 2px;
+}
+
+.places-map .place-label.is-route,
+.places-map .place-label.is-active {
+  justify-content: center;
+  border: 1px solid var(--place-route, var(--accent));
+  border-radius: 6px;
+  background: var(--panel);
+  font-weight: 700;
+  text-shadow: none;
+}
+
+.places-map .place-label.is-active {
+  border-width: 2px;
+  border-color: var(--place-active, var(--accent));
 }
 
 html[data-theme="dark"] .places-map .leaflet-tile-pane {
@@ -1870,34 +1893,52 @@ html[data-theme="dark"] .places-map .leaflet-tile-pane {
   color: var(--accent);
 }
 
-.narrative-toggle-when {
+/* Closed, the button gives the date and the place of the current event instead of its title */
+.narrative-toggle-now {
   display: none;
   min-width: 0;
-  max-width: 14em;
+  flex-direction: column;
+  gap: 1px;
+  text-align: left;
+  line-height: 1.25;
+}
+
+.narrative-toggle-now > span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-weight: 650;
+}
+
+.narrative-toggle-now > span:empty {
+  display: none;
+}
+
+.narrative-toggle-when {
   color: var(--ink);
-  border-left: 1px solid var(--line);
-  padding-left: 8px;
-  margin-left: 2px;
 }
 
-.narrative-panel.is-collapsed .narrative-toggle-when:not(:empty) {
-  display: inline-block;
+.narrative-toggle-where {
+  font-weight: 600;
+  font-size: 0.94em;
+  color: var(--slate);
 }
 
-.narrative-body {
-  width: 100%;
-  padding: 14px 16px 12px;
+.narrative-panel.is-collapsed .narrative-toggle:has(.narrative-toggle-now > span:not(:empty)) {
   border-radius: 18px;
-  background: var(--label-bg-strong);
-  border: 1px solid var(--line);
-  backdrop-filter: blur(12px);
-  box-shadow: var(--shadow);
-  transform-origin: bottom center;
-  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
+.narrative-panel.is-collapsed .narrative-toggle-now:has(> span:not(:empty)) {
+  display: flex;
+}
+
+/* Still read aloud, but the date and the place take its room */
+.narrative-panel.is-collapsed .narrative-toggle-title:has(+ .narrative-toggle-now > span:not(:empty)) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .narrative-panel.is-collapsed .narrative-body {
@@ -2235,9 +2276,6 @@ html[data-theme="dark"] .places-map .leaflet-tile-pane {
     font-size: 0.78rem;
   }
 
-  .narrative-toggle-when {
-    max-width: 9.5em;
-  }
 
   .narrative-body {
     max-height: min(48vh, 340px);
@@ -3164,15 +3202,6 @@ body.is-resizing-cols {
 .sheet-rel-name:hover {
   color: var(--accent-hover);
   text-decoration: underline;
-}
-
-.sheet-rel-degree {
-  flex: 0 0 auto;
-  font-size: 0.72rem;
-  font-weight: 750;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--slate);
 }
 
 .sheet-rel .relation-phrase-list {
