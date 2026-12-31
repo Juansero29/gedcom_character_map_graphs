@@ -516,6 +516,14 @@ app.post("/api/live/edit", (req, res) => {
   if (!Array.isArray(body.edits) || !body.edits.length) {
     return res.status(400).json({ error: "nothing_to_edit" });
   }
+  if (tryPageFromRows(dir, slug, previous)) {
+    const { writePageEdits } = require("./model/edits.js");
+    const place = placeOf(made.tables, previous, body.view);
+    return withLibrary(res, (store) => {
+      writePageEdits(store, place, body.edits);
+      return { ok: true, state: previous };
+    });
+  }
   const queued = pendingEdits(dir, slug);
   const next = withEdits(current.ged, current.sidecar || {}, body.edits);
   if (!next.complete) return res.status(409).json({ error: "missing_person" });
@@ -733,6 +741,8 @@ app.get("/api/live/state", (req, res) => {
   const state = withTablet(readJson(path.join(seriesDir(latest.series_slug), "state.json"), latest));
   // Its age by this clock: the page may be on a device whose clock is wrong
   if (state.show_place) state.show_place.age_ms = Date.now() - Number(state.show_place.id);
+  const page = tryPageFromRows(seriesDir(latest.series_slug), latest.series_slug, state);
+  if (page) Object.assign(state, { revision: page.revision, from_rows: true });
   res.json({ state });
 });
 
@@ -745,7 +755,8 @@ app.get("/api/live/bundle", (req, res) => {
   const { ged, sidecar } = readPair(dir, slug, state);
   if (!state || ged === null) return res.status(404).json({ error: "missing" });
   res.setHeader("Cache-Control", "no-store");
-  res.json({ revision: Number(state.revision || 0), ged, sidecar });
+  const asked = req.query.book ? { book: Number(req.query.book), chapter: Number(req.query.chapter || 0) } : undefined;
+  res.json(tryPageFromRows(dir, slug, state, asked) || { revision: Number(state.revision || 0), ged, sidecar });
 });
 
 /**
@@ -795,6 +806,69 @@ function hasNews() {
     return openLibrary().isWaited;
   } catch (_) {
     return false; // the page and the package never depend on the library
+  }
+}
+
+/**
+ * Step E: the page is made from the rows, and edits are rows. Off until it is decided: the page then
+ * reads the files of the tablet.
+ */
+const PAGE_FROM_ROWS = process.env.COMPANION_PAGE_FROM_ROWS === "1";
+
+/** Where the reader is, or an earlier chapter that the page shows. Never further. */
+function placeOf(tables, state, asked = {}) {
+  const book = Number(asked.book || state.book_index);
+  const chapter = Number(asked.chapter ?? state.chapter_index);
+  const isEarlier = book < state.book_index || (book === Number(state.book_index) && chapter < state.chapter_index);
+  const [here, number, at] = isEarlier ? [book, chapter, 1] : [Number(state.book_index), Number(state.chapter_index), shareRead(state)];
+  const volume = tables.book.find((one) => one.series_id === state.series_slug && Number(one.series_number) === here);
+  const story = volume && tables.story.find((one) => one.book_id === volume.id);
+  return story ? { story: story.id, chapter: number, at } : null;
+}
+
+function shareRead({ chapter_pct: share, page, ch_start_page: from, ch_end_page: to }) {
+  if (Number.isFinite(share)) return Math.min(1, Math.max(0, share));
+  return from && to > from ? Math.min(1, Math.max(0, (page - from) / (to - from))) : 0;
+}
+
+let made = { key: "", tables: null, changes: -1, page: null };
+/**
+ * What the page shows, from the rows: { revision, ged, sidecar }. Null when they do not hold this
+ * book yet: the page then reads the files.
+ */
+function pageFromRows(dir, slug, state, asked) {
+  const store = openLibrary();
+  if (made.changes !== store.changes) made = { key: "", tables: store.tables(), changes: store.changes, page: null };
+  const place = placeOf(made.tables, state, asked);
+  if (!place) return null;
+  const key = JSON.stringify([slug, state.files, place]);
+  if (made.key === key) return made.page;
+  const { View } = require("./model/view.js");
+  const { pageOf } = require("./model/page.js");
+  // Not in the rows yet: whom and what the text of a chapter names, and the events of the chapter
+  // being read, which the tablet unlocks page by page
+  const { sidecar } = readPair(dir, slug, state);
+  const chapters = new Map(listOf(sidecar?.books).flatMap((book) => listOf(book.chapters).map((one) => [`${book.index}:${one.chapter_index}`, one])));
+  const fromTablet = (book, chapter, isReading) => {
+    const { named, named_places, narrative } = chapters.get(`${book}:${chapter}`) || {};
+    return { ...(named && { named }), ...(named_places && { named_places }), ...(isReading && narrative && { narrative }) };
+  };
+  const page = pageOf(new View(made.tables, place), { fromTablet });
+  page.sidecar.exported_at = sidecar?.exported_at || null;
+  const text = JSON.stringify(page);
+  made.key = key;
+  made.page = { revision: `rows-${crypto.createHash("sha1").update(text).digest("hex").slice(0, 16)}`, ...page };
+  return made.page;
+}
+
+/** Never stops the page: without the rows it goes on with the files. */
+function tryPageFromRows(dir, slug, state, asked) {
+  if (!PAGE_FROM_ROWS || !state) return null;
+  try {
+    return pageFromRows(dir, slug, state, asked);
+  } catch (error) {
+    console.error(`The page could not be made from the rows: ${error.code || error.name}`);
+    return null;
   }
 }
 

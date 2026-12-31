@@ -5,12 +5,14 @@
 //
 // Rows are never changed. A row that corrects another takes its place in the book too: otherwise the
 // mistake would show again to somebody who looks at an earlier chapter. Only what is new takes the
-// place of the reader.
+// place of the reader. For a role, a job or a description the reader chooses: "Corriger partout", or
+// "À partir d'ici" (`fromHere`), when the old value was true until then.
 
 const { fold, compareText } = require("./text");
 const { data: rules, fixedFields, refusal } = require("./rules");
 const { Refused } = require("./store");
 const { View } = require("./view");
+const { translator, isChange } = require("./page-edits");
 
 const LIFE = "life"; // the `note` of an event that belongs to a person, not to the timeline
 const PLACE = ["known_story", "known_chapter", "known_at"];
@@ -19,9 +21,10 @@ const text = (value) => String(value ?? "").trim();
 const isBothWays = (kind) => Boolean(rules.links[kind].both_ways) || kind === "kin";
 
 class Writer {
-  constructor(view, add) {
+  constructor(view, add, { fromHere = false } = {}) {
     this.view = view;
     this.add = add;
+    this.fromHere = fromHere;
     const { story, chapter, at = 0 } = view.place;
     this.here = { known_story: story, known_chapter: chapter, known_at: at };
   }
@@ -213,10 +216,11 @@ class Writer {
     if (has("name")) this.setMain(id, fields.name);
     if (has("aliases")) this.setAliases(id, fields.aliases, fields.name);
     if (has("sex")) this.setSex(id, fields.sex);
-    if (has("occupation")) this.setField(id, "occupation", fields.occupation);
+    const isNew = this.fromHere;
+    if (has("occupation")) this.setField(id, "occupation", fields.occupation, { isNew });
     if (has("birth")) this.setBirth(id, fields.birth);
     if (has("death")) this.setDeath(id, fields.death);
-    Object.entries(fields.traits || {}).forEach(([field, value]) => this.setField(id, field, value));
+    Object.entries(fields.traits || {}).forEach(([field, value]) => this.setField(id, field, value, { isNew }));
     if (has("quotes")) this.setList(id, "quote", fields.quotes);
     if (has("firstMentions")) this.setList(id, "first_mention", fields.firstMentions);
     if (has("events")) this.setEvents(id, fields.events);
@@ -359,16 +363,35 @@ class Writer {
  * @throws {Refused}
  */
 function writeEdit(store, place, edit) {
-  const view = new View(store.tables(), place);
-  return store.make((add) => {
-    const writer = new Writer(view, add);
-    if (edit.kind === "person" && edit.create) return writer.createPerson(edit.fields);
-    if (edit.kind === "person") return writer.setFields(writer.known(edit.person), edit.fields);
-    if (edit.kind === "delete") return writer.deletePerson(writer.known(edit.person), store.held());
-    const action = edit.kind === "relation" && { add: "addLink", change: "changeLink", remove: "removeLink" }[edit.action];
-    if (!action) throw new Refused("bad_form", 400);
-    return writer[action](edit);
+  return store.make((add) => apply(store, new View(store.tables(), place), add, edit));
+}
+
+function apply(store, view, add, edit) {
+  const writer = new Writer(view, add, edit);
+  if (edit.kind === "person" && edit.create) return writer.createPerson(edit.fields);
+  if (edit.kind === "person") return writer.setFields(writer.known(edit.person), edit.fields);
+  if (edit.kind === "delete") return writer.deletePerson(writer.known(edit.person), store.held());
+  const action = edit.kind === "relation" && { add: "addLink", change: "changeLink", remove: "removeLink" }[edit.action];
+  if (!action) throw new Refused("bad_form", 400);
+  return writer[action](edit);
+}
+
+/**
+ * Writes what the page saved at once, all of it or nothing. Each edit sees what the ones before did.
+ * @param {object[]} edits in the words of the page, see page-edits.js
+ */
+function writePageEdits(store, place, edits) {
+  const { toRows, made } = translator();
+  store.make((add) => {
+    for (let i = 0; i < edits.length; i += 1) {
+      const isWithNext = isChange(edits[i], edits[i + 1]);
+      toRows(new View(store.tables(), place), edits[i], edits[i + 1]).forEach((edit) => {
+        const id = apply(store, new View(store.tables(), place), add, edit);
+        if (edit.create) made(edits[i], id);
+      });
+      if (isWithNext) i += 1;
+    }
   });
 }
 
-module.exports = { writeEdit };
+module.exports = { writeEdit, writePageEdits };

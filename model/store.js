@@ -80,6 +80,7 @@ class Store {
   constructor(file) {
     this.db = Store.open(file);
     this.waiting = null; // the transfer whose last part has not come
+    this.changes = 0; // goes up with each writing, for whoever keeps something made from the rows
     this.noteFile = `${file}.last`;
     this.noticeOldCopy();
   }
@@ -156,6 +157,7 @@ class Store {
     try {
       const result = write();
       this.db.exec("COMMIT");
+      this.changes += 1;
       return result;
     } catch (error) {
       this.db.exec("ROLLBACK");
