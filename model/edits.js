@@ -1,0 +1,373 @@
+"use strict";
+
+// An edit of the reader, written as rows: the table of docs/sync-both-ways.md of the plugin, section 4.
+// No page uses this yet; edits go by the list of server.js until the page reads the rows.
+//
+// Rows are never changed. A row that corrects another takes its place in the book too: otherwise the
+// mistake would show again to somebody who looks at an earlier chapter. Only what is new takes the
+// place of the reader.
+
+const { fold, compareText } = require("./text");
+const { data: rules, fixedFields, refusal } = require("./rules");
+const { Refused } = require("./store");
+const { View } = require("./view");
+
+const LIFE = "life"; // the `note` of an event that belongs to a person, not to the timeline
+const PLACE = ["known_story", "known_chapter", "known_at"];
+const placeOf = (row) => Object.fromEntries(PLACE.map((column) => [column, row[column]]));
+const text = (value) => String(value ?? "").trim();
+const isBothWays = (kind) => Boolean(rules.links[kind].both_ways) || kind === "kin";
+
+class Writer {
+  constructor(view, add) {
+    this.view = view;
+    this.add = add;
+    const { story, chapter, at = 0 } = view.place;
+    this.here = { known_story: story, known_chapter: chapter, known_at: at };
+  }
+
+  earliest(rows) {
+    return placeOf(rows.reduce((first, row) => (this.view.comparePlace(row, first) < 0 ? row : first)));
+  }
+
+  /** Taken back at any place, with nothing instead. */
+  withdraw(rows) {
+    rows.forEach(({ id }) => this.add("decision", { kind: "withdrawn", subject: id, ...this.here }));
+  }
+
+  // —— Fields ——
+
+  /**
+   * The rows that a new value takes the place of. For what never changes (birth), all those in reach.
+   * For what does (role), those that say the value shown, back to where it was first said: an older
+   * value was true then. A row of the reader at that same place must go too, or it could win.
+   */
+  corrected(id, field) {
+    const rows = this.view.facts(id, field);
+    if (fixedFields.has(field) || !rows.length) return rows;
+    const shown = this.view.fact(id, field);
+    const others = rows.filter((row) => row.value !== shown.value);
+    const isAfterOthers = (row) => others.every((other) => this.view.comparePlace(row, other) >= 0);
+    const run = rows.filter((row) => row.value === shown.value && isAfterOthers(row));
+    const { known_story: story, known_chapter: chapter, known_at: at } = this.earliest(run);
+    const isThere = (row) => row.known_story === story && row.known_chapter === chapter && row.known_at === at;
+    return [...run, ...others.filter((row) => row.source === "reader" && isThere(row))];
+  }
+
+  /** One value of a field; an empty one takes every value away, or the one before would come back. */
+  setField(id, field, value, { isNew = false, place = this.here } = {}) {
+    const wanted = text(value);
+    if (!wanted) return this.withdraw(this.view.facts(id, field));
+    if (this.view.valueOf(id, field) === wanted) return undefined;
+    const replaced = isNew ? [] : this.corrected(id, field);
+    const row = { entity_id: this.view.one(id), field, value: wanted, source: "reader", ...(replaced.length ? this.earliest(replaced) : place) };
+    return this.add("fact", row, replaced.map((old) => old.id));
+  }
+
+  /** A field of several values, such as the phrases somebody said. */
+  setList(id, field, values) {
+    const wanted = new Set(values.map(text).filter(Boolean));
+    const rows = this.view.facts(id, field);
+    const said = new Set(rows.map((row) => row.value));
+    this.withdraw(rows.filter((row) => !wanted.has(row.value)));
+    wanted.forEach((value) => {
+      if (!said.has(value)) this.add("fact", { entity_id: this.view.one(id), field, value, source: "reader", ...this.here });
+    });
+  }
+
+  setSex(id, sex) {
+    this.setField(id, "sex", sex);
+    this.withdraw(this.view.facts(id, "gender")); // the same thing in words, of the language of the scan
+  }
+
+  /** `birth`: `{ date, place }`, or false when nothing is known. */
+  setBirth(id, birth) {
+    const { date, place } = birth || {};
+    this.setField(id, "birth_date", date);
+    this.setField(id, "birth_place", place);
+  }
+
+  /** Dying is news of the story, at the place of the reader. Being alive after all is a correction. */
+  setDeath(id, death) {
+    const wasDead = ["dead", "deceased"].includes(this.view.valueOf(id, "status"));
+    if (!death) this.setField(id, "status", "alive");
+    else if (!wasDead) this.setField(id, "status", "dead", { isNew: true });
+    const { date, place } = death || {};
+    this.setField(id, "death_date", date);
+    this.setField(id, "death_place", place);
+  }
+
+  // —— Names ——
+
+  nameRows(id) {
+    return this.view.rowsOf("name", id);
+  }
+
+  /** A refusal always wins, so a name that is wanted again needs its refusal taken back. */
+  allow(id, name) {
+    this.withdraw(this.nameRows(id).filter((row) => row.kind === "refused" && fold(row.text) === fold(name)));
+  }
+
+  /** The old main name stays as another name. */
+  setMain(id, name) {
+    const wanted = text(name);
+    if (!wanted) throw new Refused("name_needed", 400);
+    const main = this.view.mainRow(id);
+    if (main && main.text === wanted) return;
+    this.allow(id, wanted);
+    // Of two main names of the reader, the later one would win, or that of the device named last
+    const mine = this.nameRows(id).filter((row) => row.kind === "main" && row.source === "reader");
+    this.add(
+      "name",
+      // On the entity that gives the name, which is not always the one that stands for the others
+      { entity_id: main ? main.entity_id : this.view.one(id), text: wanted, kind: "main", source: "reader", ...(main ? this.earliest([main, ...mine]) : this.here) },
+      mine.map((row) => row.id)
+    );
+    mine
+      .filter((row) => fold(row.text) !== fold(wanted))
+      .forEach((row) => this.add("name", { entity_id: row.entity_id, text: row.text, kind: "alias", source: "reader", ...placeOf(row) }));
+  }
+
+  /** `names`: all the other names, as the page shows them after the edit. `newMain`: one that became the main name. */
+  setAliases(id, names, newMain = "") {
+    const wanted = new Map(names.map(text).filter(Boolean).map((name) => [fold(name), name]));
+    const [main, ...others] = this.view.names(id);
+    others
+      .filter((name) => !wanted.has(fold(name)) && fold(name) !== fold(newMain))
+      .forEach((name) => {
+        const rows = this.nameRows(id).filter((row) => fold(row.text) === fold(name));
+        this.add("name", { entity_id: this.view.one(id), text: name, kind: "refused", source: "reader", ...this.earliest(rows) });
+      });
+    const shown = new Set([main, ...others].map(fold));
+    wanted.forEach((name, key) => {
+      if (shown.has(key)) return;
+      this.allow(id, name);
+      const isWritten = this.nameRows(id).some((row) => row.kind !== "refused" && fold(row.text) === key);
+      if (!isWritten) this.add("name", { entity_id: this.view.one(id), text: name, kind: "alias", source: "reader", ...this.here });
+    });
+  }
+
+  /** `{ book_index, chapter_index }` as a place. Without a chapter, the start of the volume. */
+  placeFrom(gate) {
+    const { series_id: series } = this.view.bookOf(this.view.place.story);
+    const books = this.view.table("book").filter((book) => series != null && book.series_id === series);
+    const number = gate && gate.book_index != null ? Number(gate.book_index) : Math.min(...books.map((book) => Number(book.series_number)));
+    const book = books.find((one) => Number(one.series_number) === number) || (!gate && this.view.bookOf(this.view.place.story));
+    const story = book && this.view.table("story").find((one) => one.book_id === book.id);
+    if (!story) throw new Refused("unknown_book", 400);
+    // Only the chapter is known: its end, late rather than early
+    if (gate && gate.chapter_index != null) return { known_story: story.id, known_chapter: Number(gate.chapter_index), known_at: 1 };
+    const chapters = this.view.table("chapter").filter((one) => one.story_id === story.id).map((one) => one.number);
+    return { known_story: story.id, known_chapter: chapters.length ? Math.min(...chapters) : 0, known_at: 0 };
+  }
+
+  /**
+   * Somebody is known from their first name on, so the names move, and nothing else. Only the first
+   * ones when it is earlier: a name revealed later stays where it is.
+   */
+  setFirstAppearance(id, gate) {
+    const place = this.placeFrom(gate);
+    const numberOf = (story) => Number(this.view.bookOf(story).series_number) || 0;
+    const ahead = numberOf(place.known_story) - numberOf(this.here.known_story);
+    const isLater = ahead > 0 || (ahead === 0 && this.view.comparePlace(place, this.here) > 0);
+    // Names between here and there move too. A view puts its own story last, so it has to be the later one
+    const view = isLater ? new View(this.view.tables, { story: place.known_story, chapter: 0, whole: true }) : this.view;
+    const rows = view.rowsOf("name", id).filter((row) => row.kind !== "refused");
+    if (!rows.length) return;
+    const first = rows.reduce((least, row) => (view.comparePlace(row, least) < 0 ? row : least));
+    const isEarlier = view.comparePlace(place, first) < 0;
+    const moved = rows.filter((row) => (isEarlier ? view.comparePlace(row, first) === 0 : view.comparePlace(row, place) < 0));
+    this.withdraw(moved);
+    moved.forEach(({ entity_id, text: name, kind, source, passage, named_as }) =>
+      this.add("name", { entity_id, text: name, kind, source, passage, named_as, ...place })
+    );
+  }
+
+  // —— Life events ——
+
+  /** `events`: all of them after the edit; those that were there carry their `id`. */
+  setEvents(id, events) {
+    const before = new Map(this.view.lifeEvents(id).map((event) => [event.id, event]));
+    const kept = new Set(events.map((event) => event.id).filter(Boolean));
+    this.withdraw([...before.values()].filter((event) => !kept.has(event.id)));
+    events.forEach((event) => {
+      const old = event.id && before.get(event.id);
+      if (event.id && !old) throw new Refused("missing_event");
+      const row = { title: text(event.type), summary: text(event.note), date: text(event.date), passage: text(event.quote) };
+      const where = text(event.place);
+      if (old && where === (old.place || "") && Object.keys(row).every((column) => row[column] === (old[column] || ""))) return;
+      if (!where && !Object.values(row).some(Boolean)) return;
+      const place = old ? placeOf(old) : this.here;
+      const filled = Object.fromEntries(Object.entries(row).filter(([, value]) => value));
+      const made = this.add("event", { ...filled, note: LIFE, source: "reader", ...place }, old ? [old.id] : []);
+      this.add("event_entity", { event_id: made, entity_id: this.view.one(id), role: "who", ...place });
+      if (where) this.add("event_entity", { event_id: made, named_as: where, role: "where", ...place });
+    });
+  }
+
+  // —— People ——
+
+  setFields(id, fields) {
+    const has = (key) => Object.hasOwn(fields, key);
+    if (has("name")) this.setMain(id, fields.name);
+    if (has("aliases")) this.setAliases(id, fields.aliases, fields.name);
+    if (has("sex")) this.setSex(id, fields.sex);
+    if (has("occupation")) this.setField(id, "occupation", fields.occupation);
+    if (has("birth")) this.setBirth(id, fields.birth);
+    if (has("death")) this.setDeath(id, fields.death);
+    Object.entries(fields.traits || {}).forEach(([field, value]) => this.setField(id, field, value));
+    if (has("quotes")) this.setList(id, "quote", fields.quotes);
+    if (has("firstMentions")) this.setList(id, "first_mention", fields.firstMentions);
+    if (has("events")) this.setEvents(id, fields.events);
+    if (has("visibleFrom")) this.setFirstAppearance(id, fields.visibleFrom);
+  }
+
+  createPerson({ name, aliases = [], sex, visibleFrom, ...fields }) {
+    if (!text(name)) throw new Refused("name_needed", 400);
+    const book = this.view.bookOf(this.view.place.story);
+    const scope = book.series_id != null ? { scope_kind: "series", scope_id: book.series_id } : { scope_kind: "book", scope_id: book.id };
+    const id = this.add("entity", scope);
+    const first = visibleFrom ? this.placeFrom(visibleFrom) : this.here;
+    this.add("name", { entity_id: id, text: text(name), kind: "main", source: "reader", ...first });
+    this.setField(id, "kind", "person", { place: first });
+    if (sex) this.setField(id, "sex", sex, { place: first });
+    aliases.map(text).filter((alias) => alias && fold(alias) !== fold(name)).forEach((alias) =>
+      this.add("name", { entity_id: id, text: alias, kind: "alias", source: "reader", ...this.here })
+    );
+    this.setFields(id, fields);
+    return id;
+  }
+
+  /** `seen`: what this device holds of the others, so that a change it had not seen is noticed. */
+  deletePerson(id, seen) {
+    this.add("decision", {
+      kind: "deleted",
+      subject: this.view.one(id),
+      other: seen.map(({ device, number }) => `${device}:${number}`).join(" ") || null,
+      ...this.earliest(this.nameRows(id)),
+    });
+  }
+
+  // —— Links ——
+
+  /** The link the page asks for. `role` is what the other one is to `me`. */
+  wanted({ me, other, role, myRole, theirRole, note, quote }) {
+    const [mine, theirs] = [this.known(me), this.known(other)];
+    const ends = {
+      parent: { kind: "parent", nature: "birth", from_id: mine, to_id: theirs },
+      child: { kind: "parent", nature: "birth", from_id: theirs, to_id: mine },
+      spouse: { kind: "union", nature: "marriage", from_id: mine, to_id: theirs },
+      sibling: { kind: "kin", degree: "sibling", from_id: mine, to_id: theirs },
+      other: { kind: "tie", from_id: mine, to_id: theirs, word_from: text(myRole), word_to: text(theirRole) || null },
+    }[role];
+    if (!ends || (role === "other" && !ends.word_from)) throw new Refused("bad_form", 400);
+    return { ...ends, note: text(note) || null, passage: text(quote) || null };
+  }
+
+  known(id) {
+    if (!this.view.isKnown(id)) throw new Refused("missing_person");
+    return this.view.one(id);
+  }
+
+  /** The same link, whichever scan wrote it: taking one row away would leave the other in sight. */
+  twins(link) {
+    const isSamePair = (one) =>
+      (one.from_id === link.from_id && one.to_id === link.to_id) ||
+      (isBothWays(link.kind) && one.from_id === link.to_id && one.to_id === link.from_id);
+    return this.view
+      .links(link.kind)
+      .filter((one) => !one.part_of && isSamePair(one) && (one.degree || null) === (link.degree || null))
+      .filter((one) => link.kind !== "tie" || (fold(one.word_from) === fold(link.word_from) && fold(one.word_to) === fold(link.word_to)));
+  }
+
+  partsOf(links) {
+    const ids = new Set(links.map((link) => link.id));
+    return this.view.links("tie").filter((part) => ids.has(part.part_of));
+  }
+
+  /** The word that unites two people comes from their ties. It goes with the last one. */
+  uniting(link, gone) {
+    if (link.kind !== "tie") return [];
+    const isPair = (one) => [one.from_id, one.to_id].sort(compareText).join() === [link.from_id, link.to_id].sort(compareText).join();
+    const isLeft = this.view.links("tie").some((one) => isPair(one) && !gone.some(({ id }) => id === one.id));
+    return isLeft ? [] : this.view.links("word").filter(isPair);
+  }
+
+  find(id) {
+    const link = this.view.links().find((one) => one.id === id);
+    if (!link) throw new Refused("missing_link");
+    return link;
+  }
+
+  addLink(op) {
+    const link = this.wanted(op);
+    const reason = refusal(link, this.view) || (this.twins(link).length ? "already_there" : null);
+    if (reason) throw new Refused(reason);
+    return this.add("link", { ...link, source: "reader", ...this.here });
+  }
+
+  removeLink(op) {
+    const link = this.find(op.link);
+    const gone = this.twins(link);
+    gone.push(...this.partsOf(gone));
+    this.withdraw([...gone, ...this.uniting(link, gone)]);
+  }
+
+  changeLink(op) {
+    const old = this.find(op.link);
+    const link = this.wanted(op);
+    const gone = this.twins(old);
+    const others = this.view.links(link.kind).filter((one) => !gone.some(({ id }) => id === one.id));
+    const reason =
+      refusal(link, { kindOf: (id) => this.view.kindOf(id), links: () => others }) ||
+      (this.twins(link).some((one) => others.some(({ id }) => id === one.id)) ? "already_there" : null);
+    if (reason) throw new Refused(reason);
+    const isSame = this.twins(old).length && this.isAlike(old, link);
+    // What the page does not show of the link stays with it: an adoption, a date
+    const kept = isSame ? Object.fromEntries(["nature", "degree", "since", "until", "label", "said", "word_both"].map((column) => [column, old[column] ?? null])) : {};
+    const id = this.add("link", { ...link, ...kept, source: "reader", ...this.earliest(gone) }, gone.map((one) => one.id));
+    const parts = this.partsOf(gone);
+    this.withdraw(parts);
+    if (!isSame) this.withdraw(this.uniting(old, [...gone, ...parts]));
+    else {
+      parts.forEach((part) => {
+        const { id: _, made_on, number, made_at, scan_id, ...columns } = part;
+        this.add("link", { ...columns, from_id: link.from_id, to_id: link.to_id, part_of: id });
+      });
+    }
+    return id;
+  }
+
+  /** Whether two links say the same of the same people, whatever their reason and quote. */
+  isAlike(a, b) {
+    return a.kind === b.kind && a.from_id === b.from_id && a.to_id === b.to_id && (a.degree || null) === (b.degree || null) &&
+      fold(a.word_from) === fold(b.word_from) && fold(a.word_to) === fold(b.word_to);
+  }
+}
+
+/**
+ * Writes one edit as rows, all or none.
+ * People are named by the ids of their entities, links and events by those of their rows.
+ * @param {import("./store").Store} store
+ * @param {{story: string, chapter: number, at: number}} place what the page was showing
+ * @param {object} edit one of
+ *   { kind: "person", person, fields }, { kind: "person", create: true, fields }, { kind: "delete", person },
+ *   { kind: "relation", action: "add", me, other, role, myRole, theirRole, note, quote },
+ *   { kind: "relation", action: "change", link, me, other, role, … }, { kind: "relation", action: "remove", link }
+ * @returns {string|undefined} the id of what was made
+ * @throws {Refused}
+ */
+function writeEdit(store, place, edit) {
+  const view = new View(store.tables(), place);
+  return store.make((add) => {
+    const writer = new Writer(view, add);
+    if (edit.kind === "person" && edit.create) return writer.createPerson(edit.fields);
+    if (edit.kind === "person") return writer.setFields(writer.known(edit.person), edit.fields);
+    if (edit.kind === "delete") return writer.deletePerson(writer.known(edit.person), store.held());
+    const action = edit.kind === "relation" && { add: "addLink", change: "changeLink", remove: "removeLink" }[edit.action];
+    if (!action) throw new Refused("bad_form", 400);
+    return writer[action](edit);
+  });
+}
+
+module.exports = { writeEdit };

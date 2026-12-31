@@ -1,4 +1,5 @@
-FROM node:22-alpine
+# Exact: node:sqlite may still change from one release to the next
+FROM node:22.24.0-alpine
 
 WORKDIR /app
 
@@ -6,6 +7,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
 COPY server.js ./
+COPY model ./model
 COPY public ./public
 
 ENV NODE_ENV=production

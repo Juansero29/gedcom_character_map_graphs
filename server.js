@@ -392,7 +392,7 @@ app.post("/api/live/sync", (req, res) => {
           chapterIndex !== Number(held.chapter ?? 0)),
     };
     saveState(dir, state);
-    return res.json({ ok: true, mode: "position", state });
+    return res.json({ ok: true, mode: "position", state, rows_waiting: hasNews() });
   }
 
   if (!body.ged || typeof body.ged !== "string") {
@@ -476,7 +476,7 @@ app.post("/api/live/sync", (req, res) => {
   };
   saveState(dir, state);
   dropOldPairs(dir, slug, files);
-  res.json({ ok: true, mode: "snapshot", state });
+  res.json({ ok: true, mode: "snapshot", state, rows_waiting: hasNews() });
 });
 
 app.post("/api/live/write-ged-chapter", (req, res) => {
@@ -747,6 +747,56 @@ app.get("/api/live/bundle", (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   res.json({ revision: Number(state.revision || 0), ged, sidecar });
 });
+
+/**
+ * The rows of the tablet's library, kept beside the files the page reads. No page uses them yet, and
+ * none may receive them as they are: they hold chapters the reader has not reached.
+ */
+let library = null;
+function openLibrary() {
+  if (!library) {
+    const { Store } = require("./model/store.js");
+    library = new Store(path.join(DATA_DIR, "library.sqlite"));
+  }
+  return library;
+}
+
+/** Whatever goes wrong here, the tablet and the page go on with the files. */
+function withLibrary(res, use) {
+  try {
+    res.json(use(openLibrary()));
+  } catch (error) {
+    const status = error.status || 500;
+    const code = error.status ? error.code : "library_unavailable";
+    console.warn(`Rows of the library refused: ${code}`);
+    res.status(status).json({ error: code, ...(status === 409 && { held: library.held() }) });
+  }
+}
+
+app.get("/api/live/rows", (req, res) => {
+  if (!requireToken(req, res)) return;
+  withLibrary(res, (store) => store.answer());
+});
+
+app.post("/api/live/rows", (req, res) => {
+  if (!requireToken(req, res)) return;
+  withLibrary(res, (store) => ({ ok: true, ...store.receive(req.body) }));
+});
+
+/** What the website wrote and the tablet does not hold yet. */
+app.post("/api/live/rows/news", (req, res) => {
+  if (!requireToken(req, res)) return;
+  withLibrary(res, (store) => store.news(req.body));
+});
+
+/** Tells the tablet, in the answers it gets anyway, that there is something to ask for. */
+function hasNews() {
+  try {
+    return openLibrary().isWaited;
+  } catch (_) {
+    return false; // the page and the package never depend on the library
+  }
+}
 
 function getGedFiles(dir, fileList = []) {
   const files = fs.readdirSync(dir);
