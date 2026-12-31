@@ -140,6 +140,11 @@ test("names: a new main name, others added, taken out, and wanted again", (t) =>
   set(ann, { name: "Annie", aliases: ["Ann", "The Weaver"] });
   assert.equal(at(16).nameOf(ann), "Annie");
   assert.throws(() => set(ann, { name: "  " }), refused("name_needed"));
+  // Hidden on the tablet, which still uses it in the book; then wanted here
+  add("decision", { kind: "name_hidden", subject: ann, other: "ann" });
+  assert.ok(!at(16).names(ann).includes("Ann"));
+  set(ann, { aliases: ["Ann", ...at(16).names(ann).slice(1)] });
+  assert.ok(at(16).names(ann).includes("Ann"));
 });
 
 test("a main name written by the tablet, or by a joined entity, gives way", (t) => {

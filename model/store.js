@@ -80,6 +80,38 @@ class Store {
   constructor(file) {
     this.db = Store.open(file);
     this.waiting = null; // the transfer whose last part has not come
+    this.noteFile = `${file}.last`;
+    this.noticeOldCopy();
+  }
+
+  /**
+   * The last number used is also written beside the library. When the library holds less, an older
+   * copy of it was put back: a new row would then take a number that the tablet knows for another.
+   */
+  noticeOldCopy() {
+    let note = null;
+    try {
+      note = JSON.parse(fs.readFileSync(this.noteFile, "utf8"));
+    } catch (_) {
+      // None yet, or unreadable: the tablet still tells when it asks for the news
+    }
+    if (note && (note.own !== this.own || note.number > this.lastOf(this.own))) this.takeNewName();
+    else this.writeNote();
+  }
+
+  writeNote() {
+    const own = this.own;
+    fs.writeFileSync(`${this.noteFile}.tmp`, JSON.stringify({ own, number: this.lastOf(own) }));
+    fs.renameSync(`${this.noteFile}.tmp`, this.noteFile);
+  }
+
+  /** The rows of the old name are then those of any other device, and the tablet sends what is missing. */
+  takeNewName() {
+    this.whole(() => {
+      this.db.prepare("UPDATE device SET mine = 0 WHERE id = ?").run(this.own);
+      this.db.prepare('UPDATE "own" SET id = ?, given = 0').run(newName());
+    });
+    this.writeNote();
   }
 
   static open(file) {
@@ -155,7 +187,7 @@ class Store {
    * @returns {T}
    */
   make(write) {
-    return this.whole(() => {
+    const made = this.whole(() => {
       const own = this.own;
       const madeAt = Math.floor(Date.now() / 1000);
       let number = this.lastOf(own);
@@ -173,6 +205,8 @@ class Store {
       this.db.prepare("INSERT OR REPLACE INTO device (id, received, version, mine) VALUES (?, ?, ?, 1)").run(own, number, VERSION);
       return result;
     });
+    this.writeNote();
+    return made;
   }
 
   /**
@@ -193,12 +227,8 @@ class Store {
     const there = asked.held.find(({ device }) => device === own);
     const last = this.lastOf(own);
     if (there && there.number > last) {
-      // An older copy of this file was put back: its numbers are used already. Under a new name the
-      // rows of the old one are those of any other device, and the tablet sends what is missing.
-      this.whole(() => {
-        this.db.prepare("UPDATE device SET mine = 0 WHERE id = ?").run(own);
-        this.db.prepare('UPDATE "own" SET id = ?, given = 0').run(newName());
-      });
+      // An older copy of this file was put back, with its note: its numbers are used already
+      this.takeNewName();
       return { format: FORMAT, schema: VERSION, own: this.own, upto: {}, count: {}, rows: {} };
     }
     // The same number for another row: neither side can tell which to keep

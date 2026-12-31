@@ -354,6 +354,47 @@ test("an older copy of the website's file put back gets its rows from the tablet
   sameRows(back, tablet);
 });
 
+test("an older copy put back, then an edit before the tablet comes: nothing is lost and nothing blocks", (t) => {
+  const store = open(t);
+  const tablet = new Tablet();
+  tablet.give(store);
+  store.make((add) => add("fact", role("one")));
+  store.close();
+  const copy = fs.readFileSync(store.file);
+  const recent = open(t, store.file);
+  const oldName = recent.own;
+  recent.make((add) => add("fact", role("two")));
+  tablet.take(recent);
+  recent.close();
+  fs.writeFileSync(store.file, copy);
+
+  const back = open(t, store.file);
+  assert.notEqual(back.own, oldName, "noticed when it is opened");
+  assert.equal(back.make((add) => add("fact", role("three"))), `${back.own}:1`);
+  tablet.take(back);
+  tablet.give(back);
+  sameRows(back, tablet);
+  assert.deepEqual(plain(back.tables(), "fact").map((row) => row.value).sort(), ["one", "three", "two"]);
+  const { own } = back;
+  back.close();
+  assert.equal(open(t, store.file).own, own, "and only once");
+});
+
+test("a library whose note is missing or damaged keeps its name", (t) => {
+  const store = open(t);
+  store.make((add) => add("entity", { scope_kind: "library", scope_id: "" }));
+  const own = store.own;
+  store.close();
+  ["", "{"].forEach((damaged) => {
+    fs.writeFileSync(`${store.file}.last`, damaged);
+    const again = open(t, store.file);
+    assert.equal(again.own, own);
+    again.close();
+  });
+  fs.unlinkSync(`${store.file}.last`);
+  assert.equal(open(t, store.file).own, own);
+});
+
 test("the same number for two different rows of the website is said, and nothing is touched", (t) => {
   const store = open(t);
   const tablet = new Tablet();

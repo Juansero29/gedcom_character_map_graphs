@@ -72,7 +72,7 @@ const ANSWERS = {
 
 test("the file of cases is one this test knows how to read", () => {
   assert.equal(file.format, "xray-model-cases");
-  assert.equal(file.version, 4);
+  assert.equal(file.version, 6);
   assert.deepEqual(file.rules, rules.data);
   assert.equal(file.questions, file.cases.reduce((sum, { questions }) => sum + questions.length, 0));
 });

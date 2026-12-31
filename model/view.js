@@ -208,6 +208,12 @@ class View {
     return main || rows[0] || null;
   }
 
+  /** Decisions to leave a name out of what is shown, although the book still uses it for this person. */
+  hiddenNames(id) {
+    const entity = this.one(id);
+    return this.rows("decision").filter((row) => row.kind === "name_hidden" && this.one(row.subject) === entity);
+  }
+
   /** The main name first, then the others in the order they are met. Empty: not known here. */
   names(id) {
     const entity = this.one(id);
@@ -220,8 +226,9 @@ class View {
       const main = this.mainRow(entity);
       if (!main) return [];
       const seen = new Set(rows.filter((row) => row.kind === "refused").map((row) => fold(row.text)));
+      this.hiddenNames(entity).forEach((row) => seen.add(fold(row.other)));
       seen.add(fold(main.text));
-      const names = [main.text];
+      const names = [main.text]; // the main one is never hidden
       rows.forEach((row) => {
         const key = fold(row.text);
         if (seen.has(key)) return;

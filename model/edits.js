@@ -103,9 +103,10 @@ class Writer {
     return this.view.rowsOf("name", id);
   }
 
-  /** A refusal always wins, so a name that is wanted again needs its refusal taken back. */
+  /** A name refused or hidden stays so, unless that is taken back when it is wanted again. */
   allow(id, name) {
     this.withdraw(this.nameRows(id).filter((row) => row.kind === "refused" && fold(row.text) === fold(name)));
+    this.withdraw(this.view.hiddenNames(id).filter((row) => fold(row.other) === fold(name)));
   }
 
   /** The old main name stays as another name. */

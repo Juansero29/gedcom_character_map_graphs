@@ -5283,16 +5283,53 @@ function layoutChapterCast(nodes, width, height, links) {
   orderChapterCast(list, chapterVisibleEdges(list, links), cols, rows, left, right, top, bottom);
 }
 
-/** After a redraw: the current event while following the reading, otherwise the whole chapter. */
+/**
+ * Puts what the page is about in the room that is left: the selected person, else the people of the
+ * event. To be called whenever that room changes, as when the timeline opens or closes.
+ * @returns {boolean} false when there is neither
+ */
+function frameStage() {
+  if (!graphSvg || getLayoutMode() === "map") return false;
+  if (lastFocusedNode && !lastFocusedLink) {
+    if (!(allNodes || []).some((n) => n.id === lastFocusedNode.id)) return false;
+    applyFocusNeighborSpread(lastFocusedNode.id);
+    return true;
+  }
+  if (isSelectionPinned() || !activeNarrativeCast?.size) return false;
+  frameNarrativeCast();
+  return true;
+}
+
+/** The timeline is as high as the text of its event: the view follows, once the height has settled. */
+function watchNarrativeHeight() {
+  const body = document.getElementById("narrativeBody");
+  if (!body || typeof ResizeObserver !== "function") return;
+  let height = 0;
+  let timer = null;
+  new ResizeObserver(() => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      const now = body.getBoundingClientRect().height;
+      const isMoved = Math.abs(now - height) > 12;
+      const isSliding = Boolean(document.querySelector("#narrativePanel input[type=range]:active"));
+      if (isSliding) return; // letting go of the slider frames the event
+      height = now;
+      if (isMoved && isNarrativeFriseOpen()) frameStage();
+    }, 150);
+  }).observe(body);
+}
+
+/** After a redraw: the current event when it is shown, otherwise the whole chapter. */
 function showChapterInView(nodes, width, height) {
-  if (currentNarrative?.followKey && !isSelectionPinned() && isNarrativeCastShown()) {
+  if (!isSelectionPinned() && isNarrativeCastShown()) {
     syncNarrativeCastFromTime({ force: true });
     if ((nodes || []).some((n) => activeNarrativeCast?.has(n.id))) {
       frameNarrativeCast();
       return;
     }
   }
-  fitGraphNodesInView(nodes, width, height);
+  // With a whole volume or series, the view stays where the reader left it
+  if (isChapterScope()) fitGraphNodesInView(nodes, width, height);
 }
 
 function fitGraphNodesInView(nodes, width, height) {
@@ -6398,7 +6435,7 @@ function createGraph(data) {
           duration: 0,
           raise: true,
         });
-      } else if (chapterView) {
+      } else {
         showChapterInView(data.nodes, width, height);
       }
     } catch (_) {
@@ -6413,7 +6450,7 @@ function createGraph(data) {
       // Whoever asked for the new graph usually arranges it at once
       if (focusToFrame && focusToFrame === lastFocusedNode?.id) applyFocusNeighborSpread(focusToFrame, { animate: false });
     });
-  } else if (chapterView) {
+  } else {
     requestAnimationFrame(() => showChapterInView(data.nodes, width, height));
   }
 
@@ -9612,7 +9649,8 @@ function normalizeSidecarPayload(sidecar) {
     book.chapters = sidecarList(book.chapters);
   });
   sidecar.books = sidecarList(sidecar.books);
-  sidecar.places = sidecarList(sidecar.places);
+  // The tablet may write an empty list as {}
+  sidecar.places = sidecarList(sidecar.places).map((place) => ({ ...place, aliases: sidecarList(place.aliases) }));
   Object.values(sidecar.people || {}).forEach((person) => {
     if (!person || typeof person !== "object") return;
     person.quotes = sidecarList(person.quotes);
@@ -11535,10 +11573,12 @@ document.addEventListener("DOMContentLoaded", function () {
       syncNarrativeCastFromTime({
         force: !(lastFocusedNode || lastFocusedLink),
       });
-      if (graphSvg) requestAnimationFrame(frameNarrativeCast);
     }
+    // The timeline takes a part of the view, or gives it back
+    if (graphSvg) requestAnimationFrame(frameStage);
   }
 
+  watchNarrativeHeight();
   const narrativeStored = localStorage.getItem("cm_narrative_collapsed");
   setNarrativeCollapsed(
     narrativeStored === "1" ||
