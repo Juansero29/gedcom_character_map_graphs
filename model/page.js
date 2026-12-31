@@ -42,14 +42,14 @@ class PageIds {
   of(entity) {
     const top = this.view.one(entity);
     if (this.number.has(top)) return this.number.get(top);
-    return top.startsWith("site-") ? `@${top.replace(":", "_")}@` : null;
+    return top.startsWith("site-") ? `@I-${top.replace(":", "_")}@` : null; // the page knows a person by the "I"
   }
 
   /** @returns {string|null} the entity behind an id of the page */
   entityOf(id) {
     const wanted = `@${String(id).replace(/@/g, "")}@`;
     if (this.entity.has(wanted)) return this.entity.get(wanted);
-    const [, device, number] = wanted.match(/^@(site-[0-9a-f]+)_(\d+)@$/) || [];
+    const [, device, number] = wanted.match(/^@I-(site-[0-9a-f]+)_(\d+)@$/) || [];
     return device ? this.view.one(`${device}:${number}`) : null;
   }
 }
@@ -73,13 +73,28 @@ const oneLine = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
 const quoted = (text) => (oneLine(text) ? `"${oneLine(text).replace(/"/g, "'")}"` : "");
 const evidence = (level, row) => [...tag(level, "NOTE", oneLine(row?.note)), ...tag(level, "QUOT", quoted(row?.passage))];
 
+/** Zero when the text has no year. */
+const yearOf = (date) => Number((String(date ?? "").match(/\d{3,4}/) || [0])[0]);
+
+/** The year the story has come to. Infinity when no event is dated: then nothing can be told apart. */
+function storyYear(view) {
+  return view.once("story year", () => {
+    const { story, chapter } = view.place;
+    const told = view.events(story).filter((event) => event.known_chapter <= chapter);
+    const years = told.map((event) => yearOf(event.start || event.date)).filter(Boolean);
+    return years.length ? years.at(-1) : Infinity;
+  });
+}
+
 function personRecord(view, entity, id) {
   const value = (field) => view.valueOf(entity, field) || "";
   const [name, ...others] = view.names(entity);
   const dated = (tagName, date, place, isKnown = date || place) => (isKnown ? [`1 ${tagName}`, ...tag(2, "DATE", date), ...tag(2, "PLAC", place)] : []);
   const gender = fold(value("gender"));
   const sex = value("sex") || (/^(m|masculin|male|masculino)$/.test(gender) ? "M" : /^(f|f[ée]minin|female|femenino)$/.test(gender) ? "F" : "");
-  const isDead = DEAD.has(value("status")) || value("death_date") || value("death_place");
+  // History knows the date of a death long before the story tells it: nothing shows until then
+  const died = value("death_date");
+  const isDead = DEAD.has(value("status")) || ((died || value("death_place")) && !(yearOf(died) > storyYear(view)));
   const notes = [
     value("description"),
     ...TRAITS.filter(([field]) => value(field)).map(([field, label]) => `${label} : ${oneLine(value(field))}`),
@@ -91,7 +106,7 @@ function personRecord(view, entity, id) {
     ...others.flatMap((other) => tag(2, "NICK", oneLine(other))),
     ...tag(1, "SEX", sex),
     ...dated("BIRT", value("birth_date"), value("birth_place")),
-    ...dated("DEAT", value("death_date"), value("death_place"), isDead),
+    ...(isDead ? dated("DEAT", value("death_date"), value("death_place"), true) : []),
     ...tag(1, "OCCU", oneLine(value("occupation") || value("role"))),
     ...view.facts(entity, "first_mention").flatMap((row) => [...tag(1, "QUOT", quoted(row.value)), "2 TYPE First mention"]),
     ...tag(1, "NOTE", notes.filter(Boolean).join("\n")),
@@ -163,6 +178,19 @@ function familyRecords(view, families, ids) {
   });
 }
 
+/** What each person's record says of their families: other programs need it on both sides. */
+function familyPointers(lines) {
+  const pointers = new Map();
+  let family = "";
+  lines.forEach((line) => {
+    const [, id] = line.match(/^0 (@F\d+@) FAM$/) || [];
+    if (id) family = id;
+    const [, role, person] = line.match(/^1 (HUSB|WIFE|CHIL) (@.+@)$/) || [];
+    if (role) pointers.set(person, [...(pointers.get(person) || []), `1 ${role === "CHIL" ? "FAMC" : "FAMS"} ${family}`]);
+  });
+  return pointers;
+}
+
 /** Links the reader took out, which the families would still imply: a brother is one by his parents. */
 function removedLinks(view, ids) {
   return view.rows("decision").filter(({ kind }) => /^link_refused(:(sibling|parent))?$/.test(kind)).flatMap((row) => {
@@ -187,26 +215,33 @@ function pairLabels(view, ids) {
   }).filter(Boolean);
 }
 
-/** Events of one chapter as one timeline: every event reached, in the order they are told. */
-function narrativeOf(view, ids, events, isReading) {
+/**
+ * Events of one chapter as one timeline: every event reached, in the order they are told.
+ * @param {object[]} unlocked moments and journeys reached before the event they belong to
+ */
+function narrativeOf(view, ids, events, unlocked, isReading) {
   const people = (event) => view.tookPart(event.id, "who").map((id) => ids.of(id)).filter(Boolean);
   const where = (event, role = "where") => view.saidIn(event.id, role)[0] || "";
   const moments = [];
   const travels = [];
-  events.forEach((event) => {
-    const parts = view.partsOf(event.id);
+  const addParts = (parts) => {
     const told = parts.filter((part) => part.note !== "journey");
     told.forEach((part) =>
       moments.push({ label: part.title || "", summary: part.summary || "", at: part.date, place: where(part) || undefined, characters: people(part) })
     );
+    parts.filter((part) => part.note === "journey").forEach((part) =>
+      travels.push({ label: part.title || "", summary: part.summary || "", from: where(part, "from"), to: where(part, "to"), characters: people(part) })
+    );
+    return told;
+  };
+  events.forEach((event) => {
+    const told = addParts(view.partsOf(event.id));
     // Told in one go: its title is that of the chapter, so its text says what it is
     if (!told.length) {
       moments.push({ label: event.summary || event.title || "", summary: "", at: event.start || event.date, place: where(event) || undefined, characters: people(event) });
     }
-    parts.filter((part) => part.note === "journey").forEach((part) =>
-      travels.push({ label: part.title || "", summary: part.summary || "", from: where(part, "from"), to: where(part, "to"), characters: people(part) })
-    );
   });
+  addParts(unlocked);
   // One without a date happens when the one before it does, or it would move among the others
   let known = moments.find(({ at }) => at)?.at;
   moments.forEach((moment) => {
@@ -215,16 +250,30 @@ function narrativeOf(view, ids, events, isReading) {
   });
   const first = (column) => events.map((event) => event[column]).find(Boolean) || "";
   return {
-    start: first("start") || first("date"),
-    end: events.map((event) => event.until || event.date).filter(Boolean).at(-1) || "",
+    start: first("start") || first("date") || moments[0]?.at || "",
+    end: events.map((event) => event.until || event.date).filter(Boolean).at(-1) || moments.at(-1)?.at || "",
     spanLabel: first("span") || first("date_said"),
-    location: events.map((event) => where(event)).find(Boolean) || "",
+    location: events.map((event) => where(event)).find(Boolean) || moments.at(-1)?.place || "",
     note: events.length === 1 ? first("note") : "",
     sourceQuote: first("passage"),
     moments,
     travels,
     ...(isReading && { reached_only: true }),
   };
+}
+
+/** The people and places that the text of a chapter names, as the tablet found them; null when it did not look. */
+function namedIn(view, ids, chapter) {
+  const row = view.table("housekeeping").find(({ owner, key }) => key === "named" && owner === chapter.id);
+  if (!row) return null;
+  const { people = [], places = [] } = JSON.parse(row.value);
+  const known = (list) => [...new Set(list.map((id) => view.one(id)))].filter((id) => view.isKnown(id));
+  return { named: known(people).map((id) => ids.of(id)).filter(Boolean), named_places: known(places).map((id) => view.nameOf(id)) };
+}
+
+/** Whether the rows say where in the chapter its moments are, or only that they are over at its end. */
+function hasPlacesInside(view, story, chapter) {
+  return view.table("event").some((row) => row.part_of && row.known_story === story && row.known_chapter === chapter && row.known_at < 1);
 }
 
 /** The volumes of the series up to the one that is open, with the chapters begun. */
@@ -249,8 +298,15 @@ function booksOf(view, ids, fromTablet) {
           return {
             chapter_index: chapter.number,
             title: chapter.title || "",
-            narrative: narrativeOf(view, ids, events.filter((event) => event.known_chapter === chapter.number), isReading),
-            ...fromTablet(index, chapter.number, isReading),
+            narrative: narrativeOf(
+              view,
+              ids,
+              events.filter((event) => event.known_chapter === chapter.number),
+              isReading ? view.partsReached(story.id, chapter.number) : [],
+              isReading
+            ),
+            ...fromTablet(index, chapter.number, isReading && !hasPlacesInside(view, story.id, chapter.number)),
+            ...namedIn(view, ids, chapter),
           };
         });
       return { index, title: book.title, chapters };
@@ -284,8 +340,9 @@ function placesOf(view) {
 
 /**
  * @param {import("./view").View} view
- * @param {{fromTablet?: (book: number, chapter: number, isReading: boolean) => object}} options what
- *   the rows do not say of a chapter yet: whom and what its text names, the events of the page being read
+ * @param {{fromTablet?: (book: number, chapter: number, isLocked: boolean) => object}} options what an
+ *   older tablet said in its files only: whom and what the text of a chapter names, and, when the rows
+ *   keep them all for the end (`isLocked`), the events reached of the chapter being read
  * @returns {{ged: string, sidecar: object}}
  */
 function pageOf(view, { fromTablet = () => ({}) } = {}) {
@@ -297,11 +354,17 @@ function pageOf(view, { fromTablet = () => ({}) } = {}) {
     .sort((a, b) => compareText(a[1], b[1]));
   const { families, ties } = treeAt(view);
   const lines = tieLines(ties, ids);
+  const households = familyRecords(view, families, ids);
+  const pointers = familyPointers(households);
   const ged = [
     "0 HEAD",
+    "1 SOUR XRAY_COMPANION",
+    "1 GEDC",
+    "2 VERS 5.5.1",
+    "2 FORM LINEAGE-LINKED",
     "1 CHAR UTF-8",
-    ...people.flatMap(([entity, id]) => [...personRecord(view, entity, id), ...(lines.get(id) || [])]),
-    ...familyRecords(view, families, ids),
+    ...people.flatMap(([entity, id]) => [...personRecord(view, entity, id), ...(lines.get(id) || []), ...(pointers.get(id) || [])]),
+    ...households,
     "0 TRLR",
     "",
   ].join("\n");

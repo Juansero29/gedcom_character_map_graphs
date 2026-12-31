@@ -1,5 +1,5 @@
 {
- "answers_written_by_hand": 131,
+ "answers_written_by_hand": 133,
  "cases": [
   {
    "entities": {
@@ -7193,6 +7193,197 @@
    "why": "What the rows of an edit look like, and what they show at each chapter: see docs/sync-both-ways.md, section 4."
   },
   {
+   "entities": {"Clara": "tablet:4", "Hugo": "tablet:1", "Tom": "tablet:7"},
+   "name": "emptied on one side",
+   "questions": [
+    {"answer": [{"emptied": "tablet:13", "entity": "Hugo", "field": "occupation", "rows": ["site:1"]}], "ask": "conflicts", "at": {"at": 0, "chapter": 9, "story": "y"}, "ordered": false},
+    {"answer": "dyer", "ask": "fact", "at": {"at": 0, "chapter": 9, "story": "y"}, "by_hand": true, "entity": "tablet:1", "field": "occupation", "row": "site:1"},
+    {"answer_is_nothing": true, "ask": "fact", "at": {"at": 0, "chapter": 5, "story": "y"}, "by_hand": true, "entity": "tablet:7", "field": "occupation"}
+   ],
+   "rows": {
+    "book": [{"id": "book-y", "title": "y"}],
+    "decision": [
+     {"id": "tablet:13", "kind": "withdrawn", "known_at": 0, "known_chapter": 2, "known_story": "y", "made_at": 1798700018, "made_on": "tablet", "number": 13, "other": "reader", "subject": "tablet:10"},
+     {"id": "tablet:14", "kind": "withdrawn", "known_at": 0, "known_chapter": 2, "known_story": "y", "made_at": 1798700019, "made_on": "tablet", "number": 14, "subject": "tablet:11"},
+     {"id": "tablet:15", "kind": "withdrawn", "known_at": 0, "known_chapter": 2, "known_story": "y", "made_at": 1798700020, "made_on": "tablet", "number": 15, "other": "reader", "subject": "tablet:12"}
+    ],
+    "entity": [
+     {"id": "tablet:1", "made_at": 1798700001, "made_on": "tablet", "number": 1, "scope_id": "y", "scope_kind": "story"},
+     {"id": "tablet:4", "made_at": 1798700004, "made_on": "tablet", "number": 4, "scope_id": "y", "scope_kind": "story"},
+     {"id": "tablet:7", "made_at": 1798700007, "made_on": "tablet", "number": 7, "scope_id": "y", "scope_kind": "story"}
+    ],
+    "fact": [
+     {
+      "entity_id": "tablet:1",
+      "field": "kind",
+      "id": "tablet:3",
+      "known_at": 0,
+      "known_chapter": 1,
+      "known_story": "y",
+      "made_at": 1798700003,
+      "made_on": "tablet",
+      "number": 3,
+      "source": "ai",
+      "value": "person"
+     },
+     {
+      "entity_id": "tablet:4",
+      "field": "kind",
+      "id": "tablet:6",
+      "known_at": 0,
+      "known_chapter": 1,
+      "known_story": "y",
+      "made_at": 1798700006,
+      "made_on": "tablet",
+      "number": 6,
+      "source": "ai",
+      "value": "person"
+     },
+     {
+      "entity_id": "tablet:7",
+      "field": "kind",
+      "id": "tablet:9",
+      "known_at": 0,
+      "known_chapter": 1,
+      "known_story": "y",
+      "made_at": 1798700009,
+      "made_on": "tablet",
+      "number": 9,
+      "source": "ai",
+      "value": "person"
+     },
+     {
+      "entity_id": "tablet:1",
+      "field": "occupation",
+      "id": "tablet:10",
+      "known_at": 0,
+      "known_chapter": 2,
+      "known_story": "y",
+      "made_at": 1798700010,
+      "made_on": "tablet",
+      "number": 10,
+      "source": "ai",
+      "value": "weaver"
+     },
+     {
+      "entity_id": "tablet:4",
+      "field": "occupation",
+      "id": "tablet:11",
+      "known_at": 0,
+      "known_chapter": 2,
+      "known_story": "y",
+      "made_at": 1798700011,
+      "made_on": "tablet",
+      "number": 11,
+      "source": "ai",
+      "value": "nurse"
+     },
+     {
+      "entity_id": "tablet:7",
+      "field": "occupation",
+      "id": "tablet:12",
+      "known_at": 0,
+      "known_chapter": 2,
+      "known_story": "y",
+      "made_at": 1798700012,
+      "made_on": "tablet",
+      "number": 12,
+      "source": "ai",
+      "value": "smith"
+     },
+     {
+      "entity_id": "tablet:1",
+      "field": "occupation",
+      "id": "site:1",
+      "known_at": 0,
+      "known_chapter": 2,
+      "known_story": "y",
+      "made_at": 1798700013,
+      "made_on": "site",
+      "number": 1,
+      "source": "reader",
+      "value": "dyer"
+     },
+     {
+      "entity_id": "tablet:4",
+      "field": "occupation",
+      "id": "site:3",
+      "known_at": 0,
+      "known_chapter": 2,
+      "known_story": "y",
+      "made_at": 1798700015,
+      "made_on": "site",
+      "number": 3,
+      "source": "reader",
+      "value": "surgeon"
+     },
+     {
+      "entity_id": "tablet:7",
+      "field": "occupation",
+      "id": "site:5",
+      "known_at": 0,
+      "known_chapter": 9,
+      "known_story": "y",
+      "made_at": 1798700017,
+      "made_on": "site",
+      "number": 5,
+      "source": "reader",
+      "value": "baker"
+     }
+    ],
+    "name": [
+     {
+      "entity_id": "tablet:1",
+      "id": "tablet:2",
+      "key": "hugo",
+      "kind": "main",
+      "known_at": 0,
+      "known_chapter": 1,
+      "known_story": "y",
+      "made_at": 1798700002,
+      "made_on": "tablet",
+      "number": 2,
+      "source": "ai",
+      "text": "Hugo"
+     },
+     {
+      "entity_id": "tablet:4",
+      "id": "tablet:5",
+      "key": "clara",
+      "kind": "main",
+      "known_at": 0,
+      "known_chapter": 1,
+      "known_story": "y",
+      "made_at": 1798700005,
+      "made_on": "tablet",
+      "number": 5,
+      "source": "ai",
+      "text": "Clara"
+     },
+     {
+      "entity_id": "tablet:7",
+      "id": "tablet:8",
+      "key": "tom",
+      "kind": "main",
+      "known_at": 0,
+      "known_chapter": 1,
+      "known_story": "y",
+      "made_at": 1798700008,
+      "made_on": "tablet",
+      "number": 8,
+      "source": "ai",
+      "text": "Tom"
+     }
+    ],
+    "replaces": [
+     {"id": "site:2", "made_at": 1798700014, "made_on": "site", "new_id": "site:1", "number": 2, "old_id": "tablet:10"},
+     {"id": "site:4", "made_at": 1798700016, "made_on": "site", "new_id": "site:3", "number": 4, "old_id": "tablet:11"}
+    ],
+    "story": [{"book_id": "book-y", "id": "y", "number": 1}]
+   },
+   "why": "A value taken away by the reader, changed on another device that did not know. Said by \"reader\" in the column other of the decision."
+  },
+  {
    "entities": {"Duke": "tablet:4", "Hugo": "tablet:1"},
    "name": "a conflict settled",
    "questions": [
@@ -10635,7 +10826,7 @@
  ],
  "format": "xray-model-cases",
  "model_version": 2,
- "questions": 313,
+ "questions": 316,
  "rules": {
   "fixed_fields": ["kind", "sex", "gender", "birth_date", "birth_place", "death_date", "death_place", "latitude", "longitude"],
   "kinds": ["person", "place", "group", "term"],
@@ -10651,5 +10842,5 @@
   "sources": ["ai", "import", "verified", "reader"],
   "version": 1
  },
- "version": 6
+ "version": 7
 }

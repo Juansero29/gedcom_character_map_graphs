@@ -319,6 +319,17 @@ class View {
     return [...new Set(ids)].filter((id) => this.isKnown(id));
   }
 
+  /**
+   * The moments and journeys of a chapter that the page has come to, though the event they belong to
+   * tells the whole chapter and is only known at its end. None names somebody not known yet.
+   */
+  partsReached(story, chapter) {
+    const isTold = new Set(this.rows("event").filter((row) => !row.part_of).map((row) => row.id));
+    return this.rows("event")
+      .filter((row) => row.part_of && !isTold.has(row.part_of) && row.known_story === story && row.known_chapter === chapter)
+      .filter((row) => this.roleRows(row.id, "who").every((who) => !who.entity_id || this.isKnown(who.entity_id)));
+  }
+
   /** The events of a person's life, which are not those of the timeline, each with its place. */
   lifeEvents(id) {
     const entity = this.one(id);
@@ -330,7 +341,7 @@ class View {
   /**
    * What the reader has said in two ways on two devices, neither knowing of the other. Found without
    * any clock: the two rows stand, and both corrected the same one, or none.
-   * @returns {{entity: string, field?: string, link?: string, deleted?: string, rows: string[]}[]}
+   * @returns {{entity: string, field?: string, link?: string, emptied?: string, deleted?: string, rows: string[]}[]}
    */
   conflicts() {
     const replaced = this.once("replaces what", () => groupBy(this.table("replaces"), (row) => row.new_id));
@@ -378,6 +389,20 @@ class View {
       const isOther = (a, b) => LINK_SAYS.some((column) => (a[column] || null) !== (b[column] || null));
       // Two people may well have two ties: only two changes of the same one are a conflict
       search(rows, { entity, other, link }, isOther, link === "tie" || link === "word");
+    });
+
+    // Emptied here, changed there. "reader" says that a person asked for it, not the program
+    const facts = new Map(this.table("fact").map((row) => [row.id, row]));
+    this.rows("decision").filter(({ kind, other }) => kind === "withdrawn" && other === "reader").forEach((decision) => {
+      const gone = facts.get(decision.subject);
+      if (!gone) return;
+      const entity = this.ownerOf(gone);
+      const firstOf = (row) => { const roots = rootsOf(row.id); return roots.size ? roots : new Set([row.id]); };
+      const chain = firstOf(gone);
+      const rows = byReader("fact").filter(
+        (row) => row.made_on !== decision.made_on && row.field === gone.field && this.ownerOf(row) === entity && [...firstOf(row)].some((id) => chain.has(id))
+      );
+      if (rows.length && this.isKnown(entity)) found.push({ entity, field: gone.field, emptied: decision.id, rows: rows.map(({ id }) => id).sort(compareText) });
     });
 
     this.rows("decision").filter(({ kind }) => kind === "deleted").forEach((decision) => {

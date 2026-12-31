@@ -35,7 +35,7 @@ class Writer {
 
   /** Taken back at any place, with nothing instead. */
   withdraw(rows) {
-    rows.forEach(({ id }) => this.add("decision", { kind: "withdrawn", subject: id, ...this.here }));
+    rows.forEach(({ id }) => this.add("decision", { kind: "withdrawn", subject: id, other: "reader", ...this.here }));
   }
 
   // —— Fields ——

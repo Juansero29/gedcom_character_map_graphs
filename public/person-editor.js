@@ -102,6 +102,7 @@
     if (ed) return;
     const current = window.graphDocument?.current();
     if (!current?.ged) return toast(te("noDocument"), true);
+    if (window.isEarlierVersion) return toast(t("earlierVersion"), true);
     if (isEditLocked()) return toast(t("editLockedOtherTab"), true);
     if (!acquireEditLock()) return toast(t("editLockFailed"), true);
 
@@ -858,6 +859,8 @@
     if (isNew || Object.keys(fields).length) {
       const edit = { kind: "person", person: id, create: isNew, fields };
       if (!isNew && !(await checkForClash(edit))) return;
+      const earlier = isNew ? [] : toldEarlier(id, fields);
+      if (earlier.length) edit.fromHere = (await askHowFar(earlier)) !== "all";
       edits.push(edit);
     }
     steps.forEach((step) => step.ops.forEach((op) => edits.push({ kind: "relation", ...op })));
@@ -865,6 +868,39 @@
       const saved = graphPerson(id) || directoryOf(window.graphDocument.current()).get(id);
       if (saved) showModalContent(saved);
       else hideCharacterSheet();
+    });
+  }
+
+  /** The changed details that can change with the story, and whose old value an earlier chapter told. */
+  function toldEarlier(id, fields) {
+    const { sidecar } = window.graphDocument.current();
+    const told = sidecar?.people?.[id.replace(/@/g, "")]?.told;
+    if (!told) return []; // the files do not say where a value comes from
+    const changed = { occupation: fields.occupation, role: fields.traits?.role, description: fields.traits?.description };
+    return Object.keys(changed).filter((field) => {
+      const from = told[field];
+      if (!changed[field] || !from) return false; // emptied, or new: nothing to ask
+      return from.book_index !== sidecar.book_index || from.chapter_index !== sidecar.chapter_index;
+    });
+  }
+
+  /** Was the old value a mistake, or true until now? Closed without an answer: only from here on. */
+  function askHowFar(fields) {
+    const dialog = document.createElement("dialog");
+    dialog.className = "hold-dialog";
+    const names = fields.map((field) => window.clashFieldName(field === "occupation" ? field : `traits.${field}`)).join(", ");
+    dialog.innerHTML = `<h2>${esc(te("holdTitle"))}</h2><p>${esc(te("holdText", { fields: names }))}</p>
+      <form method="dialog" class="hold-choice">
+        <button class="btn btn-primary" value="all">${esc(te("holdAll"))}</button>
+        <button class="btn btn-ghost" value="here">${esc(te("holdHere"))}</button>
+      </form>`;
+    document.body.append(dialog);
+    return new Promise((resolve) => {
+      dialog.addEventListener("close", () => {
+        dialog.remove();
+        resolve(dialog.returnValue || "here");
+      });
+      dialog.showModal();
     });
   }
 

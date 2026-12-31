@@ -9919,8 +9919,8 @@ function normalizeSidecarNarrative(narrative, nodes, chapterIndex) {
       narrative.spanLabel ||
       narrative.date_label ||
       narrative.date ||
-      narrative.chapter_title ||
-      narrative.title ||
+      // The span of a chapter still being read is not known
+      (narrative.reached_only ? "" : narrative.chapter_title || narrative.title) ||
       "",
     location: narrative.location || narrative.place || "",
     note: narrative.note || "",
@@ -12187,10 +12187,34 @@ document.addEventListener("DOMContentLoaded", function () {
   }
 
 
+  /** An earlier version, opened from the sync window in a page of its own: only to look at. */
+  async function showEarlierVersion(token, slug, id) {
+    const query = new URLSearchParams({ token, series_slug: slug, id });
+    const res = await fetch(`/api/live/history/version?${query}`, { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const { ged, sidecar, state } = await res.json();
+    window.isEarlierVersion = true;
+    applyImportedGedcom(ged, {
+      sidecar,
+      bookTitle: state.series_name,
+      chapterLabel: window.t("chapterN", { n: shownChapter(state.chapter_index) }),
+      chapterIndex: state.chapter_index,
+      bookIndex: state.book_index,
+    });
+    const note = document.createElement("div");
+    note.className = "earlier-version";
+    note.setAttribute("role", "status");
+    note.dataset.i18n = "earlierVersion";
+    note.textContent = window.t("earlierVersion");
+    document.body.append(note);
+    setLiveLoadOverlay(null);
+  }
+
   async function pullLiveCompanion(options = {}) {
     const force = Boolean(options.force);
     const params = new URLSearchParams(window.location.search);
     const token = companionToken();
+    if (window.isEarlierVersion) return false;
     if (!token || params.get("live") !== "1") {
       if (force) window.location.reload();
       return false;
@@ -12437,6 +12461,14 @@ document.addEventListener("DOMContentLoaded", function () {
     if (!token || params.get("live") !== "1") return;
     setLiveCompanionBanner({ series_name: window.t("liveWaiting") });
     showLiveLoad("liveLoadState", 0, { indeterminate: true });
+    if (params.get("version")) {
+      try {
+        await showEarlierVersion(token, params.get("series"), params.get("version"));
+      } catch (error) {
+        showLiveLoad("liveLoadState", 0, { error: error.message });
+      }
+      return;
+    }
     const tick = async () => {
       try {
         await pullLiveCompanion();

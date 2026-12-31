@@ -4828,6 +4828,54 @@ body.is-editing-person #graphContainer {
   margin: 8px 0;
 }
 
+.earlier-version {
+  position: fixed;
+  z-index: 30;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 280px);
+  padding: 8px 16px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 0.86rem;
+  text-align: center;
+}
+
+.sync-export {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.hold-dialog {
+  max-width: min(420px, calc(100vw - 32px));
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: var(--panel);
+  color: var(--ink);
+}
+
+.hold-dialog::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+
+.hold-dialog h2 {
+  margin: 0 0 8px;
+  font-size: 1.1rem;
+}
+
+.hold-choice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 16px;
+}
+
 .sync-clash-choice {
   display: flex;
   flex-wrap: wrap;

@@ -106,6 +106,20 @@
       <button type="button" class="btn btn-primary" data-sync-resume ${run.busy ? "disabled" : ""}>${escapeHtml(t("resume"))}</button></div>`;
   }
 
+  function versionLink(id) {
+    const query = new URLSearchParams({ source: "koreader", live: "1", series: run.slug, version: id });
+    return `./?${query}`; // the token is kept by the browser
+  }
+
+  /** The family tree at the end of a chapter reached, for other programs. */
+  function exportHtml() {
+    const state = window.__liveState;
+    if (!state?.from_rows) return "";
+    const query = new URLSearchParams({ token: companionToken(), series_slug: state.series_slug });
+    return `<p class="sync-export"><a class="btn btn-ghost" href="/api/live/export.ged?${escapeHtml(String(query))}" download>${escapeHtml(t("exportTree"))}</a>
+      <small>${escapeHtml(t("exportHint"))}</small></p>`;
+  }
+
   function historyHtml() {
     if (!run.versions?.length) return "";
     const rows = run.versions.map((version) => {
@@ -114,7 +128,10 @@
         <small>${escapeHtml(t("versionLine", { book: version.book_index, chapter: version.chapter_index, n: version.people }))}</small></div>
         ${current
           ? `<em>${escapeHtml(t("versionShown"))}</em>`
-          : `<button type="button" class="btn btn-ghost" data-sync-restore="${escapeHtml(version.id)}" ${run.busy ? "disabled" : ""}>${escapeHtml(t("restore"))}</button>`}</li>`;
+          : window.__liveState?.from_rows
+            // Not put back: the tablet would send its later rows again. A mistake is corrected instead
+            ? `<a class="btn btn-ghost" target="_blank" rel="noopener" href="${escapeHtml(versionLink(version.id))}">${escapeHtml(t("look"))}</a>`
+            : `<button type="button" class="btn btn-ghost" data-sync-restore="${escapeHtml(version.id)}" ${run.busy ? "disabled" : ""}>${escapeHtml(t("restore"))}</button>`}</li>`;
     }).join("");
     return `<details class="sync-history" ${run.historyOpen ? "open" : ""}>
       <summary>${escapeHtml(t("historyTitle", { n: run.versions.length }))}</summary><ul>${rows}</ul></details>`;
@@ -144,6 +161,7 @@
         run.rejected.filter((edit) => !isClash(edit)),
         `<button type="button" class="btn btn-ghost" data-sync-dismiss>${escapeHtml(t("dismiss"))}</button>`
       )}
+      ${exportHtml()}
       ${historyHtml()}
       <button type="button" class="btn ${isRestored() ? "btn-ghost" : "btn-primary"}" data-sync-close>${escapeHtml(
         t(run.result || run.finished ? "close" : "hide")
