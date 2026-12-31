@@ -176,6 +176,15 @@ window.I18N = {
       settingsTheme: "Appearance",
       themeLight: "Light",
       themeDark: "Dark",
+      unsavedChanges: "Unsaved changes",
+      resizeWindow: "Resize",
+      resizeColumns: "Resize columns",
+      birthAfterExample: "e.g. 1250",
+      birthBeforeExample: "e.g. 1320",
+      notSpecified: "Not specified",
+      errZip: "This .zip uses a compression that cannot be read here.",
+      errNotGed: "The server sent a web page instead of a .ged file.",
+      errRead: "The file could not be read.",
       settingsDisplay: "Display",
       fullscreenEnter: "Full screen",
       fullscreenExit: "Exit full screen",
@@ -727,6 +736,15 @@ window.I18N = {
       settingsTheme: "Apparence",
       themeLight: "Clair",
       themeDark: "Sombre",
+      unsavedChanges: "Modifications non enregistrées",
+      resizeWindow: "Redimensionner",
+      resizeColumns: "Redimensionner les colonnes",
+      birthAfterExample: "ex. 1250",
+      birthBeforeExample: "ex. 1320",
+      notSpecified: "Non précisé",
+      errZip: "Ce fichier .zip utilise une compression illisible ici.",
+      errNotGed: "Le serveur a envoyé une page web au lieu d’un fichier .ged.",
+      errRead: "Le fichier n’a pas pu être lu.",
       settingsDisplay: "Affichage",
       fullscreenEnter: "Plein écran",
       fullscreenExit: "Quitter le plein écran",
@@ -1121,13 +1139,13 @@ window.I18N = {
         ask: "Pedir una actualización a la tableta",
         tablet: "Recibir los datos de la tableta",
         load: "Mostrarlos en esta página",
-        serverHas: "Contiene el libro {book}, hasta el capítulo {chapter}",
+        serverHas: "Contiene el tomo {book}, hasta el capítulo {chapter}",
         lastSeen: "Último contacto de la tableta: {when}",
         unknown: "desconocido",
         agoSeconds: "hace {n} s",
         agoMinutes: "hace {n} min",
         waiting: "Esperando su próxima comprobación, un minuto como máximo ({n} s)",
-        received: "Recibido: libro {book}, hasta el capítulo {chapter}",
+        received: "Recibido: tomo {book}, hasta el capítulo {chapter}",
         sameContent: "Nada había cambiado",
         newContent: "Datos nuevos",
         done: "Todo está al día.",
@@ -1163,7 +1181,7 @@ window.I18N = {
         dotRejected: "{n} cambio(s) que la tableta no pudo aplicar",
         dotChapter: "Esperando el capítulo {chapter} de la tableta",
         historyTitle: "Versiones anteriores ({n})",
-        versionLine: "Libro {book}, capítulo {chapter} · {n} personajes",
+        versionLine: "Tomo {book}, capítulo {chapter} · {n} personajes",
         restore: "Restaurar",
         versionShown: "En pantalla",
         confirmRestore: "¿Volver a mostrar la versión del {when}?\n\nLa versión actual se guarda antes, y las actualizaciones de la tableta quedan en pausa hasta que las reanudes. Nada cambia en la tableta.",
@@ -1282,6 +1300,15 @@ window.I18N = {
       settingsTheme: "Apariencia",
       themeLight: "Claro",
       themeDark: "Oscuro",
+      unsavedChanges: "Cambios sin guardar",
+      resizeWindow: "Cambiar el tamaño",
+      resizeColumns: "Cambiar el ancho de las columnas",
+      birthAfterExample: "ej. 1250",
+      birthBeforeExample: "ej. 1320",
+      notSpecified: "Sin especificar",
+      errZip: "Este .zip usa una compresión que no se puede leer aquí.",
+      errNotGed: "El servidor envió una página web en lugar de un archivo .ged.",
+      errRead: "No se pudo leer el archivo.",
       settingsDisplay: "Pantalla",
       fullscreenEnter: "Pantalla completa",
       fullscreenExit: "Salir de pantalla completa",
@@ -1377,8 +1404,8 @@ window.I18N = {
       linkDepthHint:
         "Familia del personaje elegido. Un paso = padre, hijo o hermano. «Hasta» = de 1 a N pasos; «Solo» = exactamente N; «Todos» = cualquier distancia.",
       kinMarriages: "Contar también los matrimonios",
-      kinHintSelect: "Elija un personaje para ver su familia.",
-      kinHintDirect: "Solo los vínculos directos de {name}. Pase a 2 o más para la familia ampliada.",
+      kinHintSelect: "Elige un personaje para ver su familia.",
+      kinHintDirect: "Solo los vínculos directos de {name}. Pasa a 2 o más para la familia ampliada.",
       kinHintOther: "El filtro «Vínculos» de abajo oculta los lazos familiares.",
       kinFound: "{n} parientes aquí.",
       kinFoundOne: "1 pariente aquí.",
@@ -1417,13 +1444,13 @@ window.I18N = {
       narrativeNextEvent: "Evento siguiente",
       narrativePrevChapter: "Capítulo anterior",
       narrativeNextChapter: "Capítulo siguiente",
-      narrativeChapterOf: "Libro {book} · capítulo {chapter}",
+      narrativeChapterOf: "Tomo {book} · capítulo {chapter}",
       placeAria: "Posición de lectura",
       placeSeries: "Serie",
-      placeTomeLabel: "Libro",
+      placeTomeLabel: "Tomo",
       placeChapterLabel: "Capítulo",
-      placeTomeOption: "Libro {n} · {title}",
-      placeTomeOnly: "Libro {n}",
+      placeTomeOption: "Tomo {n} · {title}",
+      placeTomeOnly: "Tomo {n}",
       placeChapterOption: "Capítulo {n} · {title}",
       placeChapterOnly: "Capítulo {n}",
       narrativeCast: "Personajes de la escena",
@@ -1491,7 +1518,7 @@ window.I18N = {
       koreaderPickZip: "Elegir un zip compañero",
       liveCompanion: "Compañero en vivo",
       liveWaiting: "Esperando a KOReader…",
-      livePosition: "{series} · libro {book}, capítulo {chapter}, página {page}",
+      livePosition: "{series} · tomo {book}, capítulo {chapter}, página {page}",
       liveLastSync: "Última sincronización: {when}",
       liveGoToChapter: "Ir al capítulo en curso",
       liveChapterLoading: "Actualizando el capítulo…",
@@ -1709,6 +1736,11 @@ window.t = function t(key, vars = {}) {
 
 window.applyStaticI18n = function applyStaticI18n() {
   document.title = window.t("pageTitle");
+  // The description shown when the site is installed as an app lives in one file per language.
+  const lang = window.getLang();
+  document
+    .querySelector('link[rel="manifest"]')
+    ?.setAttribute("href", lang === "en" ? "manifest.webmanifest" : `manifest.${lang}.webmanifest`);
 
   document.querySelectorAll("[data-i18n]").forEach((el) => {
     el.textContent = window.t(el.dataset.i18n);
@@ -1847,8 +1879,8 @@ window.GED_DATE_WORDS = {
     direction: "Dirección",
     estimated: "estimado",
     calculated: "calculado",
-    from: "depuis",
-    to: "vers"
+    from: "desde",
+    to: "hasta"
   }
 };
 
@@ -1955,7 +1987,7 @@ window.localizeChapterLabel = function localizeChapterLabel(label, file) {
   if (/^Full map$/i.test(label)) return window.t("fullMap");
   if (/^Prologue/i.test(label)) return window.t("prologueAndChapter1");
   const upTo = String(file || "").match(/up-to-chapter-(\d+)/i);
-  if (upTo && /^Up to chapter/i.test(label || "")) {
+  if (upTo && /^(up to chapter|jusqu['’]au chapitre)/i.test(label || "")) {
     return window.t("upToChapterN", { n: upTo[1] });
   }
   return label || "";

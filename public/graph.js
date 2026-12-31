@@ -876,7 +876,7 @@ function formatNarrativeClock(date, narrative) {
             minute: "2-digit",
           };
   try {
-    return new Intl.DateTimeFormat(lang, opts).format(date);
+    return new Intl.DateTimeFormat(lang === "en" ? "en-GB" : lang, opts).format(date);
   } catch (_) {
     return date.toISOString();
   }
@@ -7487,7 +7487,7 @@ function linkifySheetPlace(place, personId) {
 
 function localizeNoteLine(note) {
   if (!note) return note;
-  // Backward-compat for older English-structured NOTE/CONT lines
+  // Older notes have English labels: renderNotesBody() reads the French ones and shows its own
   return String(note)
     .replace(/\bPhysical traits:/gi, "Traits physiques :")
     .replace(/\bMental traits:/gi, "Traits mentaux :")
@@ -7496,7 +7496,7 @@ function localizeNoteLine(note) {
     .replace(/\bOpinions politiques\s*:/gi, "Opinions :")
     .replace(/\bMain decisive actions:/gi, "Actions décisives principales :")
     .replace(/\bRole:/gi, "Rôle :")
-    .replace(/\bN\/A\b/g, "Non précisé");
+    .replace(/\bN\/A\b/g, window.t("notSpecified"));
 }
 
 function sheetIcon(name) {
@@ -8532,6 +8532,21 @@ function bindSheetRelationSearch(root) {
   input.addEventListener("input", apply);
 }
 
+/** The labels written in the notes of a file, and the heading the page shows for each. */
+const NOTE_HEADINGS = {
+  "traits physiques": "traitsPhysical",
+  "traits mentaux": "traitsMental",
+  "rôle": "role",
+  "opinions": "opinions",
+  "opinions politiques": "opinions",
+  "actions décisives principales": "decisiveActions",
+};
+
+/** "Man" / "Woman" in the language of the page: a bare "M" reads as "Mujer" in Spanish. */
+function sexWord(sex) {
+  return sex === "M" ? window.t("legendMale") : sex === "F" ? window.t("legendFemale") : sex || "?";
+}
+
 function renderNotesBody(notes, t, personId) {
   if (!notes?.length) {
     return `<p class="sheet-empty">${escapeHtml(t("noNotes"))}</p>`;
@@ -8558,8 +8573,7 @@ function renderNotesBody(notes, t, personId) {
         if (!trimmed) return;
         const m = trimmed.match(labelRe);
         if (m) {
-          const label = /^Opinions politiques$/i.test(m[1]) ? "Opinions" : m[1];
-          attrs.push({ label, value: m[2].trim() });
+          attrs.push({ label: t(NOTE_HEADINGS[m[1].toLowerCase()]), value: m[2].trim() });
         } else if (!attrs.length) {
           lead.push(trimmed);
         } else {
@@ -8603,8 +8617,7 @@ function renderPersonProfile(person) {
   const deathDate = person.death?.date
     ? formatDateForUi(person.death.date)
     : "?";
-  const sexLabel =
-    person.sex === "M" ? "M" : person.sex === "F" ? "F" : person.sex || "?";
+  const sexLabel = sexWord(person.sex);
   const sexClass =
     person.sex === "M" ? "is-m" : person.sex === "F" ? "is-f" : "is-u";
 
@@ -8761,7 +8774,7 @@ function renderPersonProfile(person) {
     <article class="person-sheet">
       <header class="sheet-hero">
         <div class="sheet-avatar ${sexClass}" aria-hidden="true">${escapeHtml(
-          sexLabel
+          sexLabel.charAt(0)
         )}</div>
         <div class="sheet-hero-text">
           <h2 class="sheet-name">${escapeHtml(person.name)}</h2>
@@ -9125,7 +9138,8 @@ function bindModalWidthResize(modal) {
   if (!handle) {
     handle = document.createElement("div");
     handle.className = "modal-resize-handle";
-    handle.title = "Resize";
+    handle.dataset.i18nTitle = "resizeWindow"; // applyStaticI18n() follows the language
+    handle.title = window.t("resizeWindow");
     handle.setAttribute("role", "separator");
     handle.setAttribute("aria-orientation", "vertical");
     modal.prepend(handle);
@@ -9221,7 +9235,8 @@ function showModalContent(nodeA, nodeB = null, relationInfo = null) {
             data-relation-splitter
             role="separator"
             aria-orientation="vertical"
-            title="Resize columns"
+            data-i18n-title="resizeColumns"
+            title="${escapeHtml(window.t("resizeColumns"))}"
           ></div>
           <div class="profile-pane profile-pane--right">
             ${renderPersonProfile(nodeB)}
@@ -9459,7 +9474,7 @@ function showModalContentForLink(
   const section = (person, relation) => `
     <div style="flex: 1; padding: 1em; border-right: 1px solid #ccc;">
       <h2>${person.name}</h2>
-      <p><strong>${t("sex")}:</strong> ${person.sex}</p>
+      <p><strong>${t("sex")}:</strong> ${escapeHtml(sexWord(person.sex))}</p>
       <p><strong>${t("occupation")}:</strong> ${
         person.occupation || t("unknown")
       }</p>
@@ -10477,7 +10492,7 @@ document.addEventListener("DOMContentLoaded", function () {
       const name = decoder.decode(bytes.subarray(nameStart, nameStart + nameLen));
       const dataStart = nameStart + nameLen + extraLen;
       if (method !== 0) {
-        throw new Error("unsupported zip compression");
+        throw new Error(window.t("errZip"));
       }
       files[name.split("/").pop()] = decoder.decode(
         bytes.subarray(dataStart, dataStart + size)
@@ -10737,7 +10752,7 @@ document.addEventListener("DOMContentLoaded", function () {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(String(reader.result || ""));
-      reader.onerror = () => reject(reader.error || new Error("read failed"));
+      reader.onerror = () => reject(new Error(window.t("errRead")));
       reader.readAsText(file);
     });
   }
@@ -11093,7 +11108,7 @@ document.addEventListener("DOMContentLoaded", function () {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const gedcomData = await response.text();
       if (gedcomData.trim().startsWith("<!")) {
-        throw new Error("Received HTML instead of a .ged file");
+        throw new Error(window.t("errNotGed"));
       }
       const parsedData = parseGedcom(gedcomData);
       catalogFullNodes = parsedData.nodes.map((n) => ({ ...n }));
@@ -12523,7 +12538,7 @@ setInterval(() => {
   if (sync) {
     if (dirty) {
       sync.style.background = "var(--warning, #f59e0b)";
-      sync.title = "Unsaved changes";
+      sync.title = window.t("unsavedChanges");
     } else {
       const { colour, text } = window.syncStatus();
       sync.style.background = colour;
