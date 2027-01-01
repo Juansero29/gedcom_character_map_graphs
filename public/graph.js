@@ -40,7 +40,7 @@ function nodeSexFill(sex) {
 }
 
 function linkStrokeColor(type) {
-  return type === "family"
+  return type === "family" || type === "kin"
     ? cssToken("--link-family", "#c0392b")
     : cssToken("--link-assoc", "#5f7180");
 }
@@ -155,7 +155,8 @@ let familyIndexCache = null;
 let kinCache = { key: "", value: null };
 /** Family brought in by clicking people. Stays until a filter, the chapter or the book changes. */
 const familyGuests = new Set();
-let kinDepth = Math.max(1, Math.floor(Number(localStorage.getItem("cm_kin_depth"))) || 1);
+const KIN_DEPTH = 2; // grandparents, uncles and aunts
+let kinDepth = Math.max(1, Math.floor(Number(localStorage.getItem("cm_kin_depth"))) || KIN_DEPTH);
 /** @type {"upto" | "exact" | "all"} */
 let kinMode = ["exact", "all"].find((mode) => mode === localStorage.getItem("cm_kin_mode")) || "upto";
 let kinMarriages = localStorage.getItem("cm_kin_marriages") === "1";
@@ -712,18 +713,24 @@ function syncNarrativeCastFromTime({ force = false } = {}) {
 }
 
 /** The last arrangement of an event: the same one again for the same question, and a start for the next. */
-let castArrangement = { key: "", shares: null, placed: null };
+const castArrangement = { key: "", shares: null, placed: null };
+/** The same for a whole chapter, and where its texts are, for the view to show them all. */
+const chapterArrangement = { key: "", shares: null, placed: null };
+const ARRANGED_MAX = 24; // more people than that stand in rows
+let homeTextBoxes = [];
 
-/** Where the people of the event stand in the free view, and their texts on the lines. */
-function arrangeCast(cast, room) {
+/** Where these people stand in the free view, and the texts on the lines between them. */
+function arrangeCast(cast, room, memo = castArrangement, isShown = () => true) {
   const isCast = new Set(cast.map((n) => n.id));
   const pairs = new Map();
   (allLinks || []).forEach((l) => {
     const { sourceId, targetId } = linkEnds(l);
     if (sourceId === targetId || !isCast.has(sourceId) || !isCast.has(targetId)) return;
+    if (!isShown(l)) return;
     const key = chapterPairKey(l);
     if (!pairs.has(key)) pairs.set(key, { from: sourceId, to: targetId, labels: [] });
     const pair = pairs.get(key);
+    if (l.type === "kin" && l.steps.every((step) => step === "child")) pair.up = sourceId;
     if (l.type === "family" && l.relation === "Parent") pair.up = sourceId;
     if (l.type === "family" && (l.relation === "Spouse" || l.relation === "Sibling")) pair.level = true;
   });
@@ -731,7 +738,9 @@ function arrangeCast(cast, room) {
     const pair = pairs.get(chapterPairKey(d));
     if (!pair) return;
     // "along" goes from the source of the line that is drawn
-    const { sourceId, targetId } = linkEnds(d._chapterPathLink || d);
+    const line = drawnLink(d);
+    if (!isLinkInDepth(line)) return; // its text is hidden
+    const { sourceId, targetId } = linkEnds(line);
     Object.assign(pair, { from: sourceId, to: targetId });
     const own = d._chapterAlong;
     pair.labels.push({ id: d, ...linkTextSize(d, this), side: own == null ? "any" : own < 0.5 ? "near" : "far" });
@@ -745,14 +754,14 @@ function arrangeCast(cast, room) {
     people.map(({ id, box }) => [id, size(box.right)]),
     links.map(({ labels, ...link }) => [link, labels.map((label) => [label.side, size(label.width)])]),
   ]);
-  if (castArrangement.key === key) {
+  if (memo.key === key) {
     // Drawn again since: the same texts are other objects now
-    const old = [...castArrangement.placed.along.values()];
+    const old = [...memo.placed.along.values()];
     const labels = links.flatMap((link) => link.labels);
-    return { ...castArrangement.placed, along: new Map(labels.map((label, i) => [label.id, old[i]])) };
+    return { ...memo.placed, along: new Map(labels.map((label, i) => [label.id, old[i]])) };
   }
-  const placed = FocusLayout.arrange(people, links, room, { before: castArrangement.shares });
-  castArrangement = { key, shares: placed.shares, placed };
+  const placed = FocusLayout.arrange(people, links, room, { before: memo.shares });
+  Object.assign(memo, { key, shares: placed.shares, placed });
   return placed;
 }
 
@@ -1833,7 +1842,7 @@ function kinSelection() {
   if (!ego || focusScope === "nucleus" || graphFilters.linkKind === "other") return null;
   // A person reached through the family tree may not belong to the chapter
   const visitor = Boolean(lastFocusedNode.kinBridge);
-  if (!visitor && isDirectKinOnly()) return null;
+  if (!visitor && (isDirectKinOnly() || isChapterScope())) return null; // a chapter draws the deduced links themselves
   const cast = new Set((window.allNodes || []).filter(nodeMatchesGraphFilters).map((n) => n.id));
   if (!visitor && !cast.has(ego)) return null;
   const depth = Math.min(kinDepth, kinDepthMax());
@@ -1841,10 +1850,68 @@ function kinSelection() {
   if (kinCache.key !== key) {
     kinCache = {
       key,
-      value: Kinship.select(familyIndex().tree, ego, { mode: kinMode, depth, marriages: kinMarriages, cast }),
+      value: isChapterScope() ? visitorKin(ego, cast) : Kinship.select(familyIndex().tree, ego, { mode: kinMode, depth, marriages: kinMarriages, cast }),
     };
   }
   return kinCache.value;
+}
+
+/** What "Family depth" asks for: `mode`, `depth` and whether marriages count. */
+const kinWanted = () => ({ mode: kinMode, depth: Math.min(kinDepth, kinDepthMax()), marriages: kinMarriages });
+
+/** Parents, spouses, brothers and sisters: hidden only when the reader asks for another degree alone. */
+const isFirstDegreeShown = () => !isChapterScope() || focusScope === "nucleus" || Kinship.isWanted(1, kinWanted());
+
+/**
+ * The relations that the family tree proves without any recorded link, up to the depth chosen, as
+ * links of type "kin". Only for the people of a chapter: a whole series would have thousands.
+ */
+function deducedKinLinks(ids) {
+  if (graphFilters.linkKind === "other" || !isChapterScope() || ids.size > 60) return [];
+  return Kinship.deduced(familyIndex().tree, ids, kinWanted()).map(({ from, to, path, steps }) => ({
+    source: from,
+    target: to,
+    type: "kin",
+    path,
+    steps,
+    notes: [],
+    citations: [],
+  }));
+}
+
+/** What the two people of a deduced link are to each other: [of the first, of the second]. */
+function kinTermsOf({ path, steps }) {
+  const about = kinAbout();
+  return [KinTerms.describe({ path, steps }, about), KinTerms.describe({ path: [...path].reverse(), steps: invertKinSteps(steps) }, about)];
+}
+
+/** "grand-père et petit-fils", "cousins". */
+function kinPairLabel(link) {
+  const [a, b] = kinTermsOf(link).map(({ text }) => text);
+  const isOneWord = !/\s/.test(a) && !/\s/.test(b);
+  if (isOneWord && (a === b || b === `${a}e` || a === `${b}e`)) return `${a.length < b.length ? a : b}s`;
+  return a === b ? a : (window.t || ((k, p) => `${p.a} / ${p.b}`))("pairOfTwo", { a, b });
+}
+
+/** Somebody from outside the chapter, and their relatives in it. Same form as Kinship.select. */
+function visitorKin(ego, cast) {
+  const { tree } = familyIndex();
+  const edges = new Set();
+  const near = [...cast].filter((id) => tree.pairs.has(Kinship.edgeKey(ego, id)) && isFirstDegreeShown());
+  near.forEach((id) => edges.add(Kinship.edgeKey(ego, id)));
+  const far = Kinship.deduced(tree, new Set([ego, ...cast]), kinWanted()).filter(({ from, to }) => from === ego || to === ego);
+  const relatives = new Set([...near, ...far.map(({ from, to }) => (from === ego ? to : from))]);
+  return { relatives, ids: new Set([ego, ...relatives]), bridges: new Set([ego]), edges };
+}
+
+/** How many relatives of the selected person their links show in the chapter. */
+function shownRelatives(ego) {
+  const found = new Set();
+  (allLinks || []).forEach((l) => {
+    const { sourceId, targetId } = linkEnds(l);
+    if ((l.type === "family" || l.type === "kin") && (sourceId === ego || targetId === ego)) found.add(sourceId === ego ? targetId : sourceId);
+  });
+  return found.size;
 }
 
 function linkPairKey(link) {
@@ -1854,7 +1921,7 @@ function linkPairKey(link) {
 
 /** Links to light up for the selected person: their own, and the ways to their relatives. */
 function makeKinLinkKeep(nodeId, kin) {
-  const own = kinMode === "exact" && !isDirectKinOnly() ? () => false : makeHoverStarLinkKeep(nodeId);
+  const own = kinMode === "exact" && !isDirectKinOnly() && !isChapterScope() ? () => false : makeHoverStarLinkKeep(nodeId);
   return (link) =>
     own(link) ||
     // The chapter view draws one line per pair, whichever link stands for it
@@ -1863,7 +1930,7 @@ function makeKinLinkKeep(nodeId, kin) {
 
 function kinNodeIds(nodeId, kin) {
   const ids = new Set(kin.ids);
-  if (kinMode !== "exact" || isDirectKinOnly()) hoverStarNodeIds(nodeId).forEach((id) => ids.add(id));
+  if (kinMode !== "exact" || isDirectKinOnly() || isChapterScope()) hoverStarNodeIds(nodeId).forEach((id) => ids.add(id));
   return ids;
 }
 
@@ -1911,8 +1978,12 @@ function syncKinControl() {
   const kin = kinSelection();
   const hint = document.getElementById("kinHint");
   if (hint) {
-    if (!lastFocusedNode) hint.textContent = t("kinHintSelect");
-    else if (graphFilters.linkKind === "other") hint.textContent = t("kinHintOther");
+    const count = isChapterScope() && lastFocusedNode ? shownRelatives(lastFocusedNode.id) : 0;
+    if (graphFilters.linkKind === "other") hint.textContent = t("kinHintOther");
+    else if (!lastFocusedNode) {
+      const n = (allLinks || []).filter((l) => l.type === "kin").length;
+      hint.textContent = isChapterScope() ? t(n === 1 ? "kinDeducedOne" : "kinDeduced", { n }) : t("kinHintSelect");
+    } else if (isChapterScope()) hint.textContent = t(count === 1 ? "kinFoundOne" : "kinFound", { n: count });
     else if (!kin) hint.textContent = t("kinHintDirect", { name: lastFocusedNode.name });
     else {
       hint.textContent =
@@ -1924,6 +1995,8 @@ function syncKinControl() {
   if (legend) legend.hidden = !(allNodes || []).some((n) => n.kinBridge);
 }
 
+let kinRedrawTimer = null;
+
 function changeKin({ depth = kinDepth, mode = kinMode, marriages = kinMarriages } = {}) {
   kinDepth = Math.max(1, Math.floor(Number(depth)) || 1);
   kinMode = mode === "exact" || mode === "all" ? mode : "upto";
@@ -1931,9 +2004,15 @@ function changeKin({ depth = kinDepth, mode = kinMode, marriages = kinMarriages 
   localStorage.setItem("cm_kin_depth", String(kinDepth));
   localStorage.setItem("cm_kin_mode", kinMode);
   localStorage.setItem("cm_kin_marriages", kinMarriages ? "1" : "0");
-  if (lastFocusedNode && !syncDrawnPeople()) restorePersistentEmphasis();
   syncKinControl();
-  syncFocusChip();
+  const redraw = () => {
+    if (isChapterScope()) rebuildCurrentGraph();
+    else if (lastFocusedNode && !syncDrawnPeople()) restorePersistentEmphasis();
+    syncKinControl();
+    syncFocusChip();
+  };
+  clearTimeout(kinRedrawTimer);
+  kinRedrawTimer = setTimeout(redraw, 120); // once the slider rests
 }
 
 function parseFilterYear(value) {
@@ -1960,7 +2039,7 @@ function countActiveGraphFilters() {
 }
 
 function clearGraphFiltersState() {
-  kinDepth = 1;
+  kinDepth = KIN_DEPTH;
   kinMode = "upto";
   kinMarriages = false;
   ["cm_kin_depth", "cm_kin_mode", "cm_kin_marriages"].forEach((key) => localStorage.removeItem(key));
@@ -2059,7 +2138,9 @@ function linkMatchesKindFilter(link) {
 /** Non-blood links: visible when filter is all/other, or on focused node. */
 function isAssocVisible(link) {
   if (link.type === "family") return true;
-  if (graphFilters.linkKind === "all" || graphFilters.linkKind === "other") {
+  // Only those of the depth that was chosen are in the graph
+  if (link.type === "kin" && !lastFocusedNode) return true;
+  if (link.type !== "kin" && (graphFilters.linkKind === "all" || graphFilters.linkKind === "other")) {
     return true;
   }
   const ego = lastFocusedNode?.id;
@@ -2463,7 +2544,7 @@ function drawFocusAxis({ a, b }) {
 function focusTies(egoId, neighborIds) {
   const ties = new Map([...neighborIds].map((id) => [id, "other"]));
   (allLinks || []).forEach((l) => {
-    if (l.type !== "family") return;
+    if (l.type !== "family" && l.type !== "kin") return;
     const { sourceId, targetId } = linkEnds(l);
     const other = sourceId === egoId ? targetId : targetId === egoId ? sourceId : null;
     if (!ties.has(other)) return;
@@ -2481,7 +2562,7 @@ let focusToFrame = null;
  * Put the selected person in the middle of the visible area, at a size where their relations
  * fit and names can be read. Uses the places people are moving to, not where they are now.
  */
-function frameFocusedPerson(egoId, spots, { animate = true } = {}) {
+function frameFocusedPerson(egoId, spots, { animate = true, texts = [] } = {}) {
   focusToFrame = null;
   syncFocusChip(); // it takes a part of the view
   const ego = (allNodes || []).find((n) => n.id === egoId);
@@ -2500,6 +2581,7 @@ function frameFocusedPerson(egoId, spots, { animate = true } = {}) {
         ? FocusLayout.boxOf({ y: spot.y, half: estimateNodeLabelHalfWidth(n) }, spot.x)
         : focusNameBox(n, spot.x, spot.y);
     });
+  boxes.push(...texts);
   const view = FocusLayout.viewOf(center, boxes, {
     width: frame.box.width - 48,
     height: frame.bottom - frame.top - 24,
@@ -2531,6 +2613,7 @@ function applyFocusNeighborSpread(egoId, { animate = true, frame = true } = {}) 
   clearFocusLinkLanes();
   d3.selection().interrupt("focus-fan");
 
+  let texts = []; // names and texts of the ring, for the view to show them whole
   const { neighborIds, assoLinks } = focusDirectNeighborIds(egoId);
   const neighbors = (allNodes || []).filter((n) => neighborIds.has(n.id));
 
@@ -2564,6 +2647,7 @@ function applyFocusNeighborSpread(egoId, { animate = true, frame = true } = {}) 
   } else if (neighbors.length) {
     const center = { x: egoX, y: egoY };
     const ring = solveFocusRing(ego, center, neighbors);
+    texts = ring.boxes;
     ring.spots.forEach((spot, id) => spots.set(id, spot));
     ring.places.forEach(({ datum, place }) => {
       datum._focusLabelPlace = place;
@@ -2578,7 +2662,7 @@ function applyFocusNeighborSpread(egoId, { animate = true, frame = true } = {}) 
   focusFanEgoId = layered ? null : egoId; // only the ring straightens its lines
   focusFanProgress = 0;
   focusFanActive = true;
-  if (frame) frameFocusedPerson(egoId, spots, { animate });
+  if (frame) frameFocusedPerson(egoId, spots, { animate, texts });
   slidePeopleTo(spots, axis, { animate });
 }
 
@@ -2748,6 +2832,9 @@ function getFilteredGraphData() {
       if ((settled(sourceId) && settled(targetId)) || kin?.edges.has(linkPairKey(l))) links.push(l);
     });
   }
+
+  if (!isFirstDegreeShown()) links = links.filter((l) => l.type !== "family");
+  links.push(...deducedKinLinks(ids));
 
   return { nodes, links };
 }
@@ -2935,6 +3022,7 @@ function rebuildCurrentGraph() {
       type: l.type,
       notes: l.notes,
       citations: l.citations,
+      ...(l.type === "kin" && { path: l.path, steps: l.steps }),
     })),
   });
 
@@ -4608,7 +4696,12 @@ function chapterRolesDiffer(a, b) {
 }
 
 function directedChapterRoles(pairLinks, nodes) {
-  const assoc = (pairLinks || []).filter((link) => link && link.type !== "family");
+  const kin = (pairLinks || []).find((link) => link?.type === "kin");
+  const terms = kin && kinTermsOf(kin);
+  const assoc = (pairLinks || [])
+    .filter((link) => link && link.type !== "family" && link.type !== "kin")
+    .map((link) => withoutProvenKin(link, terms))
+    .filter(Boolean);
   if (!assoc.length) return null;
   const nodeFor = (id, end) => {
     if (end && typeof end === "object" && end.name) return end;
@@ -4753,8 +4846,25 @@ function familyPairFallback(link, src, tgt, t) {
   return "";
 }
 
+/** A long text in two lines, cut at the space nearest to its middle. */
+function inLines(text) {
+  if (!text) return [];
+  if (text.length <= 26) return [text];
+  const spaces = [...text.matchAll(/\s+/g)].map((space) => space.index);
+  if (!spaces.length) return [text];
+  const at = spaces.reduce((best, i) => (Math.abs(i - text.length / 2) < Math.abs(best - text.length / 2) ? i : best));
+  return [text.slice(0, at), text.slice(at).trim()];
+}
+
 function chapterPairLabel(pairLinks) {
   const t = window.t || ((key) => key);
+  const kin = (pairLinks || []).find((link) => link.type === "kin");
+  if (kin) {
+    // What the tree proves is said once: "Rival / Uncle" of an uncle is only "Rival"
+    const terms = kinTermsOf(kin);
+    const rest = pairLinks.filter((link) => link.type !== "kin").map((link) => withoutProvenKin(link, terms)).filter(Boolean);
+    return joinPairAspects([kinPairLabel(kin), rest.length ? chapterPairLabel(rest) : ""]);
+  }
   const stored = [];
   (pairLinks || []).forEach((link) => {
     if (link.pairLabel) stored.push(link.pairLabel);
@@ -4821,6 +4931,7 @@ function chapterVisibleEdges(nodes, links) {
     const a = barePersonId(ends.sourceId);
     const b = barePersonId(ends.targetId);
     if (!ids.has(a) || !ids.has(b) || a === b) return;
+    if (link.type === "kin" && !isLinkInDepth(link)) return;
     const key = [a, b].sort().join("|");
     if (seen.has(key)) return;
     seen.add(key);
@@ -5294,7 +5405,17 @@ function fitGraphNodesInView(nodes, width, height) {
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
+  const widen = (box) => {
+    minX = Math.min(minX, box.left);
+    maxX = Math.max(maxX, box.right);
+    minY = Math.min(minY, box.top);
+    maxY = Math.max(maxY, box.bottom);
+  };
+  // In the free view names stand on the right of their circle, not under it
+  const isFree = !isLayeredLayout();
+  if (isFree) homeTextBoxes.forEach(widen);
   nodes.forEach((node) => {
+    if (isFree) return widen(focusNameBox(node, node.x ?? 0, node.y ?? 0));
     const half = estimateNodeLabelHalfWidth(node);
     minX = Math.min(minX, (node.x ?? 0) - half);
     maxX = Math.max(maxX, (node.x ?? 0) + half);
@@ -5666,7 +5787,7 @@ function createGraph(data) {
         return;
       }
       const score = (item) =>
-        (item.type === "family" ? 2 : 0) + (item.pairLabel || item.label || item.relation ? 1 : 0);
+        ({ family: 3, kin: 2 }[item.type] || 0) + (item.pairLabel || item.label || item.relation ? 1 : 0);
       const picked = group.reduce((best, link) => (score(link) > score(best) ? link : best), group[0]);
       picked._chapterLane = 0;
       picked._chapterPairLinks = group;
@@ -5675,6 +5796,8 @@ function createGraph(data) {
     drawableLinks = chosenLinks;
   }
 
+  let homeAlong = null; // where the texts stand on their lines, once the whole chapter is arranged
+  homeTextBoxes = [];
   const nodeById = new Map(data.nodes.map((n) => [n.id, n]));
   // co-parent lookup for MyHeritage parent elbows: parentId|childId → co-parent id
   const coParentId = new Map();
@@ -5786,7 +5909,7 @@ function createGraph(data) {
         tgt,
         data.nodes,
         d._chapterLane || 0,
-        spoke ? 1 - focusFanProgress : 1
+        homeAlong ? 0 : spoke ? 1 - focusFanProgress : 1
       );
     }
     if (!isLayeredLayout(layoutMode)) {
@@ -5871,10 +5994,10 @@ function createGraph(data) {
     .attr("fill", "none")
     .attr("stroke", (d) => linkStrokeColor(d.type))
     .attr("stroke-width", (d) =>
-      d.type === "family" ? (d.relation === "Spouse" ? 2.15 : 1.55) : 1.25
+      d.type === "family" ? (d.relation === "Spouse" ? 2.15 : 1.55) : d.type === "kin" ? 2 : 1.25
     )
-    .attr("stroke-opacity", (d) => (d.type === "family" ? 0.82 : 0.45))
-    .attr("stroke-dasharray", (d) => (d.type === "family" ? null : "4 5"))
+    .attr("stroke-opacity", (d) => (d.type === "association" ? 0.45 : 0.82))
+    .attr("stroke-dasharray", (d) => (d.type === "family" ? null : d.type === "kin" ? "1 6" : "4 5"))
     .attr("stroke-linecap", "round")
     .attr("stroke-linejoin", "round")
     .style("pointer-events", "none")
@@ -5888,7 +6011,7 @@ function createGraph(data) {
         (() => {
           const byPair = new Map();
           drawableLinks.forEach((link) => {
-            if (!isLinkInDepth(link)) return;
+            // Also those hidden for now: selecting somebody shows them
             const pair = chapterPairKey(link);
             if (!pair || pair === "|") return;
             const group = byPair.get(pair) || { links: [], anchor: null };
@@ -5924,7 +6047,7 @@ function createGraph(data) {
             }
             const label = chapterPairLabel(pairLinks);
             if (!label || !group.anchor) return;
-            group.anchor._chapterLabelLines = [label];
+            group.anchor._chapterLabelLines = inLines(label);
             group.anchor._chapterPairLinks = group.links;
             chosen.push(group.anchor);
           });
@@ -5936,7 +6059,7 @@ function createGraph(data) {
       .attr("class", "chapter-link-label")
       .style("pointer-events", "none");
     chapterLinkLabels.each(function (link) {
-      const lines = link._chapterLabelLines || [chapterPairLabel(link._chapterPairLinks || [link])].filter(Boolean);
+      const lines = link._chapterLabelLines || inLines(chapterPairLabel(link._chapterPairLinks || [link]));
       const group = d3.select(this);
       const text = group
         .append("text")
@@ -5966,6 +6089,18 @@ function createGraph(data) {
           .attr("rx", 4);
       }
     });
+  }
+
+  const frame = chapterView && !isLayeredLayout(layoutMode) && data.nodes.length <= ARRANGED_MAX ? visibleStageFrame() : null;
+  if (frame) {
+    const room = { width: frame.box.width - 48, height: frame.bottom - frame.top - 24 };
+    const placed = arrangeCast(data.nodes, room, chapterArrangement, isLinkInDepth);
+    data.nodes.forEach((n) => {
+      const spot = placed.spots.get(n.id);
+      Object.assign(n, { x: spot.x, y: spot.y, targetX: spot.x, homeX: spot.x, homeY: spot.y, homeTargetX: spot.x });
+    });
+    homeAlong = placed.along;
+    homeTextBoxes = placed.boxes;
   }
 
   const node = nodesLayer
@@ -6311,9 +6446,13 @@ function createGraph(data) {
     relabelGraphLinks = () => {
       link.attr("d", linkPath);
       labelsForEvent = isEventView();
+      if (homeAlong && !labelsForEvent) {
+        homeAlong.forEach((along, label) => (label._chapterLabelPlace = { along, dx: 0, dy: 0, scale: 1 }));
+        return;
+      }
       // Hidden people and links are not in the way
       const there = (id) => !labelsForEvent || activeNarrativeCast?.has(id);
-      const drawn = (l) => there(linkEnds(l).sourceId) && there(linkEnds(l).targetId);
+      const drawn = (l) => there(linkEnds(l).sourceId) && there(linkEnds(l).targetId) && (labelsForEvent || isLinkInDepth(l));
       placeChapterLinkLabels(
         chapterLinkLabels && chapterLinkLabels.filter((label) => drawn(label._chapterPathLink || label)),
         data.nodes.filter((n) => there(n.id)),
@@ -6896,7 +7035,7 @@ function applyPinnedNodePairHover(focusedId, hoveredNode, tooltip, event) {
   pairHoverNeighborId = hoveredId;
   const t = window.t || ((k) => k);
   const link = findAnyLinkBetween(focusedId, hoveredId);
-  if (link) {
+  if (link && link.type !== "kin") {
     const { sourceId, targetId } = linkEnds(link);
     activeHover = {
       kind: "pair",
@@ -6923,13 +7062,7 @@ function applyPinnedNodePairHover(focusedId, hoveredNode, tooltip, event) {
       blood.also?.reversePhraseHtml,
     ].filter(Boolean);
     let html = renderRelationPhraseListHtml(phrases);
-    if (blood.forwardDetailHtml) {
-      html += `<div class="evidence-block"><div class="evidence-label">${escapeHtml(
-        t("kinPathShowDetail")
-      )}</div><p class="muted" style="margin:4px 0 0;font-style:normal">${
-        blood.forwardDetailHtml
-      }</p></div>`;
-    }
+    html += kinWayHtml(blood, t);
     tooltip.style("display", "block").html(html);
     if (event) {
       placeTooltipAtPointer(tooltip, event, { above: isTouchLikeEvent(event) });
@@ -7304,7 +7437,7 @@ function enrichLinkTooltips() {
     if (prioritizeClickOverFilters()) {
       rebuildCurrentGraph();
     }
-    const resolvedLink = masterLinks().find((l) => {
+    const resolvedLink = d.type !== "kin" && masterLinks().find((l) => {
       const e = linkEnds(l);
       return (
         (e.sourceId === ends.sourceId && e.targetId === ends.targetId) ||
@@ -7486,7 +7619,19 @@ function collectRelationEvidence(link, reverseLink) {
   return { notes, citations };
 }
 
+/** Through whom two people are related. */
+function kinWayHtml(kin, t) {
+  if (!kin?.forwardDetailHtml) return "";
+  return `<div class="evidence-block"><div class="evidence-label">${escapeHtml(t("kinPathShowDetail"))}</div><p class="muted" style="margin:4px 0 0;font-style:normal">${kin.forwardDetailHtml}</p></div>`;
+}
+
 function formatRelationEvidenceHtml(link, reverseLink) {
+  if (link?.type === "kin") {
+    const { sourceId, targetId } = linkEnds(link);
+    const { forward, reverse } = findAssocLinksBetween(sourceId, targetId);
+    const way = kinWayHtml(describeBloodRelation(sourceId, targetId, window.t || ((k) => k)), window.t || ((k) => k));
+    return way + (forward || reverse ? formatRelationEvidenceHtml(forward || reverse, forward && reverse) : "");
+  }
   const t = window.t || ((k) => k);
   const { notes, citations } = collectRelationEvidence(link, reverseLink);
   let html = "";
@@ -7906,6 +8051,16 @@ function renderBloodPhraseListHtml(items, t) {
 function formatLinkRelationPhrasesHtml(link, reverseLink, source, target, t) {
   const htmls = [];
   if (!source || !target) return htmls;
+
+  if (link.type === "kin") {
+    const kin = describeBloodRelation(source.id, target.id, t);
+    if (kin) htmls.push(kin.forwardPhraseHtml, kin.reversePhraseHtml, kin.also?.forwardPhraseHtml, kin.also?.reversePhraseHtml);
+    const { forward, reverse } = findAssocLinksBetween(source.id, target.id);
+    const [own, back] = [forward, reverse].map((one) => withoutProvenKin(one, kin?.terms));
+    if (own) htmls.push(...formatLinkRelationPhrasesHtml(own, back, source, target, t));
+    else if (back) htmls.push(...formatLinkRelationPhrasesHtml(back, null, target, source, t));
+    return htmls.filter(Boolean);
+  }
 
   if (link.type === "family") {
     const rel = link.relation;
@@ -9268,6 +9423,14 @@ function hideCharacterSheet({ refit = false } = {}) {
   }
 }
 
+/** Everybody in view, at the places they are going back to. */
+function fitWholeChapter() {
+  const box = document.getElementById("graphContainer")?.getBoundingClientRect();
+  if (!box) return;
+  const at = (n) => ({ ...n, x: n.homeX ?? n.x, y: n.homeY ?? n.y });
+  fitGraphNodesInView((allNodes || []).map(at), box.width, box.height);
+}
+
 function clearGraphSelection() {
   if (editingPersonId) return;
   cancelHoverRestore();
@@ -9311,16 +9474,13 @@ function clearGraphSelection() {
       frameNarrativeCast(); // back to following the event
     } else {
       clearGraphEmphasis(220);
+      if (isChapterScope() && !isLayeredLayout()) fitWholeChapter();
     }
   } else if (activeNarrativeCast?.size) {
     // Nobody was selected: show everybody, until the next event or the next click like this one
     pausedEventKey = currentEventKey();
     releaseNarrativeFriseHighlight();
-    const box = document.getElementById("graphContainer")?.getBoundingClientRect();
-    if (box) {
-      const at = (n) => ({ ...n, x: n.homeX ?? n.x, y: n.homeY ?? n.y });
-      fitGraphNodesInView((allNodes || []).map(at), box.width, box.height);
-    }
+    fitWholeChapter();
   } else if (isEventPaused()) {
     pausedEventKey = "";
     syncNarrativeCastFromTime({ force: true });

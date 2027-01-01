@@ -179,6 +179,28 @@
     return { relatives, ids, edges, bridges: new Set([...ids].filter((id) => !cast.has(id))) };
   }
 
+  /** Whether a relation this many steps away is asked for. */
+  const isWanted = (steps, { mode = "upto", depth = 1 }) => mode === "all" || (mode === "exact" ? steps === depth : steps <= depth);
+
+  /**
+   * The relations among `cast` that no recorded link says: grandfather, uncle, cousin…
+   * @param {{mode: "upto"|"exact"|"all", depth: number, marriages: boolean}} options
+   * @returns {{from, to, path, steps}[]} each pair once, from the elder side
+   */
+  function deduced(tree, cast, options = {}) {
+    const out = [];
+    [...cast].sort().forEach((from) => {
+      relatives(tree, from).forEach(({ path, steps, blood }, to) => {
+        if ((!blood && !options.marriages) || !isWanted(steps.length, options)) return;
+        if (!cast.has(to) || tree.pairs.has(edgeKey(from, to))) return;
+        const down = steps.filter((step) => step === "child").length;
+        const up = steps.filter((step) => step === "parent").length;
+        if (down > up || (down === up && from < to)) out.push({ from, to, path, steps });
+      });
+    });
+    return out;
+  }
+
   /** The longest way between two relatives of the tree. */
   function longest(tree, marriages = false) {
     let max = 0;
@@ -188,5 +210,5 @@
     return max;
   }
 
-  return { index, reach, between, relatives, select, longest, edgeKey, isHalf, parentCount };
+  return { index, reach, between, relatives, select, deduced, isWanted, longest, edgeKey, isHalf, parentCount };
 });

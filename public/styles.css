@@ -2542,6 +2542,11 @@ html[data-theme="dark"] .places-map .leaflet-tile-pane {
   border-top-color: var(--link-family);
 }
 
+.legend-line--kin {
+  border-top-color: var(--link-family);
+  border-top-style: dotted;
+}
+
 .legend-line--assoc {
   border-top-color: var(--link-assoc);
   border-top-style: dashed;

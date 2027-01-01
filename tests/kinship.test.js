@@ -80,3 +80,24 @@ test("the longest relation bounds the slider", () => {
   assert.equal(K.longest(tree), 5);
   assert.ok(K.longest(tree, true) >= 5);
 });
+
+test("deduced links: what the tree proves and no link says, from the elder side", () => {
+  const people = ["old", "father", "uncle", "son", "cousin", "stranger"].map((id) => ({ id }));
+  const family = (relation, source, target) => ({ type: "family", relation, source, target });
+  const tree = K.index(people, [
+    family("Parent", "old", "father"), family("Parent", "old", "uncle"), family("Sibling", "father", "uncle"),
+    family("Parent", "father", "son"), family("Parent", "uncle", "cousin"),
+  ]);
+  const everybody = new Set(people.map(({ id }) => id));
+  const names = (list) => list.map(({ from, to }) => `${from}>${to}`).sort();
+  const at = (options) => names(K.deduced(tree, everybody, options));
+  assert.deepEqual(at({ mode: "all" }), ["cousin>son", "father>cousin", "old>cousin", "old>son", "uncle>son"]);
+  assert.deepEqual(at({ depth: 1 }), [], "the first degree is recorded");
+  assert.deepEqual(at({ depth: 2 }), ["father>cousin", "old>cousin", "old>son", "uncle>son"]);
+  assert.deepEqual(at({ mode: "exact", depth: 3 }), ["cousin>son"]);
+  assert.deepEqual(names(K.deduced(tree, new Set(["uncle", "son"]), { depth: 2 })), ["uncle>son"], "through people who are not shown");
+  const married = K.index([...people, { id: "wife" }], [family("Parent", "old", "father"), family("Spouse", "father", "wife")]);
+  const both = new Set(["old", "wife"]);
+  assert.deepEqual(names(K.deduced(married, both, { mode: "all" })), []);
+  assert.deepEqual(names(K.deduced(married, both, { mode: "all", marriages: true })), ["old>wife"]);
+});
