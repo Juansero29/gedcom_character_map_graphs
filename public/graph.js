@@ -2,13 +2,6 @@ let allNodes = [];
 let dirty = false;
 window.dirty = dirty;
 let allLinks = [];
-// Simple undo/redo stack (max 50 ops)
-const UndoStack = { past: [], future: [], max: 50 };
-function snapshotState() { return { nodes: JSON.parse(JSON.stringify(allNodes)), links: JSON.parse(JSON.stringify(allLinks)) }; }
-function pushUndo() { UndoStack.past.push(snapshotState()); if (UndoStack.past.length > UndoStack.max) UndoStack.past.shift(); UndoStack.future = []; }
-function undo() { if (!UndoStack.past.length) return; UndoStack.future.push(snapshotState()); const prev = UndoStack.past.pop(); allNodes = prev.nodes; allLinks = prev.links; if (window.allNodes) window.allNodes = allNodes; if (window.allLinks) window.allLinks = allLinks; if (typeof rebuildCurrentGraph === "function") rebuildCurrentGraph(); }
-function redo() { if (!UndoStack.future.length) return; UndoStack.past.push(snapshotState()); const next = UndoStack.future.pop(); allNodes = next.nodes; allLinks = next.links; if (window.allNodes) window.allNodes = allNodes; if (window.allLinks) window.allLinks = allLinks; if (typeof rebuildCurrentGraph === "function") rebuildCurrentGraph(); }
-document.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !e.target.closest?.("input, textarea")) { e.preventDefault(); if (e.shiftKey) redo(); else undo(); } });
 let simulation;
 let lastFocusedNode = null;
 let lastFocusedLink = null;
@@ -1940,10 +1933,6 @@ function countActiveGraphFilters() {
   return n;
 }
 
-function hasActiveGraphFilters() {
-  return countActiveGraphFilters() > 0;
-}
-
 function clearGraphFiltersState() {
   kinDepth = 1;
   kinMode = "upto";
@@ -3165,26 +3154,6 @@ function layoutAnchorsReady(nodes) {
   );
 }
 
-/** Spread nodes across layout width within the same vertical band key. */
-function assignBandX(nodes, marginLeft, layoutWidth, bandKeyFn) {
-  const cohorts = new Map();
-  nodes.forEach((n) => {
-    const key = bandKeyFn(n);
-    if (!cohorts.has(key)) cohorts.set(key, []);
-    cohorts.get(key).push(n);
-  });
-  cohorts.forEach((group) => {
-    group.sort((a, b) =>
-      String(a.name || "").localeCompare(String(b.name || ""), "fr")
-    );
-    const n = group.length;
-    group.forEach((node, i) => {
-      const t = n === 1 ? 0.5 : (i + 0.5) / n;
-      node.x = marginLeft + 40 + t * (layoutWidth - 80);
-    });
-  });
-}
-
 /**
  * Connected components over blood edges (Parent/Spouse) so distinct
  * family trees can be laid out side-by-side without interleaving.
@@ -3742,20 +3711,6 @@ function layoutGenealogyComponent(nodes, links, originX) {
   resolveLabelPillOverlaps(nodes, (n) => (n.generation ?? 0) * 1000);
 
   return nodes;
-}
-
-/** Spread nodes across layout width by birth-year cohorts (chrono). */
-function assignCohortX(nodes, marginLeft, layoutWidth) {
-  const years = nodes.map((n) => n.birthYear).filter((y) => y != null);
-  if (!years.length) {
-    assignBandX(nodes, marginLeft, layoutWidth, () => 0);
-    return;
-  }
-  const band = Math.max(8, (Math.max(...years) - Math.min(...years)) / 12);
-  const fallback = Math.min(...years);
-  assignBandX(nodes, marginLeft, layoutWidth, (n) =>
-    Math.round((n.birthYear ?? fallback) / band) * band
-  );
 }
 
 // Create tooltip for links
@@ -4828,41 +4783,6 @@ function collapseGenderedPairWords(parts) {
     out.push(word);
   });
   return out;
-}
-
-function chapterRelationSentences(link) {
-  const t = window.t || ((key) => key);
-  const ends = linkEnds(link);
-  const lookup = (id, end) =>
-    (typeof end === "object" && end?.name ? end : null) || nodeById(id);
-  const src = lookup(ends.sourceId, link.source);
-  const tgt = lookup(ends.targetId, link.target);
-  const sourceName = src?.name || "";
-  const targetName = tgt?.name || "";
-  if (!sourceName || !targetName) return [];
-  if (link.type === "family" && src && tgt) {
-    const forward = atomicStepRoleLabel(
-      src,
-      familyStepKind(src.id, tgt.id, link),
-      t
-    );
-    const reverse = atomicStepRoleLabel(
-      tgt,
-      familyStepKind(tgt.id, src.id, link),
-      t
-    );
-    return [
-      formatRelationSentencePlain(
-        formatRelationSentenceParts(sourceName, forward, targetName, t)
-      ),
-      formatRelationSentencePlain(
-        formatRelationSentenceParts(targetName, reverse, sourceName, t)
-      ),
-    ].filter(Boolean);
-  }
-  const relation = String(link.relation || "").trim();
-  if (!relation) return [];
-  return [relation];
 }
 
 function chapterVisibleEdges(nodes, links) {
@@ -7898,120 +7818,6 @@ function renderBloodPhraseListHtml(items, t) {
     .join("")}</ul>`;
 }
 
-/**
- * Explicit bidirectional phrases for a graph edge (family or ASSO).
- * Never emits "Unknown" — omits a side when there is no described relation.
- */
-function formatLinkRelationPhrases(link, reverseLink, source, target, t) {
-  const phrases = [];
-  if (!source || !target) return phrases;
-
-  if (link.type === "family") {
-    const rel = link.relation;
-    if (rel === "Parent") {
-      // GED Parent edge: source → target means source is parent of target
-      phrases.push(
-        formatCompactKinshipPhrase(source, target.name, ["child"], t)
-      );
-      phrases.push(
-        formatCompactKinshipPhrase(target, source.name, ["parent"], t)
-      );
-    } else if (rel === "Spouse") {
-      phrases.push(
-        formatCompactKinshipPhrase(source, target.name, ["spouse"], t)
-      );
-      phrases.push(
-        formatCompactKinshipPhrase(target, source.name, ["spouse"], t)
-      );
-    } else {
-      const step = familyStepKind(source.id, target.id, link);
-      phrases.push(
-        formatCompactKinshipPhrase(source, target.name, [step], t)
-      );
-      phrases.push(
-        formatCompactKinshipPhrase(
-          target,
-          source.name,
-          invertKinSteps([step]),
-          t
-        )
-      );
-    }
-    return phrases;
-  }
-
-  const tr = window.translateRelation || ((r) => r);
-
-  const hasBetween = Boolean(link.between);
-  const hasFrom = Boolean(link.from);
-  const hasTo = Boolean(link.to);
-
-  // New explicit model: between / from / to
-  if (hasBetween || hasFrom || hasTo) {
-    if (link.between) {
-      const betweenPhrase = formatPairRelationPlain(
-        source.name,
-        target.name,
-        link.between,
-        t
-      );
-      if (betweenPhrase) phrases.push(betweenPhrase);
-    }
-    const fromLabel = link.from || link.relation;
-    if (fromLabel) {
-      const fwd = formatAssocPhrase(
-        source.name,
-        target.name,
-        tr(fromLabel),
-        t
-      );
-      if (fwd) phrases.push(fwd);
-    }
-    const toLabel = link.to || (reverseLink?.relation);
-    if (toLabel) {
-      const rev = formatAssocPhrase(
-        target.name,
-        source.name,
-        tr(toLabel),
-        t
-      );
-      if (rev) phrases.push(rev);
-    }
-    return phrases;
-  }
-
-  // Legacy fallback (no explicit between/from/to on the data)
-  if (!associationPairIsDirected(link, reverseLink)) {
-    const pair = formatPairRelationPlain(
-      source.name,
-      target.name,
-      sharedPairLabel(link, reverseLink),
-      t
-    );
-    if (pair) phrases.push(pair);
-    return phrases;
-  }
-  if (link.relation) {
-    const fwd = formatAssocPhrase(
-      source.name,
-      target.name,
-      tr(link.relation),
-      t
-    );
-    if (fwd) phrases.push(fwd);
-  }
-  if (reverseLink?.relation) {
-    const rev = formatAssocPhrase(
-      target.name,
-      source.name,
-      tr(reverseLink.relation),
-      t
-    );
-    if (rev) phrases.push(rev);
-  }
-  return phrases;
-}
-
 function formatLinkRelationPhrasesHtml(link, reverseLink, source, target, t) {
   const htmls = [];
   if (!source || !target) return htmls;
@@ -9490,48 +9296,6 @@ function bindFocusChip() {
   chip.querySelector("[data-focus-clear]")?.addEventListener("click", () => {
     clearGraphSelection();
   });
-}
-
-function showModalContentForLink(
-  source,
-  target,
-  relationA,
-  relationB,
-  notes = []
-) {
-  const modal = document.getElementById("modalContainer");
-  const content = document.getElementById("modalContent");
-  modal.classList.remove("hidden");
-
-  modal.classList.remove("hidden");
-  document.body.style.overflow = "hidden";
-
-  const t = window.t || ((k) => k);
-  const tr = window.translateRelation || ((r) => r || t("unknown"));
-  const section = (person, relation) => `
-    <div style="flex: 1; padding: 1em; border-right: 1px solid #ccc;">
-      <h2>${person.name}</h2>
-      <p><strong>${t("sex")}:</strong> ${escapeHtml(sexWord(person.sex))}</p>
-      <p><strong>${t("occupation")}:</strong> ${
-        person.occupation || t("unknown")
-      }</p>
-      <p><strong>${t("relation")}:</strong> ${tr(relation)}</p>
-    </div>`;
-
-  content.innerHTML = `
-    <div style="display: flex; height: 90%;">
-      ${section(source, relationA)}
-      ${section(target, relationB)}
-    </div>
-    <div style="padding: 1em;">
-      <h3>${t("notes")}</h3>
-      <ul>${
-        (notes || []).map((n) => `<li>${n}</li>`).join("") ||
-        `<li>${t("noNotes")}</li>`
-      }</ul>
-      <button onclick="closeModal()">${t("close")}</button>
-    </div>
-  `;
 }
 
 function formatName(name) {
@@ -12482,7 +12246,9 @@ document.addEventListener("DOMContentLoaded", function () {
       }
     };
     await tick();
-    window.setInterval(tick, 2000);
+    // Nobody looks at a hidden page: it catches up as soon as it is shown again
+    window.setInterval(() => document.hidden || tick(), 2000);
+    document.addEventListener("visibilitychange", () => document.hidden || tick());
   }
 
   window.setLang(window.getLang());
@@ -12599,22 +12365,17 @@ window.addEventListener("beforeunload", (event) => {
   }
 });
 
-// Update visual indicator when dirty state changes
-// Poll for dirty state changes to update UI
-setInterval(() => {
-  const indicator = document.getElementById("dirtyIndicator");
-  if (indicator) {
-    indicator.style.display = dirty ? "inline-block" : "none";
-  }
-  const sync = document.getElementById("syncStatusIndicator");
-  if (sync) {
-    if (dirty) {
-      sync.style.background = "var(--warning, #f59e0b)";
-      sync.title = window.t("unsavedChanges");
-    } else {
-      const { colour, text } = window.syncStatus();
-      sync.style.background = colour;
-      sync.title = text;
-    }
-  }
-}, 500);
+/** The two dots of the toolbar. Written only when they change: each writing makes an e-ink screen work. */
+function syncDots() {
+  const put = (id, wanted) => {
+    const dot = document.getElementById(id);
+    if (!dot || dot.dataset.shown === JSON.stringify(wanted)) return;
+    dot.dataset.shown = JSON.stringify(wanted);
+    if (wanted.display) dot.style.display = wanted.display;
+    if (wanted.colour) dot.style.background = wanted.colour;
+    if (wanted.text) dot.title = wanted.text;
+  };
+  put("dirtyIndicator", { display: dirty ? "inline-block" : "none" });
+  put("syncStatusIndicator", dirty ? { colour: "var(--warning, #f59e0b)", text: window.t("unsavedChanges") } : window.syncStatus());
+}
+setInterval(() => document.hidden || syncDots(), 500);

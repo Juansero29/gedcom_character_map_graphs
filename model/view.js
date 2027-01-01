@@ -249,7 +249,9 @@ class View {
 
   /** Every row of a field that holds several values, such as the phrases somebody said. */
   facts(id, field) {
-    return this.isKnown(id) ? this.rowsOf("fact", id).filter((row) => row.field === field) : [];
+    if (!this.isKnown(id)) return [];
+    const entity = this.one(id);
+    return this.once(`fields ${entity}`, () => groupBy(this.rowsOf("fact", entity), (row) => row.field)).get(field) || [];
   }
 
   /**
@@ -304,13 +306,14 @@ class View {
   }
 
   partsOf(eventId) {
-    return this.rows("event")
-      .filter((row) => row.part_of === eventId)
+    const parts = this.once("parts", () => groupBy(this.rows("event").filter((row) => row.part_of), (row) => row.part_of));
+    return [...(parts.get(eventId) || [])]
       .sort((a, b) => (a.position || 0) - (b.position || 0) || compareText(a.id, b.id));
   }
 
   roleRows(eventId, role) {
-    return this.rows("event_entity").filter((row) => row.event_id === eventId && (!role || row.role === role));
+    const roles = this.once("roles", () => groupBy(this.rows("event_entity"), (row) => row.event_id));
+    return (roles.get(eventId) || []).filter((row) => !role || row.role === role);
   }
 
   /** Who or what is recognised in an event. */
@@ -332,10 +335,12 @@ class View {
 
   /** The events of a person's life, which are not those of the timeline, each with its place. */
   lifeEvents(id) {
-    const entity = this.one(id);
-    return this.rows("event")
-      .filter((row) => row.note === "life" && this.tookPart(row.id, "who").includes(entity))
-      .map((row) => ({ ...row, place: this.saidIn(row.id, "where")[0] || null }));
+    const lives = this.once("lives", () => {
+      const events = this.rows("event").filter((row) => row.note === "life");
+      const shown = events.map((row) => ({ ...row, place: this.saidIn(row.id, "where")[0] || null }));
+      return groupBy(shown.flatMap((event) => this.tookPart(event.id, "who").map((who) => ({ who, event }))), ({ who }) => who);
+    });
+    return (lives.get(this.one(id)) || []).map(({ event }) => event);
   }
 
   /**

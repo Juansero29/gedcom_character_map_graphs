@@ -5,11 +5,15 @@ const path = require("path");
 const { execFile } = require("child_process");
 const { promisify } = require("util");
 const crypto = require("crypto");
+const zlib = require("zlib");
 
+const { assets, sendText } = require("./assets.js");
 const GedPatch = require("./public/ged-patch.js");
 const execFileAsync = promisify(execFile);
 const app = express();
 const PORT = Number(process.env.PORT || 3000) || 3000;
+const PUBLIC_DIR = path.join(__dirname, "public");
+const site = assets(PUBLIC_DIR);
 
 const TABLET_ROOTS = [
   "/sdcard/koreader/",
@@ -756,11 +760,11 @@ app.get("/api/live/bundle", (req, res) => {
   const dir = seriesDir(slug);
   const state = readJson(path.join(dir, "state.json"), null);
   res.setHeader("Cache-Control", "no-store");
-  const page = tryPageFromRows(dir, slug, state);
-  if (page) return res.json(page);
+  const made = tryPageFromRows(dir, slug, state);
+  if (made) return sendText(req, res, "application/json", made.text, (made.packed ||= zlib.gzipSync(made.text)));
   const { ged, sidecar } = readPair(dir, slug, state);
   if (!state || ged === null) return res.status(404).json({ error: "missing" });
-  res.json({ revision: Number(state.revision || 0), ged, sidecar });
+  return sendText(req, res, "application/json", JSON.stringify({ revision: Number(state.revision || 0), ged, sidecar }));
 });
 
 /** The family tree for other programs, at the place of the reader or at the end of a chapter reached. */
@@ -916,14 +920,29 @@ function rowsHold(state) {
   }
 }
 
+/**
+ * The last point of the chapter where something was told, at or before the reader's. Most pages turned
+ * tell nothing new: the page is then the same, and is not made again.
+ */
+function lastPlaceTold({ story, chapter, at }) {
+  const points = (made.points ||= new Map());
+  const key = `${story}|${chapter}`;
+  if (!points.has(key)) {
+    const told = Object.values(made.tables).flatMap((rows) => rows.filter((row) => row.known_story === story && row.known_chapter === chapter).map((row) => row.known_at));
+    points.set(key, [...new Set([0, ...told])].sort((a, b) => a - b));
+  }
+  return points.get(key).filter((point) => point <= at).at(-1);
+}
+
 let made = { key: "", tables: null, changes: -1, page: null };
 /**
- * What the page shows, from the rows: { revision, ged, sidecar }. Null when they do not hold this
+ * What the page shows, from the rows: its revision, its sidecar, and all of it as text. Null when they do not hold this
  * book yet: the page then reads the files.
  */
 function pageFromRows(dir, slug, state) {
-  const place = placeOf(rowsNow(), state);
-  if (!place) return null;
+  const here = placeOf(rowsNow(), state);
+  if (!here) return null;
+  const place = { ...here, at: lastPlaceTold(here) };
   const key = JSON.stringify([slug, state.files, place]);
   if (made.key === key) return made.page;
   const { View } = require("./model/view.js");
@@ -937,9 +956,9 @@ function pageFromRows(dir, slug, state) {
   };
   const page = pageOf(new View(made.tables, place), { fromTablet });
   page.sidecar.exported_at = sidecar?.exported_at || null;
-  const text = JSON.stringify(page);
+  const revision = `rows-${crypto.createHash("sha1").update(JSON.stringify(page)).digest("hex").slice(0, 16)}`;
   made.key = key;
-  made.page = { revision: `rows-${crypto.createHash("sha1").update(text).digest("hex").slice(0, 16)}`, ...page };
+  made.page = { revision, sidecar: page.sidecar, text: JSON.stringify({ revision, ...page }) };
   return made.page;
 }
 
@@ -1159,35 +1178,15 @@ app.get("/api/koreader/file", async (req, res) => {
   }
 });
 
-function appAssetVersion() {
-  const root = path.join(__dirname, "public");
-  const names = fs.readdirSync(root).filter((name) => /\.(?:html|js|css)$/.test(name)).sort();
-  const hash = require("crypto").createHash("sha1");
-  names.forEach((name) => {
-    try {
-      const stat = fs.statSync(path.join(root, name));
-      hash.update(`${name}:${stat.mtimeMs}:${stat.size}\n`);
-    } catch (_) {
-      hash.update(`${name}:missing\n`);
-    }
-  });
-  return hash.digest("hex").slice(0, 16);
-}
-
 app.get("/api/app/version", (req, res) => {
   res.setHeader("Cache-Control", "no-store");
-  res.json({ version: appAssetVersion() });
+  res.json({ version: site.version() });
 });
 
-app.use(
-  express.static("public", {
-    setHeaders(res, filePath) {
-      if (/\.(?:html|js|css|webmanifest)$/i.test(filePath)) {
-        res.setHeader("Cache-Control", "no-cache");
-      }
-    },
-  })
-);
+app.use(site.serve);
+// Fonts and pictures of the libraries never change under their address
+app.use("/vendor", express.static(path.join(PUBLIC_DIR, "vendor"), { maxAge: "1y", immutable: true }));
+app.use(express.static(PUBLIC_DIR));
 
 app.listen(PORT, "0.0.0.0", () => {
   const os = require("os");
