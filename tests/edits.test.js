@@ -366,6 +366,70 @@ test("a word of a link ends where the story breaks it, and may hold again", (t) 
   assert.equal(between(4), true);
 });
 
+test("a link changed from one chapter on keeps what was true before", (t) => {
+  const { pageOf } = require("../model/page");
+  const { store, add, person, at } = library(t);
+  const { writePageEdits } = require("../model/edits");
+  const numbered = (name, number) => {
+    const id = person(name);
+    store.insert({ name: "housekeeping", columns: ["owner", "key", "value"], rows: [[id, "person", number]] });
+    return id;
+  };
+  const [ann, eve, tom, zoe] = ["Ann", "Eve", "Tom", "Zoe"].map((name, i) => numbered(name, `I000${i + 1}`));
+  const tie = (from, to, whole, chapter, parts = [], more = {}) => {
+    const id = add("link", { kind: "tie", from_id: from, to_id: to, word_from: whole, note: "Old reason.", ...more }, { chapter });
+    parts.forEach(([word, when, nature = null]) => add("link", { kind: "tie", from_id: from, to_id: to, word_from: word, part_of: id, nature }, { chapter: when }));
+  };
+  tie(ann, eve, "Ally / political ally / Rival", 2, [["Rival", 2], ["Ally", 3], ["political ally", 4]]);
+  tie(eve, ann, "Ally / Cousin", 4, [["Ally", 4], ["Cousin", 4, "undated"]]);
+  tie(tom, zoe, "Squire", 3, [], { word_to: "Master" });
+  const sides = (chapter, a = 1, b = 2) => {
+    const { ged } = pageOf(at(chapter));
+    const line = (me, other) => ged.split(/\n(?=0 )/).find((one) => one.startsWith(`0 @I000${me}@`)).match(new RegExp(`1 ASSO @I000${other}@\\n2 RELA (.*)`))?.[1] ?? null;
+    return [line(a, b), line(b, a)];
+  };
+  const turn = (me, other, [rela, otherRela], from, added, chapter = 17) => {
+    const ends = { kind: "relation", role: "other", me: `@I000${me}@`, other: `@I000${other}@` };
+    const step = { ...ends, action: "remove", rela, otherRela, from };
+    writePageEdits(store, { story: "v1", chapter, at: 0.5 }, added ? [step, { ...ends, action: "add", from, ...added }] : [step]);
+  };
+  const from = (chapter) => ({ book_index: 1, chapter_index: chapter });
+  const before = sides(13);
+  assert.deepEqual(before, ["Rival / Ally", "Ally / Cousin"]);
+  turn(1, 2, before, from(14), { myRole: "Enemy", theirRole: "Enemy", note: "Betrayed.", quote: "" });
+  assert.deepEqual(sides(13), before, "nothing changed before");
+  assert.deepEqual(sides(14), ["Enemy", "Cousin / Enemy"], "no older word comes back, and a family tie stays");
+  assert.deepEqual(sides(20), sides(14));
+  const notes = (chapter) => [...pageOf(at(chapter)).ged.matchAll(/Old reason|Betrayed/g)].map(([said]) => said);
+  assert.ok(!notes(13).includes("Betrayed") && notes(14).filter((said) => said === "Betrayed").length === 2);
+
+  // The page can go back through the chapters
+  const { tie_history: history } = pageOf(at(17)).sidecar;
+  const own = history.find(({ a, b }) => a === "I0001" && b === "I0002");
+  const steps = own.steps.map(({ chapter_pct: _, ...step }) => step);
+  assert.deepEqual(steps.at(-1), { book_index: 1, chapter_index: 14, words: ["Enemy"], back: ["Cousin / Enemy"] });
+  assert.deepEqual(steps.at(-2), { book_index: 1, chapter_index: 4, words: [before[0]], back: [before[1]] });
+
+  // Friends again later, then nothing at all
+  turn(1, 2, sides(17), from(16), { myRole: "Ally", theirRole: "Ally", note: "Betrayed.", quote: "" });
+  const line = pageOf(at(17)).ged.split("1 ASSO @I0002@")[1].split(/\n[01] /)[0];
+  assert.ok(!/Betrayed|Old reason/.test(line), "the reason of what has ended goes with it");
+  assert.deepEqual([13, 15, 16].map((chapter) => sides(chapter)[0]), ["Rival / Ally", "Enemy", "Ally"]);
+  turn(1, 2, sides(17), from(17), null);
+  assert.deepEqual(sides(17), [null, "Cousin"]);
+  assert.deepEqual(sides(16), ["Ally", "Cousin / Ally"]);
+
+  // One row that says both sides; and a chapter still to come counts as here
+  assert.deepEqual(sides(17, 3, 4), ["Squire", "Master"]);
+  turn(3, 4, ["Squire", "Master"], from(9), { myRole: "Knight", theirRole: "Master", note: "Old reason.", quote: "" });
+  assert.deepEqual([8, 9].map((chapter) => sides(chapter, 3, 4)), [["Squire", "Master"], ["Knight", "Master"]]);
+  turn(3, 4, ["Knight", "Master"], from(40), { myRole: "Knight", theirRole: "Friend", note: "", quote: "" });
+  assert.deepEqual([16, 18].map((chapter) => sides(chapter, 3, 4)), [["Knight", "Master"], ["Knight", "Friend"]]);
+  // The same link, written again after its end
+  turn(3, 4, ["Knight", "Friend"], from(17), null, 18);
+  assert.deepEqual(sides(18, 3, 4), [null, null]);
+});
+
 test("conflicts: found by what each device had seen, never by a clock", (t) => {
   const { store, add, person, at, set, edit } = library(t);
   const ann = person("Ann");

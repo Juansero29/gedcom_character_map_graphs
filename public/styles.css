@@ -4855,6 +4855,23 @@ body.is-editing-person #graphContainer {
   font-size: 1.1rem;
 }
 
+.hold-from {
+  display: grid;
+  gap: 6px;
+  margin-top: 16px;
+}
+
+.hold-from select {
+  width: 100%;
+  min-height: 44px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+}
+
 .hold-choice {
   display: flex;
   flex-wrap: wrap;

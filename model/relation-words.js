@@ -96,13 +96,25 @@ function shortWords(view, said) {
  * Empty when the story has ended all of it.
  */
 function wordsOf(view, { link, parts }) {
-  const ended = endedWords(view, parts);
-  const isTrue = (word) => !ended.has(single(word));
-  const detailed = parts.filter((part) => part.word_from && part.nature !== "ended" && isTrue(part.word_from));
-  const inParts = new Set(detailed.flatMap((part) => split(part.word_from).map(fold)));
-  const rest = split(link.word_from || link.word_both).filter((word) => !inParts.has(fold(word)) && isTrue(word));
-  return shortWords(view, [...rest.map((text) => ({ text, row: link })), ...detailed.map((row) => ({ text: row.word_from, row }))]);
+  return shortWords(view, heldWords(view, { link, parts }));
 }
+
+/** Every word that still holds, also those the page has no room for, each with the row that says it. */
+function heldWords(view, { link, parts }) {
+  const ended = endedWords(view, parts);
+  const detailed = parts
+    .filter((part) => part.nature !== "ended")
+    .flatMap((row) => split(row.word_from).map((text) => ({ text, row })))
+    .filter(({ text }) => !ended.has(single(text)));
+  const inParts = new Set(detailed.map(({ text }) => fold(text)));
+  const rest = split(link.word_from || link.word_both).filter((word) => !inParts.has(fold(word)) && !ended.has(single(word)));
+  return [...rest.map((text) => ({ text, row: link })), ...detailed];
+}
+
+const isSameWord = (a, b) => single(a) === single(b);
+
+/** Whether a word the page shows stands for this one of the library: cut short, or said for both. */
+const standsFor = (shown, word) => isSameWord(shown, word) || isSameWord(shown, cut(word)) || isWithin(wordsIn(shown), wordsIn(word));
 
 /** What the second person is in return, when one row says both; null when it does not, or no longer. */
 function wordBack(view, tie) {
@@ -113,4 +125,4 @@ function wordBack(view, tie) {
   return left ? shortWords(view, [{ text: left, row: link }]) : wordsOf(view, tie) || null;
 }
 
-module.exports = { shortWords, wordsOf, wordBack, endedBetween, stillTrue };
+module.exports = { split, shortWords, wordsOf, wordBack, heldWords, isSameWord, standsFor, endedBetween, stillTrue };

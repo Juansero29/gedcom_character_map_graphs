@@ -6,7 +6,8 @@
 // Everything here comes from a View: nothing the reader has not reached can get out.
 
 const { compareText, fold } = require("./text");
-const { treeAt } = require("./tree");
+const { treeAt, tiesOf } = require("./tree");
+const { View } = require("./view");
 const { shortWords, wordsOf, wordBack, endedBetween, stillTrue } = require("./relation-words");
 
 // The labels that graph.js looks for in the notes of a person, in the language of the files
@@ -106,6 +107,72 @@ function personRecord(view, entity, id) {
   ];
 }
 
+/** Why a tie is what it is now. What explained a word that has ended does not explain the next one. */
+function reasonNow(view, { link, parts }) {
+  const told = [...parts].sort((a, b) => view.comparePlace(a, b));
+  const turned = told.filter(({ nature }) => nature === "ended").at(-1);
+  const { note = null, passage = null } = told.filter((part) => (part.note || part.passage) && (!turned || view.comparePlace(part, turned) >= 0)).at(-1) || (turned ? {} : link);
+  return { note, passage };
+}
+
+/** What each tie says here, from both sides: `{ from, to, word, back, link }`, without those that ended. */
+function tiesSaid(view, ties) {
+  const own = new Map(ties.map((tie) => [`${tie.link.from_id}|${tie.link.to_id}`, tie]));
+  return ties.flatMap((tie) => {
+    const { from_id: from, to_id: to, word_to: both } = tie.link;
+    const word = wordsOf(view, tie);
+    if (!word) return []; // the story has ended all of it
+    const other = own.get(`${to}|${from}`);
+    // The other side may have changed since in its own row
+    const back = other?.parts.some(({ nature }) => nature === "ended") ? wordsOf(view, other) || null : wordBack(view, tie);
+    const link = { ...tie.link, ...reasonNow(view, tie) };
+    // One row says what both are; the page wants a line on each side
+    const isAlone = both && !other;
+    return [{ from, to, word, back, link }, ...(isAlone ? [{ from: to, to: from, word: back, back: word, link: { ...link, said: null } }] : [])];
+  });
+}
+
+/**
+ * What ties said at earlier places, for the page to go back through the chapters. Only for two people
+ * whose tie was told in several chapters.
+ * @returns {{a: string, b: string, steps: {book_index, chapter_index, words: string[], back: string[]}[]}[]}
+ *   `words`: what the first is to the second, from that chapter on; `back` the other way round
+ */
+function tieHistory(view, ties, ids) {
+  const pairs = new Map();
+  ties.forEach(({ link, parts }) => {
+    const pair = pairOf(link.from_id, link.to_id);
+    pairs.set(pair, [...(pairs.get(pair) || []), link, ...parts]);
+  });
+  const chapterOf = (row) => `${row.known_story}|${row.known_chapter}`;
+  const places = new Map();
+  const changing = [...pairs].filter(([, rows]) => new Set(rows.map(chapterOf)).size > 1);
+  changing.forEach(([, rows]) => rows.forEach((row) => places.set(chapterOf(row), row)));
+  const { story, chapter } = view.place;
+  const seen = new Map([...places].map(([key, row]) => {
+    const isHere = row.known_story === story && row.known_chapter === chapter;
+    const then = isHere ? view : new View(view.tables, { story: row.known_story, chapter: row.known_chapter, at: 1 });
+    const said = new Map();
+    tiesSaid(then, tiesOf(then)).forEach(({ from, to, word }) => {
+      const way = `${view.one(from)}|${view.one(to)}`;
+      said.set(way, [...(said.get(way) || []), word]);
+    });
+    return [key, said];
+  }));
+  return changing.flatMap(([pair, rows]) => {
+    const [one, two] = pair.split("|");
+    const [a, b] = [ids.of(one), ids.of(two)];
+    if (!a || !b) return [];
+    const told = [...new Map([...rows].sort((x, y) => view.comparePlace(x, y)).map((row) => [chapterOf(row), row]))];
+    const steps = told.map(([key, row]) => ({
+      ...gateOf(view, row),
+      words: seen.get(key).get(`${one}|${two}`) || [],
+      back: seen.get(key).get(`${two}|${one}`) || [],
+    }));
+    return [{ a: bare(a), b: bare(b), steps }];
+  });
+}
+
 /** The ties of each person of the graph, as lines of their record. */
 function tieLines(view, ties, ids) {
   const lines = new Map();
@@ -122,18 +189,7 @@ function tieLines(view, ties, ids) {
       ...evidence(2, link)
     );
   };
-  const written = new Set(ties.map(({ link }) => `${link.from_id}|${link.to_id}`));
-  ties.forEach((tie) => {
-    const { link } = tie;
-    const words = wordsOf(view, tie);
-    if (!words) return; // the story has ended all of it
-    const back = wordBack(view, tie);
-    add(link.from_id, link.to_id, words, back, link);
-    // One row says what both are; the page wants a line on each side
-    if (link.word_to && !written.has(`${link.to_id}|${link.from_id}`)) {
-      add(link.to_id, link.from_id, back, words, { ...link, said: null });
-    }
-  });
+  tiesSaid(view, ties).forEach(({ from, to, word, back, link }) => add(from, to, word, back, link));
   return lines;
 }
 
@@ -376,6 +432,7 @@ function pageOf(view, { fromTablet = () => ({}) } = {}) {
         })
       ),
       pair_labels: pairLabels(view, ids),
+      tie_history: tieHistory(view, ties, ids),
       removed_links: removedLinks(view, ids),
     },
   };

@@ -339,10 +339,15 @@ function ageAtNarrative(person, atDate) {
   };
 }
 
+/** Under a year old. With a date that is only roughly known, nobody can say "newborn". */
+function infantAge({ months, approx }, t) {
+  return months || approx ? t("narrativeInfant", { months: months || 1 }) : t("narrativeNewborn");
+}
+
 function formatYearsAge(age, t) {
   if (!age || age.years == null) return null;
   if (age.years < 1) {
-    return t("narrativeInfant", { months: Math.max(1, age.months || 1) });
+    return infantAge(age, t);
   }
   return age.approx
     ? t("narrativeAgeApprox", { age: age.years })
@@ -403,7 +408,7 @@ function formatAgeShort(ageInfo, t) {
     return formatDeadForShort(ageInfo.deadFor, t);
   }
   if (ageInfo.years < 1) {
-    return t("narrativeInfant", { months: Math.max(1, ageInfo.months || 1) });
+    return infantAge(ageInfo, t);
   }
   return ageInfo.approx
     ? t("yearsShortApprox", { age: ageInfo.years })
@@ -10098,6 +10103,35 @@ document.addEventListener("DOMContentLoaded", function () {
     window.PlacesMap?.setPlaces(places);
   }
 
+  /** The links as they were at an earlier chapter: a tie changes with the story (`tie_history`). */
+  function linksAsOf(ctx) {
+    const wordsThen = new Map();
+    sidecarList(activeSidecar?.tie_history).forEach(({ a, b, steps }) => {
+      const reached = sidecarList(steps).filter((step) => isSidecarGateVisible(step, ctx));
+      if (reached.length === sidecarList(steps).length) return; // as it is now
+      const { words = [], back = [] } = reached.at(-1) || {};
+      wordsThen.set(`@${a}@|@${b}@`, words);
+      wordsThen.set(`@${b}@|@${a}@`, back);
+    });
+    if (!wordsThen.size) return cloneGraphLinks(importedFullLinks);
+    const links = [];
+    const reasons = new Map();
+    cloneGraphLinks(importedFullLinks).forEach((link) => {
+      const { sourceId, targetId } = linkEnds(link);
+      const way = `${sourceId}|${targetId}`;
+      if (link.type === "association" && wordsThen.has(way)) reasons.set(way, link);
+      else links.push(link);
+    });
+    wordsThen.forEach((words, way) => {
+      const [source, target] = way.split("|");
+      const { notes = [], citations = [] } = reasons.get(way) || {};
+      // The reason is the one of today: it does not explain what the two were before
+      const isSame = (word) => reasons.get(way)?.relation === word;
+      words.forEach((relation) => links.push({ source, target, relation, type: "association", notes: isSame(relation) ? notes : [], citations: isSame(relation) ? citations : [] }));
+    });
+    return links;
+  }
+
   function applyChapterHorizon(bookIndex, chapterIndex) {
     writeFiltersToDom();
     lastHorizonBook = Number(bookIndex || 0);
@@ -10147,7 +10181,7 @@ document.addEventListener("DOMContentLoaded", function () {
     );
     const ids = new Set(visible.map((node) => node.id));
     window.allNodes = visible.map((n) => ({ ...n }));
-    window.allLinks = cloneGraphLinks(importedFullLinks).filter((link) => {
+    window.allLinks = linksAsOf(ctx).filter((link) => {
       const source = typeof link.source === "object" ? link.source.id : link.source;
       const target = typeof link.target === "object" ? link.target.id : link.target;
       return ids.has(source) && ids.has(target);

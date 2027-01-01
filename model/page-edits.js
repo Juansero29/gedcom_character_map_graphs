@@ -68,9 +68,14 @@ function translator() {
 
     const ends = { me: entity(view, edit.me), other: entity(view, edit.other) };
     if (edit.action === "add") return [{ ...edit, ...ends }];
+    const added = isChange(edit, next) && next;
+    const change = added || edit;
+    if (change.from && edit.role === "other" && change.role === "other") {
+      const { from, myRole = "", theirRole = "", note, quote } = change;
+      return [{ kind: "relation", action: "turn", me: entity(view, change.me), other: entity(view, change.other), from, myRole, theirRole, note, quote }];
+    }
     const rows = rowsOfLink(view, ends.me, ends.other, edit);
     if (!rows.length) throw new Refused("missing_link");
-    const added = isChange(edit, next) && next;
     const [first, ...others] = rows;
     const out = others.map((row) => ({ kind: "relation", action: "remove", link: row.id }));
     if (!added) return [...out, { kind: "relation", action: "remove", link: first.id }];

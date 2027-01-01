@@ -5,6 +5,12 @@
 
 const { compareText } = require("./text");
 
+/** A tie may be said in several words, each with its own place: rows that are part of the first one. */
+function tiesOf(view) {
+  const ties = view.links("tie");
+  return ties.filter((link) => !link.part_of).map((link) => ({ link, parts: ties.filter((part) => part.part_of === link.id) }));
+}
+
 /**
  * @param {import("./view").View} view
  * @returns {{families: {parents: string[], children: string[]}[], ties: {link: object, parts: object[]}[], words: object[]}}
@@ -53,13 +59,11 @@ function treeAt(view) {
   });
   const siblings = [...new Set(groupOf.values())].map((group) => ({ parents: [], children: [...group].sort(compareText) }));
 
-  // A tie may be said in several words, each with its own place: rows that are part of the first one
-  const ties = view.links("tie");
   return {
     families: [...families.values(), ...siblings],
-    ties: ties.filter((link) => !link.part_of).map((link) => ({ link, parts: ties.filter((part) => part.part_of === link.id) })),
+    ties: tiesOf(view),
     words: view.links("word"),
   };
 }
 
-module.exports = { treeAt };
+module.exports = { treeAt, tiesOf };

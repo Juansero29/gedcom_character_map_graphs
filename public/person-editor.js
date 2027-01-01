@@ -314,7 +314,85 @@
     };
   }
 
-  function submitComposer() {
+  /** What the two are to each other. The stored link needs a role on its own side: the other one's when only that is known. */
+  function tieOp(otherId, role, { myRole, theirRole, note, quote }) {
+    const flip = role === "other" && !myRole;
+    return {
+      action: "add",
+      me: flip ? otherId : ed.id,
+      other: flip ? ed.id : otherId,
+      role,
+      myRole: flip ? theirRole : myRole,
+      theirRole: flip ? myRole : theirRole,
+      note,
+      quote,
+    };
+  }
+
+  const wordsOf = (text) => String(text || "").split("/").map((word) => word.trim()).filter(Boolean);
+  const isSameWord = (a, b) => a.toLowerCase() === b.toLowerCase();
+
+  /**
+   * The operations that change a link, or end it when `next` is null. When its words change, the
+   * reader says from which chapter on. A family tie does not end with the story, so its word stays.
+   * @returns {Promise<object[]|null>} null when the reader goes back
+   */
+  async function changeOps(row, next) {
+    const op = removal(row);
+    const plain = next ? [op, tieOp(next.otherId, next.role, next)] : [op];
+    const canTurn = Array.isArray(window.graphDocument.current().sidecar?.tie_history);
+    const isTie = row.kind === "assoc" && (!next || (next.role === "other" && next.otherId === row.otherId));
+    if (!canTurn || !isTie || (next && next.myRole === row.myRole && next.theirRole === row.theirRole)) return plain;
+    const staying = (before, after) => wordsOf(before).filter((word) => KinTerms.isKinWord(word) && !wordsOf(after).some((other) => isSameWord(word, other)));
+    const [mine, theirs] = [staying(row.myRole, next?.myRole), staying(row.theirRole, next?.theirRole)];
+    const answer = await askFromWhere(row, !next, [...new Set([...mine, ...theirs])]);
+    if (!answer || !ed) return null;
+    if (answer === "all") return plain;
+    const roles = { myRole: [...mine, ...wordsOf(next?.myRole)].join(" / "), theirRole: [...theirs, ...wordsOf(next?.theirRole)].join(" / ") };
+    const isLeft = roles.myRole || roles.theirRole;
+    // What explained the old words goes with them
+    const fresh = (key) => (next && next[key] !== row[key] ? next[key] : "");
+    const [note, quote] = [fresh("note"), fresh("quote")];
+    return [{ ...op, from: answer }, ...(isLeft ? [{ ...tieOp(row.otherId, "other", { ...roles, note, quote }), from: answer }] : [])];
+  }
+
+  /** Was the link a mistake, or true until a chapter? @returns {Promise<"all"|{book_index, chapter_index}|null>} */
+  function askFromWhere(row, isRemoval, staying) {
+    const { sidecar } = window.graphDocument.current();
+    const seen = window.graphDocument.position();
+    const books = (sidecar.books || []).filter((book) => (book.chapters || []).length);
+    const last = books.at(-1)?.chapters.at(-1);
+    const isListed = books.some((book) => book.index === seen.book && book.chapters.some((chapter) => chapter.chapter_index === seen.chapter));
+    const shown = isListed || !last ? seen : { book: books.at(-1).index, chapter: last.chapter_index };
+    const options = books.map((book) => `<optgroup label="${esc(te("holdVolume", { n: book.index }))}">${book.chapters.map((chapter) => {
+      const isShown = book.index === shown.book && chapter.chapter_index === shown.chapter;
+      const name = te("holdChapter", { n: chapter.chapter_index }) + (chapter.title ? ` · ${chapter.title}` : "");
+      return `<option value="${book.index}|${chapter.chapter_index}" ${isShown ? "selected" : ""}>${esc(name)}</option>`;
+    }).join("")}</optgroup>`).join("");
+    const dialog = document.createElement("dialog");
+    dialog.className = "hold-dialog";
+    dialog.innerHTML = `<h2>${esc(te("holdTitle"))}</h2>
+      <p>${esc(te(isRemoval ? "holdEndText" : "holdLinkText", { name: nameOf(row.otherId) }))}</p>
+      ${staying.length ? `<p>${esc(te("holdFamily", { words: staying.join(", ") }))}</p>` : ""}
+      <form method="dialog">
+        <label class="hold-from"><span>${esc(te("holdFrom"))}</span><select>${options}</select></label>
+        <div class="hold-choice">
+          <button class="btn btn-primary" value="here">${esc(te(isRemoval ? "holdEnds" : "holdHere"))}</button>
+          <button class="btn btn-ghost" value="all">${esc(te(isRemoval ? "holdRemoveAll" : "holdAll"))}</button>
+        </div>
+      </form>`;
+    document.body.append(dialog);
+    return new Promise((resolve) => {
+      dialog.addEventListener("close", () => {
+        const [book_index, chapter_index] = dialog.querySelector("select").value.split("|").map(Number);
+        dialog.remove();
+        resolve({ all: "all", here: { book_index, chapter_index } }[dialog.returnValue] || null);
+      });
+      dialog.showModal();
+    });
+  }
+
+  async function submitComposer() {
     const c = ed.composer;
     const fail = (key) => {
       c.error = te(key);
@@ -327,20 +405,11 @@
       return renderComposer();
     }
     if (c.role === "other" && !c.theirRole.trim() && !c.myRole.trim()) return fail("errRoleText");
-    // The stored link needs a role on this side; use the other one when only that is known
-    const flip = c.role === "other" && !c.myRole.trim();
-    const add = {
-      action: "add",
-      me: flip ? c.otherId : ed.id,
-      other: flip ? ed.id : c.otherId,
-      role: c.role,
-      myRole: (flip ? c.theirRole : c.myRole).trim(),
-      theirRole: (flip ? c.myRole : c.theirRole).trim(),
-      note: c.note.trim(),
-      quote: c.quote.trim(),
-    };
+    const next = { otherId: c.otherId, role: c.role, myRole: c.myRole.trim(), theirRole: c.theirRole.trim(), note: c.note.trim(), quote: c.quote.trim() };
+    const ops = c.row ? await changeOps(c.row, next) : [tieOp(c.otherId, c.role, next)];
+    if (!ops) return;
     const error = commit({
-      ops: c.row ? [removal(c.row), add] : [add],
+      ops,
       notice: te(c.row ? "relationChanged" : "relationAdded", { name: nameOf(c.otherId) }),
     });
     if (error) {
@@ -788,14 +857,7 @@
         redrawInPlace();
         return el(`[data-event="type"][data-i="${f.events.length - 1}"]`).focus();
       case "drop":
-        if (d.relation) {
-          const row = ed.rows.find((r) => r.key === d.relation);
-          const error = commit({ ops: [removal(row)], notice: te("relationRemoved", { name: nameOf(row.otherId) }) });
-          if (error) showError(error);
-          ed.composer = null;
-          renderPanel();
-          return el('[data-act="undo"]')?.focus();
-        }
+        if (d.relation) return dropRelation(ed.rows.find((r) => r.key === d.relation));
         f[d.list].splice(d.i, 1);
         return redrawInPlace();
       case "undo":
@@ -823,6 +885,16 @@
       }
       default:
     }
+  }
+
+  async function dropRelation(row) {
+    const ops = await changeOps(row, null);
+    if (!ops) return;
+    const error = commit({ ops, notice: te("relationRemoved", { name: nameOf(row.otherId) }) });
+    if (error) showError(error);
+    ed.composer = null;
+    renderPanel();
+    el('[data-act="undo"]')?.focus();
   }
 
   function redrawInPlace() {

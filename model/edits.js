@@ -12,7 +12,10 @@ const { fold, compareText } = require("./text");
 const { data: rules, fixedFields, refusal } = require("./rules");
 const { Refused } = require("./store");
 const { View } = require("./view");
+const { tiesOf } = require("./tree");
 const { translator, isChange } = require("./page-edits");
+const { split, wordsOf, wordBack, heldWords, isSameWord, standsFor } = require("./relation-words");
+const { isKinWord } = require("../public/kin-terms.js");
 
 const LIFE = "life"; // the `note` of an event that belongs to a person, not to the timeline
 const PLACE = ["known_story", "known_chapter", "known_at"];
@@ -308,7 +311,10 @@ class Writer {
 
   addLink(op) {
     const link = this.wanted(op);
-    const reason = refusal(link, this.view) || (this.twins(link).length ? "already_there" : null);
+    const twins = this.twins(link);
+    const isOver = (twin) => !wordsOf(this.view, tiesOf(this.view).find((tie) => tie.link.id === twin.id));
+    if (link.kind === "tie" && twins.length && twins.every(isOver)) return this.turnLink(op); // it ended, and holds again
+    const reason = refusal(link, this.view) || (twins.length ? "already_there" : null);
     if (reason) throw new Refused(reason);
     return this.add("link", { ...link, source: "reader", ...this.here });
   }
@@ -345,6 +351,74 @@ class Writer {
     return id;
   }
 
+  /** Where a change "from here on" begins: the chapter asked for, or the place of the reader in it. */
+  turningPlace(from) {
+    const place = from ? this.placeFrom(from) : this.here;
+    const isHere = place.known_story === this.here.known_story && place.known_chapter === this.here.known_chapter;
+    return isHere || this.view.comparePlace(place, this.here) > 0 ? this.here : place;
+  }
+
+  /**
+   * What two people are to each other changes with the story: the words that were true hold until
+   * `from`, and the new ones from there on. Without words, the link ends there. A family tie stays.
+   * @param {{me, other, from, myRole, theirRole, note, quote}} op
+   */
+  turnLink({ me, other, from, myRole, theirRole, note, quote }) {
+    const place = this.turningPlace(from);
+    const [mine, theirs] = [this.known(me), this.known(other)];
+    const ties = tiesOf(this.view).filter(({ link }) => [link.from_id, link.to_id].sort(compareText).join() === [mine, theirs].sort(compareText).join());
+    const isOld = (value, column) => ties.some(({ link, parts }) => [link, ...parts].some((row) => fold(row[column]) === fold(value)));
+    const reason = { note: isOld(text(note), "note") ? null : text(note) || null, passage: isOld(text(quote), "passage") ? null : text(quote) || null };
+    const wanted = new Map([[mine, split(text(myRole))], [theirs, split(text(theirRole))]]);
+    [[mine, theirs], [theirs, mine]].forEach(([one, two]) => this.turnSide(ties, one, two, wanted.get(one), place, reason));
+  }
+
+  /** What `one` is to `two` from `place` on. */
+  turnSide(ties, one, two, words, place, reason) {
+    const own = ties.filter(({ link }) => link.from_id === one);
+    if (!own.length) own.push(...this.inReturn(ties, one, two, words));
+    const held = own.map((tie) => ({ tie, words: heldWords(this.view, tie), shown: split(wordsOf(this.view, tie)) }));
+    const said = held.flatMap((side) => [...side.shown, ...side.words.map(({ text: word }) => word)]);
+    const kept = words.filter((word) => said.some((old) => isSameWord(word, old)));
+    const fresh = words.filter((word) => !kept.includes(word));
+    const over = (word) => !kept.some((shown) => standsFor(shown, word)) && !isKinWord(word);
+
+    held.forEach((side) => {
+      const gone = new Map(side.words.filter(({ text: word }) => over(word)).map(({ text: word }) => [fold(word), word]));
+      gone.forEach((word) => this.endWord(side.tie, word, place, fresh.length ? {} : reason));
+    });
+
+    if (!fresh.length) return;
+    const host = own.find(({ link }) => this.view.comparePlace(link, place) <= 0);
+    const row = { kind: "tie", from_id: one, to_id: two, source: "reader", ...reason, ...place };
+    if (host) fresh.forEach((word) => this.add("link", { ...row, word_from: word, part_of: host.link.id }));
+    else this.add("link", { ...row, word_from: words.join(" / ") });
+  }
+
+  /** When one row says what both are, the side that changes gets a row of its own, from the same place. */
+  inReturn(ties, one, two, words) {
+    return ties
+      .filter((tie) => tie.link.from_id === two && tie.link.word_to)
+      .filter((tie) => split(wordBack(this.view, tie)).sort().join() !== [...words].sort().join())
+      .map(({ link }) => {
+        const row = { kind: "tie", from_id: one, to_id: two, word_from: link.word_to, note: link.note, passage: link.passage, source: link.source, ...placeOf(link) };
+        return { link: { ...row, id: this.add("link", row) }, parts: [] };
+      });
+  }
+
+  /** A word of a tie holds until `place`. What was said of it later, or for good, no longer counts. */
+  endWord({ link, parts }, word, place, reason = {}) {
+    const row = { kind: "tie", from_id: link.from_id, to_id: link.to_id, word_from: word, part_of: link.id };
+    const saying = parts.filter((part) => part.nature !== "ended" && isSameWord(part.word_from, word));
+    const isLater = (part) => this.view.comparePlace(part, place) > 0;
+    const lasting = saying.filter((part) => part.nature === "kept");
+    this.withdraw([...new Set([...saying.filter(isLater), ...lasting])]);
+    lasting.filter((part) => !isLater(part)).forEach((part) => this.add("link", { ...row, source: part.source, ...placeOf(part) }));
+    // The tablet ends a word that a part has said before
+    if (!saying.length && !isLater(link)) this.add("link", { ...row, source: link.source, ...placeOf(link) });
+    this.add("link", { ...row, nature: "ended", source: "reader", ...reason, ...place });
+  }
+
   /** Whether two links say the same of the same people, whatever their reason and quote. */
   isAlike(a, b) {
     return a.kind === b.kind && a.from_id === b.from_id && a.to_id === b.to_id && (a.degree || null) === (b.degree || null) &&
@@ -360,7 +434,8 @@ class Writer {
  * @param {object} edit one of
  *   { kind: "person", person, fields }, { kind: "person", create: true, fields }, { kind: "delete", person },
  *   { kind: "relation", action: "add", me, other, role, myRole, theirRole, note, quote },
- *   { kind: "relation", action: "change", link, me, other, role, … }, { kind: "relation", action: "remove", link }
+ *   { kind: "relation", action: "change", link, me, other, role, … }, { kind: "relation", action: "remove", link },
+ *   { kind: "relation", action: "turn", me, other, from, myRole, theirRole, … }: a tie that changes with the story
  * @returns {string|undefined} the id of what was made
  * @throws {Refused}
  */
@@ -373,7 +448,7 @@ function apply(store, view, add, edit) {
   if (edit.kind === "person" && edit.create) return writer.createPerson(edit.fields);
   if (edit.kind === "person") return writer.setFields(writer.known(edit.person), edit.fields);
   if (edit.kind === "delete") return writer.deletePerson(writer.known(edit.person), store.held());
-  const action = edit.kind === "relation" && { add: "addLink", change: "changeLink", remove: "removeLink" }[edit.action];
+  const action = edit.kind === "relation" && { add: "addLink", change: "changeLink", remove: "removeLink", turn: "turnLink" }[edit.action];
   if (!action) throw new Refused("bad_form", 400);
   return writer[action](edit);
 }
