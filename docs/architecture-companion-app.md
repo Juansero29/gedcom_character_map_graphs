@@ -296,6 +296,8 @@ Step F, **live since 31 December, at night** (before it: `data-2026-12-31-before
 
 **Speed, 1 January.** `assets.js` sends the page's files compressed, and the browser keeps them until their content changes: the mark after `?v=` in `index.html` is written by the server, so nobody raises a version by hand. The page is made again only when a turned page reaches something new (`lastPlaceTold` in `server.js`). A hidden page asks the server nothing. Before: the image `xray-companion:before-speed`. D3, Leaflet, Font Awesome and the fonts are copies in `public/vendor`: only the background of the map comes from another website.
 
+**Daily copies, 1 January.** `model/backups.js` keeps one copy of `library.sqlite` a day, seven at most, in `data/backups`, and only when something was written. They head the list of earlier versions in the sync window, to look at. After an accident, stop the server, put one back as `data/library.sqlite` (alone, without `library.sqlite.last`), and start it: the tablet sends whatever came after.
+
 **Decided by the reader for step E, 31 December:**
 
 - **Corrections.** When a role, a job or a description from an earlier chapter is changed, the page asks on saving: "Corriger partout" (from where the mistake was) or "À partir d'ici" (from where the reader is).

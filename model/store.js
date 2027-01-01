@@ -76,6 +76,9 @@ function readTables(tables, allowed) {
   });
 }
 
+const tablesIn = (db) =>
+  Object.fromEntries([...TABLES.keys()].filter((name) => name !== "device").map((name) => [name, db.prepare(`SELECT * FROM ${quoted(name)}`).all()]));
+
 class Store {
   constructor(file) {
     this.db = Store.open(file);
@@ -338,9 +341,27 @@ class Store {
 
   /** Every row, as view.js takes them. Never to be sent to a browser. */
   tables() {
-    return Object.fromEntries(
-      [...TABLES.keys()].filter((name) => name !== "device").map((name) => [name, this.db.prepare(`SELECT * FROM ${quoted(name)}`).all()])
-    );
+    return tablesIn(this.db);
+  }
+
+  /** The same, of a copy, which is only read. */
+  static tablesOf(file) {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      return tablesIn(db);
+    } finally {
+      db.close();
+    }
+  }
+
+  /** Changes when rows are added, by whichever device. */
+  mark() {
+    return this.db.prepare("SELECT id, received FROM device ORDER BY id").all().map(({ id, received }) => `${id}:${received}`).join(" ");
+  }
+
+  /** A whole copy in a new file, also while the library is in use. */
+  copyTo(file) {
+    this.db.prepare("VACUUM INTO ?").run(file);
   }
 }
 

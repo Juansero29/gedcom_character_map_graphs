@@ -619,7 +619,8 @@ app.get("/api/live/history", (req, res) => {
       people,
     };
   });
-  res.json({ versions });
+  const daily = dailyCopies.list().filter((copy) => copy.series_slug === slug).map(({ id, saved_at, book_index, chapter_index, people }) => ({ id, saved_at, book_index, chapter_index, people }));
+  res.json({ versions: [...daily, ...versions] });
 });
 
 /**
@@ -793,6 +794,14 @@ app.get("/api/live/history/version", (req, res) => {
   const slug = safeSlug(req.query.series_slug);
   const dir = seriesDir(slug);
   const id = String(req.query.id || "");
+  const copy = dailyCopies.open(id);
+  const place = copy && placeOf(copy.tables, copy.state);
+  if (place) {
+    const { View } = require("./model/view.js");
+    const { pageOf } = require("./model/page.js");
+    const { series_name, book_index, chapter_index } = copy.state;
+    return sendText(req, res, "application/json", JSON.stringify({ ...pageOf(new View(copy.tables, place)), state: { series_name, book_index, chapter_index } }));
+  }
   if (!historyNames(dir).includes(id)) return res.status(404).json({ error: "no_version" });
   const folder = path.join(dir, "history", id);
   const { series_name, book_index, chapter_index, snapshot_book, snapshot_chapter } = readJson(path.join(folder, "state.json"), {});
@@ -858,8 +867,7 @@ function isPackageOver() {
 /** The rows are all the page needs: what it waited for from the tablet has come. */
 function noteRowsReceived() {
   if (!PAGE_FROM_ROWS) return;
-  const { series_slug: slug } = readJson(path.join(DATA_DIR, "live", "latest.json"), {});
-  const state = slug && readJson(path.join(seriesDir(slug), "state.json"), null);
+  const { slug, state } = latestState();
   if (!state || !rowsHold(state)) return;
   saveState(seriesDir(slug), {
     ...state,
@@ -909,6 +917,29 @@ function rowsNow() {
   const store = openLibrary();
   if (made.changes !== store.changes) made = { key: "", tables: store.tables(), changes: store.changes, page: null };
   return made.tables;
+}
+
+const { backups } = require("./model/backups.js");
+const dailyCopies = backups(path.join(DATA_DIR, "backups"));
+
+/** A failure here is said, and stops nothing. */
+function backUpLibrary() {
+  if (!PAGE_FROM_ROWS) return;
+  try {
+    const { slug, state } = latestState();
+    if (!state || !rowsHold(state)) return;
+    const page = tryPageFromRows(seriesDir(slug), slug, state);
+    const { series_name, book_index, chapter_index, chapter_pct } = state;
+    dailyCopies.makeDaily(openLibrary(), () => ({ series_slug: slug, series_name, book_index, chapter_index, chapter_pct, people: page ? countPeople(JSON.parse(page.text).ged) : 0 }));
+  } catch (error) {
+    console.error(`No copy of the library today: ${error.code || error.message}`);
+  }
+}
+
+/** The series that spoke last, and where its reader is. */
+function latestState() {
+  const { series_slug: slug } = readJson(path.join(DATA_DIR, "live", "latest.json"), {});
+  return { slug, state: slug ? readJson(path.join(seriesDir(slug), "state.json"), null) : null };
 }
 
 /** Whether the page can do without the files of the tablet for this book. */
@@ -1187,6 +1218,10 @@ app.use(site.serve);
 // Fonts and pictures of the libraries never change under their address
 app.use("/vendor", express.static(path.join(PUBLIC_DIR, "vendor"), { maxAge: "1y", immutable: true }));
 app.use(express.static(PUBLIC_DIR));
+
+// Looked at each hour, so that a server that is never restarted makes its copy too
+backUpLibrary();
+setInterval(backUpLibrary, 60 * 60 * 1000).unref();
 
 app.listen(PORT, "0.0.0.0", () => {
   const os = require("os");

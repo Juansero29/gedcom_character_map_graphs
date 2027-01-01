@@ -218,6 +218,45 @@ test("an earlier version can be looked at", async () => {
   assert.equal((await call("GET", "/api/live/history/version?series_slug=saga&id=../../companion")).status, 404);
 });
 
+test("one copy of the library a day, seven at most, and only when something was written", () => {
+  const { backups } = require("../model/backups");
+  const folder = path.join(root, "copies");
+  const store = new Store(path.join(root, "copied.sqlite"));
+  const copies = backups(folder);
+  const day = (number) => new Date(Date.UTC(2027, 0, number, 9));
+  const write = () => store.make((add) => add("entity", { scope_kind: "series", scope_id: "saga" }));
+  const make = (number) => copies.makeDaily(store, () => ({ series_slug: "saga", book_index: 1, chapter_index: number }), day(number));
+  write();
+  assert.equal(make(1), "day-2027-01-01");
+  write();
+  assert.equal(make(1), null, "one a day");
+  assert.equal(make(2), "day-2027-01-02");
+  assert.equal(make(3), null, "nothing new");
+  for (let number = 4; number <= 12; number += 1) {
+    write();
+    make(number);
+  }
+  assert.deepEqual(copies.list().map(({ chapter_index }) => chapter_index), [12, 11, 10, 9, 8, 7, 6]);
+  assert.equal(fs.readdirSync(folder).length, 14);
+  assert.equal(copies.open("day-2027-01-06").tables.entity.length, 5);
+  assert.equal(copies.open("day-2027-01-02"), null);
+  assert.equal(copies.open("../copied"), null);
+  store.close();
+});
+
+test("a copy of the library is listed, and shows what it held", async () => {
+  const { backups } = require("../model/backups");
+  const store = new Store(path.join(root, "library.sqlite"));
+  backups(path.join(root, "backups")).makeDaily(store, () => ({ series_slug: "saga", series_name: "The Saga", book_index: 1, chapter_index: 1, chapter_pct: 1, people: 2 }), new Date(Date.UTC(2099, 0, 1)));
+  store.close();
+  const [first] = (await call("GET", "/api/live/history?series_slug=saga")).versions;
+  assert.deepEqual([first.id, first.chapter_index, first.people], ["day-2099-01-01", 1, 2]);
+  const version = await call("GET", `/api/live/history/version?series_slug=saga&id=${first.id}`);
+  assert.match(version.ged, /1 NAME Ann/);
+  assert.ok(!JSON.stringify(version).includes("Late Tom"));
+  assert.deepEqual(version.state, { series_name: "The Saga", book_index: 1, chapter_index: 1 });
+});
+
 test("the tablet is told to stop its files only once the rows say all they said", async () => {
   assert.equal((await call("GET", "/api/live/rows")).package, false);
   const { DatabaseSync } = require("node:sqlite");
