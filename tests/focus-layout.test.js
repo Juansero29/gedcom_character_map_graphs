@@ -79,44 +79,41 @@ test("parents of different ages are side by side", () => {
   assert.ok(at.get("mother") - at.get("father") > 100);
 });
 
-const pinned = (width) => ({ left: -12, right: width, top: -14, bottom: 26 });
-const someone = (id, ...texts) => ({ id, box: pinned(110), labels: texts.map(([width, side], i) => ({ id: `${id}${i}`, width, height: 20, side })) });
-const view = { width: 610, height: 760 };
-const reachOf = (ring, id) => Math.hypot(ring.spots.get(id).x, ring.spots.get(id).y);
+const named = (id, width = 110) => ({ id, box: { left: -12, right: 8 + width, top: -14, bottom: 30 } });
+const tied = (from, to, width, more = {}) => ({ from, to, ...more, labels: [{ id: `${from}-${to}`, width, height: 24, side: "any" }] });
+const ROOM = { width: 608, height: 760 };
+const two = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+const families = [named("father"), named("mother"), named("son", 80), named("king"), named("queen"), named("prince"), named("friend", 130)];
+const familyTies = [
+  tied("father", "mother", 190, { level: true }), tied("father", "son", 90, { up: "father" }), tied("mother", "son", 95, { up: "mother" }),
+  tied("king", "queen", 120, { level: true }), tied("king", "prince", 90, { up: "king" }), tied("queen", "prince", 95, { up: "queen" }),
+];
 
-test("one link with long texts does not push the others away", () => {
-  const people = [someone("a", [130, "near"], [150, "far"]), someone("b", [90, "any"]), someone("c"), someone("d")];
-  const ring = F.around({ box: pinned(110) }, people, view);
-  assert.ok(ring.scale > 1.4, `scale ${ring.scale}`);
-  ["a", "b", "c", "d"].forEach((id) => assert.ok(reachOf(ring, id) < 200, `${id} ${reachOf(ring, id)}`));
+test("an event: every text on its own line, nothing covered, parents above, the room used", () => {
+  const { spots, along, boxes, broken } = F.arrange(families, familyTies, ROOM);
+  assert.equal(broken, 0);
+  boxes.forEach((a, i) => boxes.slice(i + 1).forEach((b) => assert.ok(!two(a, b))));
+  familyTies.forEach((tie) => {
+    const part = along.get(`${tie.from}-${tie.to}`);
+    assert.ok(part > 0.3 && part < 0.7);
+    if (tie.up) assert.ok(spots.get(tie.up).y < spots.get(tie.up === tie.from ? tie.to : tie.from).y, `${tie.up} stands above`);
+  });
+  const size = (low, high) => Math.max(...boxes.map((box) => box[high])) - Math.min(...boxes.map((box) => box[low]));
+  const scale = Math.min(ROOM.width / size("left", "right"), ROOM.height / size("top", "bottom"));
+  assert.ok(scale > 1 && size("left", "right") * scale > ROOM.width * 0.8 && size("top", "bottom") * scale > ROOM.height * 0.7);
 });
 
-test("around somebody, no name and no text covers another", () => {
-  for (const count of [1, 2, 3, 5, 8, 12]) {
-    const people = Array.from({ length: count }, (_, i) => someone(`p${i}`, ...(i % 3 ? [[80 + i * 9, "any"]] : [[120, "near"], [90, "far"]])));
-    const ring = F.around({ box: pinned(110) }, people, view);
-    const boxes = [pinned(110)];
-    people.forEach((person) => {
-      const { x, y } = ring.spots.get(person.id);
-      const put = (box, dx, dy) => ({ left: box.left + dx, right: box.right + dx, top: box.top + dy, bottom: box.bottom + dy });
-      boxes.push(put(person.box, x, y));
-      person.labels.forEach((text) => {
-        const part = ring.along.get(text.id);
-        boxes.push(put({ left: -text.width / 2, right: text.width / 2, top: -10, bottom: 10 }, x * part, y * part));
-      });
-    });
-    boxes.forEach((a, i) =>
-      boxes.slice(i + 1).forEach((b) => assert.ok(!(a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom), `${count} people`))
-    );
-  }
+test("an event: a new name leaves the others about where they were", () => {
+  const { shares } = F.arrange(families, familyTies, ROOM);
+  const next = F.arrange([...families, named("nurse")], [...familyTies, tied("nurse", "friend", 80)], ROOM, { before: shares });
+  const moved = families.filter(({ id }) => Math.hypot(next.shares.get(id).x - shares.get(id).x, next.shares.get(id).y - shares.get(id).y) > 0.15);
+  assert.equal(next.broken, 0);
+  assert.ok(moved.length <= 2, `${moved.length} moved`);
 });
 
-test("two people linked to each other stand side by side, not across the middle", () => {
-  const people = ["a", "b", "c", "d"].map((id) => someone(id));
-  for (const pair of [["a", "b"], ["a", "c"], ["b", "d"]]) {
-    const ring = F.around({ box: pinned(110) }, people, view, { pairs: [pair] });
-    const [one, two] = pair.map((id) => ring.spots.get(id));
-    const cosine = (one.x * two.x + one.y * two.y) / (Math.hypot(one.x, one.y) * Math.hypot(two.x, two.y));
-    assert.ok(cosine > -0.5, pair.join());
-  }
+test("an event: one person, nobody linked, and a crowd around one", () => {
+  assert.equal(F.arrange([named("a")], [], ROOM).spots.size, 1);
+  assert.equal(F.arrange([named("a"), named("b"), named("c")], [], ROOM).broken, 0);
+  const many = Array.from({ length: 12 }, (_, i) => named(`p${i}`, 90 + i * 5));
+  assert.equal(F.arrange(many, many.slice(1).map(({ id }, i) => tied("p0", id, 70 + i * 9)), ROOM).broken, 0);
 });

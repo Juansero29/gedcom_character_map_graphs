@@ -116,13 +116,11 @@
     return { scale, dx: shift(room.width, need.left, need.right), dy: shift(room.height, need.top, need.bottom) };
   }
 
-  const RING = { near: 110, far: 640, step: 12, turns: 12, gap: 6 };
-  // Where the text of a link may stand on it, from the middle person (0) to the other one (1)
-  const ALONG = { near: [0.4, 0.34, 0.46, 0.28, 0.5, 0.22], far: [0.66, 0.72, 0.6, 0.78, 0.54, 0.84], any: [0.55, 0.62, 0.48, 0.7, 0.4, 0.34] };
+  const MARGIN = 6; // between a name or a text and the next
 
   const placeBox = (box, x, y) => ({ left: box.left + x, right: box.right + x, top: box.top + y, bottom: box.bottom + y });
   const touches = (a, b) =>
-    a.left < b.right + RING.gap && b.left < a.right + RING.gap && a.top < b.bottom + RING.gap && b.top < a.bottom + RING.gap;
+    a.left < b.right + MARGIN && b.left < a.right + MARGIN && a.top < b.bottom + MARGIN && b.top < a.bottom + MARGIN;
 
   /** Whether the straight line between two points passes over a box. */
   function crosses(a, b, box) {
@@ -141,84 +139,257 @@
     return from < to;
   }
 
-  /** Every order of a short list; for a long one, as given and with the longest texts up and down. */
-  function orders(people, slots) {
-    if (people.length <= 5) {
-      const all = (list) => (list.length < 2 ? [list] : list.flatMap((item, i) => all([...list.slice(0, i), ...list.slice(i + 1)]).map((rest) => [item, ...rest])));
-      return all(people);
-    }
-    const wide = (person) => Math.max(0, ...person.labels.map((label) => label.width));
-    const upright = slots.map((angle, i) => ({ i, tilt: Math.abs(Math.sin(angle)) })).sort((a, b) => b.tilt - a.tilt || a.i - b.i);
-    const sorted = new Array(people.length);
-    people.slice().sort((a, b) => wide(b) - wide(a)).forEach((person, k) => (sorted[upright[k].i] = person));
-    return [people, sorted];
+  // —— Everybody of an event, in the free view ————————————————————————————————
+
+  // What is worse than what. A text that touches something cannot be read; the rest is a matter of taste
+  const BAD = { names: 1000, text: 500, hidden: 300, foreign: 220, crossing: 160, angle: 45, order: 190, own: 14 };
+  const SPOTS = { any: [0.5, 0.42, 0.58, 0.34, 0.66], near: [0.3, 0.36, 0.24, 0.42], far: [0.7, 0.64, 0.76, 0.58] };
+
+  const WORK = 600000; // comparisons, so that a crowd does not hold up a tablet: about a quarter of a second on a computer
+
+  const middleOf = (box) => ({ x: (box.left + box.right) / 2, y: (box.top + box.bottom) / 2 });
+  const turn = (a, b, c) => (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+  const meet = (a, b, c, d) => turn(a, b, c) > 0 !== turn(a, b, d) > 0 && turn(c, d, a) > 0 !== turn(c, d, b) > 0;
+
+  /**
+   * Places people and the texts of their links in a room, all at once. A text always stands on its
+   * own line. Starts from a few orders and moves one person at a time while that is better.
+   */
+  function search(people, links, size, starts, work) {
+    const n = people.length;
+    const cols = Math.max(2, Math.min(9, Math.round(size.width / 85)));
+    const rows = Math.max(2, Math.min(13, Math.round(size.height / 62)));
+    const ideal = Math.sqrt((size.width * size.height) / Math.max(n, 2)) * 0.95;
+    const linksOf = people.map((_, i) => links.filter((link) => link.a === i || link.b === i));
+    const seats = people.map(({ box }) => {
+      const free = [];
+      const across = Math.max(0, size.width - (box.right - box.left));
+      const down = Math.max(0, size.height - (box.bottom - box.top));
+      for (let r = 0; r < rows; r += 1) {
+        for (let c = 0; c < cols; c += 1) free.push({ x: (across * c) / (cols - 1) - box.left, y: (down * r) / (rows - 1) - box.top });
+      }
+      return free;
+    });
+
+    const run = (start) => {
+      const at = new Array(n).fill(null);
+      const names = new Array(n).fill(null);
+      const texts = new Map(links.map((link) => [link, []]));
+      const isThere = (link) => at[link.a] && at[link.b];
+
+      /** What is wrong with person `i` standing at `spot`, and where the texts of their links would go. */
+      const judge = (i, spot) => {
+        work.left -= n + links.length * (1 + linksOf[i].length);
+        const name = placeBox(people[i].box, spot.x, spot.y);
+        const here = middleOf(name);
+        let cost = 0;
+        let broken = 0;
+        const add = (kind, times = 1) => {
+          cost += BAD[kind] * times;
+          if (kind === "names" || kind === "text" || kind === "hidden" || kind === "foreign") broken += times;
+        };
+        const own = linksOf[i].filter((link) => at[link.a === i ? link.b : link.a]);
+        for (let j = 0; j < n; j += 1) {
+          if (j === i || !at[j]) continue;
+          if (touches(name, names[j])) add("names");
+          const there = middleOf(names[j]);
+          const away = Math.hypot(here.x - there.x, here.y - there.y) / ideal;
+          if (own.some((link) => link.a === j || link.b === j)) cost += 26 * Math.abs(away - 0.95);
+          else if (away < 1.6) cost += 30 * (1.6 - away) ** 2;
+        }
+        links.forEach((link) => {
+          if (link.a === i || link.b === i || !isThere(link)) return;
+          if (crosses(at[link.a], at[link.b], name)) add("hidden");
+          texts.get(link).forEach(({ box }) => touches(box, name) && add("text"));
+        });
+        const placed = [];
+        const ways = own.map((link) => {
+          const j = link.a === i ? link.b : link.a;
+          return { link, j, from: link.a === i ? spot : at[j], to: link.a === i ? at[j] : spot };
+        });
+        ways.forEach(({ link, j, from, to }, k) => {
+          const high = link.a === i ? spot.y : at[j].y;
+          const low = link.a === i ? at[j].y : spot.y;
+          if (link.up && (link.up === "a" ? low - high : high - low) < 45) add("order");
+          if (link.level) cost += Math.min(70, Math.abs(high - low) * 0.25);
+          if (crosses(from, to, { ...name, left: name.left + 26 })) add("own");
+          if (crosses(from, to, { ...names[j], left: names[j].left + 26 })) add("own");
+          for (let other = 0; other < n; other += 1) {
+            if (other !== i && other !== j && at[other] && crosses(from, to, names[other])) add("hidden");
+          }
+          links.forEach((other) => {
+            if (other === link || !isThere(other) || other.a === i || other.b === i) return;
+            if (other.a !== j && other.b !== j && meet(from, to, at[other.a], at[other.b])) add("crossing");
+            texts.get(other).forEach(({ box }) => crosses(from, to, box) && add("foreign"));
+          });
+          // Two lines leaving somebody almost together read as one
+          const heading = Math.atan2(at[j].y - spot.y, at[j].x - spot.x);
+          ways.slice(k + 1).forEach((next) => {
+            const gap = Math.abs(Math.atan2(at[next.j].y - spot.y, at[next.j].x - spot.x) - heading);
+            const angle = Math.min(gap, 2 * Math.PI - gap);
+            if (angle < 0.5) add("angle", (0.5 - angle) * 2);
+          });
+        });
+        const marks = ways.flatMap(({ link, j, from, to }) =>
+          link.labels.map((label) => {
+            let best = null;
+            SPOTS[label.side].forEach((part, rank) => {
+              const x = from.x + (to.x - from.x) * part;
+              const y = from.y + (to.y - from.y) * part;
+              const box = { left: x - label.width / 2, right: x + label.width / 2, top: y - label.height / 2, bottom: y + label.height / 2 };
+              let over = touches(box, name) ? 1 : 0;
+              for (let other = 0; other < n; other += 1) if (other !== i && at[other] && touches(box, names[other])) over += 1;
+              placed.forEach((mark) => { if (touches(mark.box, box)) over += 1; });
+              let foreign = 0;
+              links.forEach((other) => {
+                if (other === link) return;
+                const way = ways.find((one) => one.link === other);
+                if (!way && !isThere(other)) return;
+                if (!way) texts.get(other).forEach((mark) => { if (touches(mark.box, box)) over += 1; });
+                if (crosses(way ? way.from : at[other.a], way ? way.to : at[other.b], box)) foreign += 1;
+              });
+              const outside = box.left < -6 || box.right > size.width + 6 || box.top < -6 || box.bottom > size.height + 6 ? 1 : 0;
+              const bad = (over + outside) * BAD.text + foreign * BAD.foreign + rank;
+              if (!best || bad < best.bad) best = { link, label, part, box, bad, broken: over + outside + foreign };
+            });
+            cost += best.bad;
+            broken += best.broken;
+            placed.push(best);
+            return best;
+          })
+        );
+        return { cost, broken, marks };
+      };
+      const put = (i, spot, { marks }) => {
+        at[i] = spot;
+        names[i] = placeBox(people[i].box, spot.x, spot.y);
+        linksOf[i].forEach((link) => texts.set(link, marks.filter((mark) => mark.link === link)));
+      };
+      const bestSeat = (i, now) => {
+        let best = now;
+        seats[i].forEach((spot) => {
+          const found = { spot, ...judge(i, spot) };
+          if (!best || found.cost < best.cost - 1) best = found;
+        });
+        return best;
+      };
+
+      const stand = (i, spot) => put(i, spot, judge(i, spot));
+      const costOf = (i, j) => judge(i, at[i]).cost + judge(j, at[j]).cost;
+      const exchange = (i, j) => {
+        const [one, two] = [at[i], at[j]];
+        const before = costOf(i, j);
+        const inside = (k, { x, y }) => ({ x: Math.min(Math.max(x, -people[k].box.left), size.width - people[k].box.right), y });
+        const swap = (a, b) => {
+          at[i] = null; // neither is in the way of the other meanwhile
+          stand(j, b);
+          stand(i, a);
+          stand(j, b);
+        };
+        swap(inside(i, two), inside(j, one));
+        if (costOf(i, j) < before - 1) return true;
+        swap(one, two);
+        return false;
+      };
+
+      start.order.forEach((i) => {
+        const share = start.shares?.get(people[i].id);
+        const seat = share && seats[i].reduce((best, spot) => {
+          const far = (one) => Math.hypot(one.x - share.x * size.width, one.y - share.y * size.height);
+          return far(spot) < far(best) ? spot : best;
+        });
+        const found = seat ? { spot: seat, ...judge(i, seat) } : bestSeat(i, null);
+        put(i, found.spot, found);
+      });
+      for (let pass = 0; pass < 5; pass += 1) {
+        let isBetter = false;
+        for (let i = 0; i < n; i += 1) {
+          const now = { spot: at[i], ...judge(i, at[i]) };
+          put(i, now.spot, now);
+          if (start.shares?.has(people[i].id) && !now.broken && now.cost < BAD.crossing) continue; // who stands well stays
+          const best = bestSeat(i, now);
+          if (best.spot === now.spot) continue;
+          put(i, best.spot, best);
+          isBetter = true;
+        }
+        // Two people may each be well only where the other one is
+        if (!start.shares) for (let i = 0; i < n; i += 1) for (let j = i + 1; j < n && work.left > 0; j += 1) isBetter = exchange(i, j) || isBetter;
+        if (!isBetter || work.left < 0) break;
+      }
+      const ends = people.map((_, i) => judge(i, at[i]));
+      return { at, names, texts, cost: ends.reduce((sum, end) => sum + end.cost, 0) / 2, broken: ends.reduce((sum, end) => sum + end.broken, 0) };
+    };
+    const first = run(starts[0]);
+    // A new name must not send everybody elsewhere
+    if (starts[0].shares && !first.broken) return first;
+    return [first, ...starts.slice(1).map((start) => (work.left > 0 ? run(start) : first))].reduce((best, one) => (one.broken < best.broken || (one.broken === best.broken && one.cost < best.cost) ? one : best));
   }
 
   /**
-   * People around one of them, each as near as the names and the texts of the links allow: one
-   * long text must not push everybody away. Chooses the directions that show them largest.
-   * @param hub    {box}  the name of the person in the middle, relative to their pin
-   * @param people [{id, box, labels: [{id, width, height, side: "near"|"far"|"any"}]}]
+   * The people of an event in the free view, as large as the room allows.
+   * @param people [{id, box}]  the name of each, relative to their pin
+   * @param links  [{from, to, up, level, labels: [{id, width, height, side}]}]  one for two people.
+   *   `up`: the id of the parent, who stands above; `level`: side by side, as a couple;
+   *   `side`: "near" `from`, "far" from it, or "any"
    * @param room   {width, height} of the view, in pixels
-   * @param pairs  [[id, id]] people linked to each other: side by side, their line passes over nobody
-   * @returns {{spots: Map<string, {x, y}>, along: Map<*, number>, scale: number}} relative to the pin in the middle
+   * @param before the `shares` of the last arrangement: who was there stays about there
+   * @returns {{spots: Map<string, {x, y}>, along: Map<*, number>, boxes: object[], shares: Map<string, {x, y}>}}
    */
-  function around(hub, people, room, { max = 1.6, pairs = [] } = {}) {
-    let best = null;
-    const n = people.length;
-    const turns = n === 5 ? RING.turns / 2 : RING.turns; // five people already have 120 orders
-    for (let turn = 0; turn < turns; turn += 1) {
-      const slots = people.map((_, i) => -Math.PI / 2 + (2 * Math.PI * (i + turn / turns)) / n);
-      orders(people, slots).forEach((order) => {
-        const taken = [hub.box];
-        const free = (box) => !taken.some((other) => touches(box, other));
-        const spots = new Map();
-        const along = new Map();
-        let length = 0;
-        let missed = 0;
-        order.forEach((person, i) => {
-          const at = (part, reach) => [Math.cos(slots[i]) * reach * part, Math.sin(slots[i]) * reach * part];
-          let done = null;
-          for (let reach = RING.near; !done; reach += RING.step) {
-            const last = reach + RING.step > RING.far;
-            const name = placeBox(person.box, ...at(1, reach));
-            if (!free(name) && !last) continue;
-            const boxes = [{ ...name, names: [person.id] }];
-            const marks = [];
-            const fits = person.labels.every((label) => {
-              const half = { left: -label.width / 2, right: label.width / 2, top: -label.height / 2, bottom: label.height / 2 };
-              const part = ALONG[label.side].find((candidate) => {
-                const box = placeBox(half, ...at(candidate, reach));
-                return free(box) && !boxes.some((other) => touches(box, other));
-              });
-              if (part === undefined && !last) return false;
-              if (part === undefined) missed += 1;
-              marks.push([label.id, part ?? ALONG[label.side][0]]);
-              boxes.push(placeBox(half, ...at(part ?? ALONG[label.side][0], reach)));
-              return true;
-            });
-            if (fits || last) done = { reach, boxes, marks };
-          }
-          const [x, y] = at(1, done.reach);
-          spots.set(person.id, { x, y });
-          done.marks.forEach(([id, part]) => along.set(id, part));
-          taken.push(...done.boxes);
-          length += done.reach;
-        });
-        const width = Math.max(...taken.map((box) => box.right)) - Math.min(...taken.map((box) => box.left));
-        const height = Math.max(...taken.map((box) => box.bottom)) - Math.min(...taken.map((box) => box.top));
-        const scale = Math.min(max, room.width / width, room.height / height);
-        // As large as possible first; then close together. The first order found wins a tie.
-        const over = pairs.reduce((sum, [a, b]) => {
-          const [from, to] = [spots.get(a), spots.get(b)];
-          return sum + taken.filter((box) => !box.names?.includes(a) && !box.names?.includes(b) && crosses(from, to, box)).length;
-        }, 0);
-        const score = scale - length / n / 4000 - missed - over * 0.12;
-        if (!best || score > best.score + 0.03) best = { spots, along, scale, score };
-      });
+  function arrange(people, links, room, { min = 0.45, max = 1.5, before = null } = {}) {
+    const index = new Map(people.map((person, i) => [person.id, i]));
+    const ties = links.map((link) => ({
+      a: index.get(link.from),
+      b: index.get(link.to),
+      up: link.up == null ? "" : link.up === link.from ? "a" : "b",
+      level: Boolean(link.level),
+      labels: link.labels || [],
+    }));
+    const degree = people.map((_, i) => ties.filter((tie) => tie.a === i || tie.b === i).length);
+    // Family by family, each from the one with the most links
+    const order = [];
+    const visit = (i) => {
+      if (order.includes(i)) return;
+      order.push(i);
+      ties.filter((tie) => tie.a === i || tie.b === i).map((tie) => (tie.a === i ? tie.b : tie.a)).sort((a, b) => degree[b] - degree[a] || a - b).forEach(visit);
+    };
+    people.map((_, i) => i).sort((a, b) => degree[b] - degree[a] || a - b).forEach(visit);
+    // Few people: many beginnings, as each of them may end in a different arrangement
+    const turned = (k) => ({ order: [...order.slice(k), ...order.slice(0, k)] });
+    const starts = [{ order }, { order: [...order].reverse() }, ...(people.length <= 9 ? order.slice(1).map((_, k) => turned(k + 1)) : [])];
+    const known = before ? people.filter(({ id }) => before.has(id)).length : 0;
+    if (known && known >= people.length / 2) {
+      const isKnown = (i) => before.has(people[i].id);
+      starts.unshift({ order: [...order.filter(isKnown), ...order.filter((i) => !isKnown(i))], shares: before });
     }
-    return best ? { spots: best.spots, along: best.along, scale: best.scale } : { spots: new Map(), along: new Map(), scale: max };
+
+    const area = (box) => (box.right - box.left + 16) * (box.bottom - box.top + 16);
+    const needed = people.reduce((sum, { box }) => sum + area(box), 0) + ties.reduce((sum, { labels }) => sum + labels.reduce((all, one) => all + (one.width + 16) * (one.height + 16), 0), 0);
+    let scale = Math.max(min, Math.min(max, Math.sqrt((room.width * room.height) / (needed * 2.6 * Math.max(1, ties.length / people.length)))));
+    const work = { left: WORK };
+    let best = null;
+    for (;;) {
+      const size = { width: room.width / scale, height: room.height / scale };
+      const found = { ...search(people, ties, size, work.left < WORK / 2 ? starts.slice(0, 1) : starts, work), size };
+      // One text in the way is better than everything a good deal smaller
+      found.value = scale - found.broken * 0.05;
+      if (!best || found.value > best.value) best = found;
+      if (!found.broken || scale <= min || work.left < 0) break;
+      scale = Math.max(min, scale / (found.broken > 6 ? 1.35 : 1.16));
+    }
+    const along = new Map();
+    const boxes = [...best.names];
+    best.texts.forEach((marks) => marks.forEach((mark) => {
+      along.set(mark.label.id, mark.part);
+      boxes.push(mark.box);
+    }));
+    return {
+      spots: new Map(people.map(({ id }, i) => [id, best.at[i]])),
+      shares: new Map(people.map(({ id }, i) => [id, { x: best.at[i].x / best.size.width, y: best.at[i].y / best.size.height }])),
+      along,
+      boxes,
+      broken: best.broken,
+    };
   }
 
-  return { gather, viewOf, boxOf, overlap, around };
+  return { gather, viewOf, boxOf, overlap, arrange };
 });

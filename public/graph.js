@@ -5,6 +5,8 @@ let allLinks = [];
 let simulation;
 let lastFocusedNode = null;
 let lastFocusedLink = null;
+/** The link that a click or a tap keeps highlighted, without opening its sheet: the ids of its two people. */
+let heldLink = null;
 /** When a character is pinned: normal depth neighborhood, or immediate family nucleus. */
 let focusScope = "depth"; // "depth" | "nucleus"
 /** Sub-filter while focusScope === "nucleus". */
@@ -659,6 +661,7 @@ function emphasizeNarrativeCast(ids, { duration = 160 } = {}) {
     return;
   }
   activeNarrativeCast = cast.size ? cast : null;
+  heldLink = null;
   if (!cast.size) {
     if (!isSelectionPinned() && !activeHover) clearGraphEmphasis(duration);
     return;
@@ -708,10 +711,55 @@ function syncNarrativeCastFromTime({ force = false } = {}) {
   window.PlacesMap?.refresh();
 }
 
+/** The last arrangement of an event: the same one again for the same question, and a start for the next. */
+let castArrangement = { key: "", shares: null, placed: null };
+
+/** Where the people of the event stand in the free view, and their texts on the lines. */
+function arrangeCast(cast, room) {
+  const isCast = new Set(cast.map((n) => n.id));
+  const pairs = new Map();
+  (allLinks || []).forEach((l) => {
+    const { sourceId, targetId } = linkEnds(l);
+    if (sourceId === targetId || !isCast.has(sourceId) || !isCast.has(targetId)) return;
+    const key = chapterPairKey(l);
+    if (!pairs.has(key)) pairs.set(key, { from: sourceId, to: targetId, labels: [] });
+    const pair = pairs.get(key);
+    if (l.type === "family" && l.relation === "Parent") pair.up = sourceId;
+    if (l.type === "family" && (l.relation === "Spouse" || l.relation === "Sibling")) pair.level = true;
+  });
+  d3.selectAll("g.chapter-link-label").each(function (d) {
+    const pair = pairs.get(chapterPairKey(d));
+    if (!pair) return;
+    // "along" goes from the source of the line that is drawn
+    const { sourceId, targetId } = linkEnds(d._chapterPathLink || d);
+    Object.assign(pair, { from: sourceId, to: targetId });
+    const own = d._chapterAlong;
+    pair.labels.push({ id: d, ...linkTextSize(d, this), side: own == null ? "any" : own < 0.5 ? "near" : "far" });
+  });
+  const people = [...cast].sort((a, b) => String(a.id).localeCompare(String(b.id))).map((n) => ({ id: n.id, box: focusNameBox(n, 0, 0) }));
+  const links = [...pairs].sort(([a], [b]) => a.localeCompare(b)).map(([, pair]) => pair);
+  const size = (value) => Math.round(value / 8);
+  const key = JSON.stringify([
+    size(room.width),
+    size(room.height),
+    people.map(({ id, box }) => [id, size(box.right)]),
+    links.map(({ labels, ...link }) => [link, labels.map((label) => [label.side, size(label.width)])]),
+  ]);
+  if (castArrangement.key === key) {
+    // Drawn again since: the same texts are other objects now
+    const old = [...castArrangement.placed.along.values()];
+    const labels = links.flatMap((link) => link.labels);
+    return { ...castArrangement.placed, along: new Map(labels.map((label, i) => [label.id, old[i]])) };
+  }
+  const placed = FocusLayout.arrange(people, links, room, { before: castArrangement.shares });
+  castArrangement = { key, shares: placed.shares, placed };
+  return placed;
+}
+
 /**
  * Bring the people of the current event next to each other in the middle of the view. The others
- * are hidden meanwhile, so they take no room. In the free view the event's people stand around the
- * one with the most links among them; in the layered views they keep their order in time.
+ * are hidden meanwhile, so they take no room. In the free view they fill it, each text on its own
+ * line (`FocusLayout.arrange`); in the layered views they keep their order in time.
  */
 function frameNarrativeCast() {
   if (getLayoutMode() === "map" || isSelectionPinned()) return;
@@ -751,53 +799,26 @@ function frameNarrativeCast() {
     focusFanActive = true;
     slidePeopleTo(spots, axis);
   } else {
-    const links = new Map(cast.map((n) => [n.id, new Set()]));
-    (allLinks || []).forEach((l) => {
-      const { sourceId, targetId } = linkEnds(l);
-      if (sourceId === targetId || !links.has(sourceId) || !links.has(targetId)) return;
-      links.get(sourceId).add(targetId);
-      links.get(targetId).add(sourceId);
-    });
-    // Somebody of the event stays in the middle, and people named later come last, so that a new
-    // name disturbs the others as little as possible
-    const ofEvent = narrativeCastIds(momentAtTime(currentNarrative, currentNarrativeTime));
-    const main = cast.filter((n) => ofEvent.has(n.id));
-    const hub = (main.length ? main : cast).reduce((best, n) => (links.get(n.id).size > links.get(best.id).size ? n : best));
-    const linked = (n) => links.get(hub.id).has(n.id);
-    const order = [...activeNarrativeCast];
-    const around = cast
-      .filter((n) => n !== hub)
-      .sort(
-        (a, b) =>
-          ofEvent.has(b.id) - ofEvent.has(a.id) || linked(b) - linked(a) || order.indexOf(a.id) - order.indexOf(b.id)
-      );
-    const center = { x: homeX(hub), y: homeY(hub) };
-    const spots = new Map([[hub.id, center]]);
     d3.selection().interrupt("focus-fan");
     clearFocusLinkLanes();
     clearFocusLabelPlaces();
-    if (around.length) {
-      assignFocusAssoLanes(focusDirectNeighborIds(hub.id).assoLinks, around);
-      const texts = focusRelationLabels(hub.id);
-      const ring = FocusLayout.around(
-        { box: focusNameBox(hub, 0, 0) },
-        around.map((n) => ({
-          id: n.id,
-          box: focusNameBox(n, 0, 0),
-          labels: texts.filter((text) => text.otherId === n.id).map((text) => ({ id: text, ...text.size, side: text.side })),
-        })),
-        { width: frame.box.width - 48, height: frame.bottom - frame.top - 24 },
-        { pairs: around.flatMap((n, i) => around.slice(i + 1).filter((m) => links.get(n.id).has(m.id)).map((m) => [n.id, m.id])) }
-      );
-      ring.spots.forEach((spot, id) => spots.set(id, { x: center.x + spot.x, y: center.y + spot.y }));
-      ring.along.forEach((along, text) => {
-        text.datum._focusLabelPlace = { along: text.fromSource ? along : 1 - along, dx: 0, dy: 0, scale: 1 };
-      });
-    }
-    focusFanEgoId = hub.id; // its links are straight, as around a selected person
+    const placed = arrangeCast(cast, { width: frame.box.width - 48, height: frame.bottom - frame.top - 24 });
+    // Any fixed point will do: the view comes to it
+    const origin = { x: d3.mean(allNodes, homeX), y: d3.mean(allNodes, homeY) };
+    const spots = new Map();
+    placed.spots.forEach((spot, id) => spots.set(id, { x: origin.x + spot.x, y: origin.y + spot.y }));
+    placed.along.forEach((along, label) => {
+      label._focusLabelPlace = { along, dx: 0, dy: 0, scale: 1 };
+    });
+    focusFanEgoId = EVERYBODY;
     focusFanProgress = 0;
     focusFanActive = true;
-    boxes = cast.map((n) => focusNameBox(n, spots.get(n.id).x, spots.get(n.id).y));
+    boxes = placed.boxes.map((box) => ({
+      left: box.left + origin.x,
+      right: box.right + origin.x,
+      top: box.top + origin.y,
+      bottom: box.bottom + origin.y,
+    }));
     slidePeopleTo(spots, { a: 1, b: 0 });
   }
   const middle = {
@@ -2200,6 +2221,7 @@ function isChapterScope() {
 let focusFanActive = false;
 /** Character at the hub of the fan, and how far it is open (0 = home, 1 = open). */
 let focusFanEgoId = null;
+const EVERYBODY = "*"; // no hub: all the lines are straight
 let focusFanProgress = 0;
 
 function snapshotHomePositionsIfNeeded() {
@@ -4227,6 +4249,7 @@ function graphCaptionY() {
 }
 
 let chapterLinkShown = null;
+let chapterLinkFaint = null;
 
 function chapterLinkLabelVisible(link) {
   const pairLinks = link?._chapterPairLinks || [link];
@@ -4238,9 +4261,11 @@ function chapterLinkLabelVisible(link) {
 }
 
 function syncChapterLinkLabelVisibility() {
-  d3.selectAll("g.chapter-link-label").style("opacity", (d) =>
-    chapterLinkLabelVisible(d) ? 1 : 0
-  );
+  d3.selectAll("g.chapter-link-label").each(function (d) {
+    const isVisible = chapterLinkLabelVisible(d);
+    const isFaint = !isVisible && Boolean(chapterLinkFaint?.(drawnLink(d)));
+    d3.select(this).style("opacity", isVisible ? 1 : isFaint ? 0.4 : 0).style("pointer-events", isVisible || isFaint ? "all" : "none");
+  });
 }
 
 /**
@@ -4309,7 +4334,7 @@ function chapterStraightLinkSample(link, linkEndNode, along) {
 }
 
 // Keep each relation label on its drawn curve, then slide it only as far as
-// needed to clear nearby names and other labels. Costly: once per graph build,
+// needed to clear nearby names and other labels, without leaving its line. Costly: once per graph build,
 // never while nodes move (see chapterLinkLabelTransform).
 function placeChapterLinkLabels(labelSelection, nodes, linkEndNode, sampleLink, linkSamplers) {
   if (!labelSelection) return;
@@ -4369,7 +4394,7 @@ function placeChapterLinkLabels(labelSelection, nodes, linkEndNode, sampleLink, 
     const anchors =
       preferred != null
         ? [preferred, Math.max(0.12, preferred - 0.06), Math.min(0.88, preferred + 0.06)]
-        : [0.5, 0.34, 0.66, 0.22, 0.78, 0.42, 0.58];
+        : [0.5, 0.42, 0.58, 0.34, 0.66, 0.27, 0.73, 0.2, 0.8];
     const candidates = [];
     anchors.forEach((along, alongIndex) => {
       const sample = sampleAt(pathLink, along);
@@ -4378,8 +4403,8 @@ function placeChapterLinkLabels(labelSelection, nodes, linkEndNode, sampleLink, 
       const nx = -sample.ty / tangent;
       const ny = sample.tx / tangent;
       const offsets = item.link._chapterPreferAbove
-        ? [22, 36, 16, 48, -22]
-        : [0, 16, -16, 32, -32, 50, -50, 68, -68, 86, -86];
+        ? [14, 18, 0]
+        : [0, 12, -12]; // always touching its own line, or it reads as the text of another
       const above = ny <= 0 ? 1 : -1;
       offsets.forEach((offset) => {
         const point = item.link._chapterPreferAbove
@@ -5485,7 +5510,7 @@ function createGraph(data) {
     .on("click", (event) => {
       if (event.defaultPrevented) return;
       event.stopPropagation();
-      clearGraphSelection();
+      leaveSelection();
     });
   const container = zoomRoot.append("g").attr("class", "graph-root");
   let zoomPanMoved = false;
@@ -5533,7 +5558,7 @@ function createGraph(data) {
   svg.on("click.clearFocus", (event) => {
     if (event.defaultPrevented || zoomPanMoved) return;
     // Node / link handlers stopPropagation; anything else is empty canvas
-    clearGraphSelection();
+    leaveSelection();
   });
 
   // Side axis for layered layouts (years or generations)
@@ -5755,7 +5780,7 @@ function createGraph(data) {
     if (chapterView && !isLayeredLayout(layoutMode)) {
       // Edges of the focused character straighten as the ring opens
       const spoke =
-        focusFanEgoId && (src.id === focusFanEgoId || tgt.id === focusFanEgoId);
+        focusFanEgoId && (focusFanEgoId === EVERYBODY || src.id === focusFanEgoId || tgt.id === focusFanEgoId);
       return chapterLinkPath(
         src,
         tgt,
@@ -6517,6 +6542,7 @@ function emphasizeNodePair(aId, bId, { duration = 80, raise = false } = {}) {
     // Pair hover should show the connecting edge even if depth-filtered
     revealKeptLinks: true,
     pairHighlight: true,
+    faintOthers: !isSelectionPinned(),
   });
 }
 
@@ -6670,6 +6696,64 @@ function applyLinkHoverPreview(d, tooltip, event) {
   return true;
 }
 
+/** The line behind what was touched: itself, or that of a text. */
+const drawnLink = (d) => d._chapterPathLink || d;
+
+/** Keep a link highlighted, with what it means. The same one again lets it go. */
+function holdLink(d, tooltip, event) {
+  const ends = linkEnds(d);
+  if (heldLink && linkKeepBetween(...heldLink)(d)) return letGoLink();
+  cancelHoverRestore();
+  activeHover = null;
+  lastFocusedLink = null;
+  heldLink = [ends.sourceId, ends.targetId];
+  showLinkHoverTooltip(d, tooltip);
+  placeTooltipBeside(tooltip, heldLink, event);
+  emphasizeNodePair(...heldLink, { duration: 120, raise: false });
+}
+
+/** A click on an empty spot: one step back at a time. */
+function leaveSelection() {
+  if (heldLink) letGoLink();
+  else clearGraphSelection();
+}
+
+/** Beside what it explains: the two people and the text of their link stay in sight. */
+function placeTooltipBeside(tooltip, [a, b], event) {
+  const el = tooltip.node();
+  const isOf = (d) => d.id === a || d.id === b;
+  const boxes = [
+    ...d3.selectAll(".node-label-root, .node").filter(isOf).nodes(),
+    ...d3.selectAll("g.chapter-link-label").filter((d) => linkKeepBetween(a, b)(d)).nodes(),
+  ].map((node) => node.getBoundingClientRect());
+  const { offsetWidth: width, offsetHeight: height } = el;
+  const from = pointerPageXY(event);
+  const across = Math.max(8, window.innerWidth - width - 8);
+  const down = Math.max(8, window.innerHeight - height - 8);
+  let best = null;
+  for (let i = 0; i <= 12; i += 1) {
+    for (const left of [8, (8 + across) / 2, across]) {
+      const top = 8 + ((down - 8) * i) / 12;
+      const covered = boxes.reduce((sum, box) => {
+        const wide = Math.min(left + width, box.right + 8) - Math.max(left, box.left - 8);
+        const high = Math.min(top + height, box.bottom + 8) - Math.max(top, box.top - 8);
+        return sum + (wide > 0 && high > 0 ? wide * high : 0);
+      }, 0);
+      const cost = covered + Math.hypot(left + width / 2 - from.pageX, top + height / 2 - from.pageY) / 10;
+      if (!best || cost < best.cost) best = { left, top, cost };
+    }
+  }
+  tooltip.style("left", `${best.left}px`).style("top", `${best.top}px`);
+}
+
+function letGoLink() {
+  heldLink = null;
+  activeHover = null;
+  cancelHoverRestore();
+  d3.selectAll(".tooltip").style("display", "none");
+  restorePersistentEmphasis();
+}
+
 function clearHoverPreview(tooltip) {
   if (
     activeHover?.kind === "node" ||
@@ -6713,9 +6797,9 @@ function guardFocusedPairHover(tooltip, event) {
     // Different node (including ego): mouseenter handler switches the preview
     return;
   }
-  const linkEl = onLink && el?.closest?.("path.link-hit");
+  const linkEl = onLink && el?.closest?.("path.link-hit, g.chapter-link-label");
   if (linkEl) {
-    const { sourceId, targetId } = linkEnds(d3.select(linkEl).datum());
+    const { sourceId, targetId } = linkEnds(drawnLink(d3.select(linkEl).datum()));
     if (activeHover.key === `${sourceId}→${targetId}`) return;
   }
   endFocusedPairHover(tooltip);
@@ -6890,6 +6974,13 @@ function syncHitPointerEvents(keepLink, locked, revealKeptLinks = false) {
     });
 }
 
+/** The other links in view while one is highlighted: they stay in sight, faintly, and can be touched. */
+function othersInView(keepLink) {
+  const isCast = (id) => activeNarrativeCast?.has(id);
+  const isShown = isEventView() ? (l) => isCast(linkEnds(l).sourceId) && isCast(linkEnds(l).targetId) : isLinkInDepth;
+  return (l) => !keepLink(l) && isShown(l);
+}
+
 function emphasizeGraph({
   nodeIds = null,
   linkKeep = null,
@@ -6900,7 +6991,9 @@ function emphasizeGraph({
   revealKeptLinks = false,
   pairHighlight = false,
   snapLinks = false,
+  faintOthers = false,
 } = {}) {
+  const isFaint = faintOthers && othersInView(linkKeep);
   // Passing over somebody of the event keeps the others hidden; selecting somebody does not
   if (!activeNarrativeCast?.size || isSelectionPinned()) graphSvg?.classed("is-event-view", false);
   const keepNode = nodeIds ? (id) => nodeIds.has(id) : () => true;
@@ -6969,6 +7062,7 @@ function emphasizeGraph({
   }
 
   chapterLinkShown = linkHot;
+  chapterLinkFaint = isFaint || null;
   syncChapterLinkLabelVisibility();
 
   d3.selectAll(".link-hit")
@@ -6982,6 +7076,11 @@ function emphasizeGraph({
     locked || isSelectionPinned(),
     revealKeptLinks
   );
+  d3.selectAll(".link, .link-hit").classed("is-faint", (l) => Boolean(isFaint) && isFaint(l));
+  if (isFaint) {
+    d3.selectAll(".link, .link-hit").filter(isFaint).classed("is-depth-hidden", false).classed("is-dimmed", false).attr("stroke-opacity", 1);
+    d3.selectAll(".link-hit").filter(isFaint).style("pointer-events", "stroke");
+  }
 
   if (raise) {
     // Raise inside each layer only: the layers themselves never change order
@@ -7091,6 +7190,8 @@ function clearGraphEmphasis(duration = 160) {
     isLinkInDepth(l) ? "stroke" : "none"
   );
   chapterLinkShown = null;
+  chapterLinkFaint = null;
+  d3.selectAll(".link, .link-hit").classed("is-faint", false);
   syncChapterLinkLabelVisibility();
   d3.selectAll(".node circle, .node text")
     .interrupt()
@@ -7132,6 +7233,11 @@ function restorePersistentEmphasis() {
       emphasizeFocusedNode(activeHover.id, { duration: 80 });
       return;
     }
+  }
+
+  if (heldLink) {
+    emphasizeNodePair(...heldLink, { duration: 120, raise: false });
+    return;
   }
 
   if (lastFocusedNode) {
@@ -7189,6 +7295,8 @@ function enrichLinkTooltips() {
     }
     cancelHoverRestore();
     activeHover = null;
+    heldLink = null;
+    tooltip.style("display", "none");
     const ends = linkEnds(d);
     lastFocusedLink = d;
     lastFocusedNode = null;
@@ -7204,16 +7312,6 @@ function enrichLinkTooltips() {
       );
     });
     if (resolvedLink) lastFocusedLink = resolvedLink;
-    console.log("[edit-link] focus link:", {
-      sourceId: ends.sourceId,
-      targetId: ends.targetId,
-      relation: d.relation,
-      type: d.type,
-      lastFocusedLinkId: lastFocusedLink && lastFocusedLink.id,
-      lastFocusedLinkEnds: lastFocusedLink && linkEnds(lastFocusedLink),
-      masterLinksCount: masterLinks().length,
-      masterLinksPairs: masterLinks().map((l) => ({ id: l.id, ends: linkEnds(l), relation: l.relation, type: l.type })),
-    });
 
     const { sourceId, targetId } = linkEnds(lastFocusedLink);
     const source =
@@ -7256,37 +7354,36 @@ function enrichLinkTooltips() {
     event.stopPropagation();
   };
 
-  d3.selectAll(".link-hit")
-    .on("mouseenter.hover", function (event, d) {
-      applyLinkHoverPreview(d, tooltip, event);
+  // A click or a tap highlights the link and says what it means; a right click or a long press
+  // opens its sheet. The text of a link is easier to touch than its line: it does the same.
+  d3.selectAll(".link-hit, g.chapter-link-label")
+    .on("mouseenter.hover", function (event, datum) {
+      applyLinkHoverPreview(drawnLink(datum), tooltip, event);
     })
-    .on("mousemove.hover", function (event, d) {
-      if (!isPinnedLink(d)) return;
+    .on("mousemove.hover", function (event, datum) {
+      if (!isPinnedLink(drawnLink(datum))) return;
       placeTooltipAtPointer(tooltip, event);
     })
-    .on("mouseleave.hover", function (event, d) {
-      if (!isPinnedLink(d) && isSelectionPinned()) return;
+    .on("mouseleave.hover", function (event, datum) {
+      if (!isPinnedLink(drawnLink(datum)) && isSelectionPinned()) return;
       // While a character is focused: close it and show their relations again
       if (lastFocusedNode && !lastFocusedLink) return endFocusedPairHover(tooltip);
       clearHoverPreview(tooltip);
     })
-    .on("touchstart.interact", function (event, d) {
+    .on("touchstart.interact", function (event, datum) {
+      const d = drawnLink(datum);
       if (event.touches && event.touches.length > 1) {
-        if (touchLongPressed) clearHoverPreview(tooltip);
         clearTouchTimer();
         touchStart = null;
         touchLongPressed = false;
         touchMoved = false;
         return;
       }
-      if (!isPinnedLink(d)) return;
+      if (!isPinnedLink(d) && !lastFocusedLink) return;
       const t = event.touches[0];
       touchStart = {
         x: t.clientX,
         y: t.clientY,
-        pageX: t.pageX,
-        pageY: t.pageY,
-        key: `${linkEnds(d).sourceId}→${linkEnds(d).targetId}`,
       };
       touchLongPressed = false;
       touchMoved = false;
@@ -7296,20 +7393,12 @@ function enrichLinkTooltips() {
         if (!touchStart) return;
         touchLongPressed = true;
         touchSuppressClick = true;
-        applyLinkHoverPreview(d, tooltip, {
-          pageX: touchStart.pageX,
-          pageY: touchStart.pageY,
-          clientX: touchStart.x,
-          clientY: touchStart.y,
-          touches: event.touches,
-          type: "touchstart",
-        });
+        openLinkFocus(event, d);
       }, LONG_PRESS_MS);
     })
     .on("touchmove.interact", function (event) {
       if (!touchStart) return;
       if (event.touches && event.touches.length > 1) {
-        if (touchLongPressed) clearHoverPreview(tooltip);
         clearTouchTimer();
         touchStart = null;
         touchLongPressed = false;
@@ -7323,14 +7412,10 @@ function enrichLinkTooltips() {
       ) {
         touchMoved = true;
         clearTouchTimer();
-        if (touchLongPressed) {
-          clearHoverPreview(tooltip);
-          touchLongPressed = false;
-        }
         touchStart = null;
       }
     })
-    .on("touchend.interact", function (event, d) {
+    .on("touchend.interact", function (event, datum) {
       clearTouchTimer();
       const wasLong = touchLongPressed;
       const wasTap = Boolean(touchStart) && !touchMoved && !wasLong;
@@ -7339,8 +7424,7 @@ function enrichLinkTooltips() {
       touchMoved = false;
 
       if (wasLong) {
-        event.preventDefault();
-        clearHoverPreview(tooltip);
+        event.preventDefault(); // the sheet is open
         touchSuppressClick = true;
         setTimeout(() => {
           touchSuppressClick = false;
@@ -7354,23 +7438,25 @@ function enrichLinkTooltips() {
         setTimeout(() => {
           touchSuppressClick = false;
         }, 400);
-        openLinkFocus(event, d);
+        holdLink(drawnLink(datum), tooltip, event);
       }
     })
     .on("touchcancel.interact", function () {
       clearTouchTimer();
-      if (touchLongPressed) clearHoverPreview(tooltip);
       touchStart = null;
       touchLongPressed = false;
       touchMoved = false;
     })
-    .on("click", function (event, d) {
-      if (touchSuppressClick) {
-        event.preventDefault();
-        event.stopPropagation();
-        return;
-      }
-      openLinkFocus(event, d);
+    .on("click", function (event, datum) {
+      event.stopPropagation();
+      if (touchSuppressClick) return event.preventDefault();
+      const d = drawnLink(datum);
+      if (isPinnedLink(d) || lastFocusedLink) holdLink(d, tooltip, event);
+    })
+    .on("contextmenu", function (event, datum) {
+      event.preventDefault();
+      // Touch screens send this too during a long press, which is counted above
+      if (!touchStart && !touchLongPressed && !touchSuppressClick) openLinkFocus(event, drawnLink(datum));
     });
 }
 
@@ -8753,6 +8839,7 @@ function focusNode(clickedNode, { redraw = true, arrange = true, frame = true } 
   pairHoverNeighborId = null;
   focusScope = "depth";
   nucleusKind = "all";
+  heldLink = null;
   const id = clickedNode?.id;
   const member = (window.allNodes || []).find((n) => n.id === id);
   const master = member || { ...clickedNode, kinBridge: true };
@@ -9187,6 +9274,7 @@ function clearGraphSelection() {
   clearTimeout(nodeClickTimer);
   nodeClickTimer = null;
   activeHover = null;
+  heldLink = null;
   pairHoverNeighborId = null;
   d3.selectAll("body > .tooltip, .tooltip, .link-tooltip").style(
     "display",

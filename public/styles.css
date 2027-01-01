@@ -1302,6 +1302,10 @@ body.live-companion-mode #libraryStatus {
   opacity: 0.06 !important;
 }
 
+.link.is-faint {
+  opacity: 0.25 !important;
+}
+
 .link.is-emphasized {
   stroke-opacity: 1 !important;
   stroke-width: 2.6px;
