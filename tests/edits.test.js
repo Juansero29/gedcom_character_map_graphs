@@ -147,6 +147,38 @@ test("names: a new main name, others added, taken out, and wanted again", (t) =>
   assert.ok(at(16).names(ann).includes("Ann"));
 });
 
+test("another name shows once the book has used it, and an edit does not lose the ones that wait", (t) => {
+  const { store, add, person, at, set } = library(t);
+  const ann = person("Ann");
+  ["The Weaver", "Ann the Great", "Queen Ann"].forEach((text) => add("name", { entity_id: ann, text, kind: "alias" }));
+  const met = (names, owner = ann) => store.insert({ name: "housekeeping", columns: ["owner", "key", "value"], rows: [[owner, "names_met", JSON.stringify({ names })]] });
+  assert.equal(at(1).shownNames(ann).length, 4, "nobody has searched the text");
+  const bea = person("Bea");
+  add("name", { entity_id: bea, text: "Bea the Bold", kind: "alias" });
+  met({ "the weaver": ["v1", 5, 0.5], "Queen Ann": ["v2", 3, 0] });
+  assert.deepEqual(at(16).shownNames(bea), ["Bea"], "not searched yet: late rather than early");
+  const shown = (chapter, story) => at(chapter, story).shownNames(ann);
+  assert.deepEqual([4, 5].map((chapter) => shown(chapter)), [["Ann"], ["Ann", "The Weaver"]]);
+  assert.deepEqual([shown(2, "v2"), shown(3, "v2")].map((names) => names.length), [2, 3], "a volume before is read");
+  assert.ok(![...Array(30).keys()].some((chapter) => shown(chapter, "v2").includes("Ann the Great")), "never in the book");
+  assert.equal(at(1).names(ann).length, 4, "nothing is taken out of the library");
+
+  set(ann, { aliases: ["The Weaver", "Annie"] }, 9);
+  assert.deepEqual(shown(16).sort(), ["Ann", "Annie", "The Weaver"]);
+  assert.ok(shown(3, "v2").includes("Queen Ann"), "the name that waited is still there");
+  set(ann, { aliases: ["The Weaver", "Annie", "Queen Ann"] }, 9);
+  assert.ok(shown(16).includes("Queen Ann"), "the reader knows it");
+  set(ann, { aliases: ["Annie", "Queen Ann"] }, 9);
+  assert.ok(!shown(16).includes("The Weaver"));
+
+  // Joined entities: what was met under either one counts
+  const mask = person("The mask");
+  add("name", { entity_id: mask, text: "Old Ann", kind: "alias" });
+  met({ "Old Ann": ["v1", 2, 0] }, mask);
+  add("link", { kind: "same", nature: "mistake", from_id: mask, to_id: ann });
+  assert.ok(shown(16).includes("Old Ann"));
+});
+
 test("a main name written by the tablet, or by a joined entity, gives way", (t) => {
   const { add, person, at, set } = library(t);
   const mask = person("The mask");

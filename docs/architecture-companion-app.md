@@ -298,6 +298,8 @@ Step F, **live since 31 December, at night** (before it: `data-2026-12-31-before
 
 **Daily copies, 1 January.** `model/backups.js` keeps one copy of `library.sqlite` a day, seven at most, in `data/backups`, and only when something was written. They head the list of earlier versions in the sync window, to look at. After an accident, stop the server, put one back as `data/library.sqlite` (alone, without `library.sqlite.last`), and start it: the tablet sends whatever came after.
 
+**What history tells before the story does, 1 January.** The AI knows how real people ended and what they were called later. A death shows only when the story has told it (`isToldDead` in `model/view.js`), another name only when the book has used it (`shownNames`): the tablet, which has the text, sends the place of each in `housekeeping`, key `names_met`. Hidden names never reach the browser, and nothing is removed from the library.
+
 **Decided by the reader for step E, 31 December:**
 
 - **Corrections.** When a role, a job or a description from an earlier chapter is changed, the page asks on saving: "Corriger partout" (from where the mistake was) or "À partir d'ici" (from where the reader is).

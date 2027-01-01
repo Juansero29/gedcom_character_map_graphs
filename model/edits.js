@@ -135,7 +135,7 @@ class Writer {
   /** `names`: all the other names, as the page shows them after the edit. `newMain`: one that became the main name. */
   setAliases(id, names, newMain = "") {
     const wanted = new Map(names.map(text).filter(Boolean).map((name) => [fold(name), name]));
-    const [main, ...others] = this.view.names(id);
+    const [main, ...others] = this.view.shownNames(id); // one that waits to be met is not taken out
     others
       .filter((name) => !wanted.has(fold(name)) && fold(name) !== fold(newMain))
       .forEach((name) => {
@@ -146,7 +146,9 @@ class Writer {
     wanted.forEach((name, key) => {
       if (shown.has(key)) return;
       this.allow(id, name);
-      const isWritten = this.nameRows(id).some((row) => row.kind !== "refused" && fold(row.text) === key);
+      // Hidden until the book uses it, but the reader knows it: then it is theirs, and shows
+      const isHidden = this.view.names(id).some((known) => fold(known) === key);
+      const isWritten = !isHidden && this.nameRows(id).some((row) => row.kind !== "refused" && fold(row.text) === key);
       if (!isWritten) this.add("name", { entity_id: this.view.one(id), text: name, kind: "alias", source: "reader", ...this.here });
     });
   }

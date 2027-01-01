@@ -55,6 +55,8 @@ test.before(async () => {
   const ann = person("Ann", "I0001");
   const bea = person("Bea", "I0002");
   const tom = person("Late Tom", "I0003", 9);
+  add("name", { entity_id: ann, text: "Ann the Great", kind: "alias" });
+  insert("housekeeping", { owner: ann, key: "names_met", value: JSON.stringify({ names: { "Ann the Great": ["s1", 9, 0] } }) });
   add("fact", { entity_id: ann, field: "role", value: "squire" }, 1);
   add("fact", { entity_id: ann, field: "role", value: "queen" }, 9);
   add("link", { kind: "tie", from_id: ann, to_id: bea, word_from: "rival" });
@@ -103,7 +105,7 @@ test("the page shows the rows, and nothing the reader has not reached", async ()
   const page = await bundle();
   assert.equal(page.revision, (await state()).revision);
   assert.match(record(page.ged, "@I0001@"), /1 NAME Ann\n[\s\S]*Rôle : squire/);
-  assert.ok(!JSON.stringify(page).match(/Late Tom|I0003|queen|Chapter 9|DEAT|1322/));
+  assert.ok(!JSON.stringify(page).match(/Late Tom|I0003|queen|Chapter 9|DEAT|1322|the Great/));
   assert.deepEqual(page.sidecar.people.I0001.told.role, { book_index: 1, chapter_index: 1, chapter_pct: 0 });
   assert.deepEqual(page.sidecar.books[0].chapters[0].narrative.moments.map((moment) => moment.label), ["They meet.", "They part."]);
 });

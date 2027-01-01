@@ -240,6 +240,27 @@ class View {
     });
   }
 
+  /**
+   * The names of a person that may be shown: the main one, and the others once the book has used them.
+   * The AI knows from history what somebody will be called later, and a name can tell the story as well
+   * as a date. The tablet, which has the text, says where each name is first met (`names_met`); what the
+   * reader wrote always shows. Somebody added since it last looked waits for the next time, late rather
+   * than early. A tablet that looks for no name at all hides none.
+   */
+  shownNames(id) {
+    const names = this.names(id);
+    const entity = this.one(id);
+    const met = this.once("names met", () => groupBy(this.table("housekeeping").filter(({ key }) => key === "names_met"), ({ owner }) => this.one(owner)));
+    if (!met.size) return names;
+    const shown = new Set(this.rowsOf("name", entity).filter((row) => row.source === "reader" && row.kind !== "refused").map((row) => fold(row.text)));
+    (met.get(entity) || []).forEach(({ value }) =>
+      Object.entries(JSON.parse(value).names || {}).forEach(([name, [story, chapter, at]]) => {
+        if (this.inReach("name", { entity_id: entity, known_story: story, known_chapter: chapter, known_at: at })) shown.add(fold(name));
+      })
+    );
+    return names.filter((name, i) => i === 0 || shown.has(fold(name)));
+  }
+
   nameOf(id) {
     return this.names(id)[0] ?? null;
   }

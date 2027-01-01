@@ -74,7 +74,7 @@ const evidence = (level, row) => [...tag(level, "NOTE", oneLine(row?.note)), ...
 
 function personRecord(view, entity, id) {
   const value = (field) => view.valueOf(entity, field) || "";
-  const [name, ...others] = view.names(entity);
+  const [name, ...others] = view.shownNames(entity);
   const dated = (tagName, date, place, isKnown = date || place) => (isKnown ? [`1 ${tagName}`, ...tag(2, "DATE", date), ...tag(2, "PLAC", place)] : []);
   const gender = fold(value("gender"));
   const sex = value("sex") || (/^(m|masculin|male|masculino)$/.test(gender) ? "M" : /^(f|f[ée]minin|female|femenino)$/.test(gender) ? "F" : "");
@@ -367,7 +367,7 @@ function pageOf(view, { fromTablet = () => ({}) } = {}) {
       places: placesOf(view),
       people: Object.fromEntries(
         people.map(([entity, id]) => {
-          const [name, ...aliases] = view.names(entity);
+          const [name, ...aliases] = view.shownNames(entity);
           // Where the value shown was told: the page asks how far back a correction goes
           const told = Object.fromEntries(CHANGING.map((field) => [field, view.fact(entity, field)]).filter(([, row]) => row).map(([field, row]) => [field, gateOf(view, row)]));
           const first = view.rowsOf("name", entity).find((row) => row.kind !== "refused");
