@@ -125,6 +125,35 @@ test("the moments of the chapter being read come one by one, without who is not 
   await turn({ chapter_pct: 0.5 });
 });
 
+test("a death shows when the story has told it, whatever its date says", () => {
+  const { View } = require("../model/view");
+  const shown = (said, at, more = []) => {
+    const row = ([field, value, story, chapter, source = "ai"], i) => ({ id: `tablet:${i + 2}`, made_on: "tablet", number: i + 2, entity_id: "tablet:1", field, value, known_story: story, known_chapter: chapter, known_at: 0, source });
+    const tables = {
+      book: [1, 2].map((number) => ({ id: `b${number}`, title: "x", series_id: "saga", series_number: number })),
+      story: ["s1", "s2"].map((id, i) => ({ id, book_id: `b${i + 1}`, number: 1 })),
+      entity: [{ id: "tablet:1", scope_kind: "series", scope_id: "saga" }],
+      name: [{ id: "tablet:900", made_on: "tablet", number: 900, entity_id: "tablet:1", text: "Karl", kind: "main", known_story: "s1", known_chapter: 1, known_at: 0, source: "ai" }],
+      fact: [...said, ...more].map(row),
+      // The story has come to the year of the death, and nobody has said it yet
+      event: [{ id: "tablet:901", made_on: "tablet", number: 901, summary: "x", date: "1322", known_story: "s1", known_chapter: 1, known_at: 0, source: "ai" }],
+    };
+    return new View(tables, { story: at[0], chapter: at[1], at: 1 }).isToldDead("tablet:1");
+  };
+  const status = (value, story, chapter, source) => ["status", value, story, chapter, source];
+  const dates = [["death_date", "1322", "s1", 1], ["death_place", "Port", "s1", 1]];
+  assert.equal(shown([status("alive", "s1", 1)], ["s1", 3], dates), false);
+  assert.equal(shown([], ["s1", 3], dates), false, "a date alone proves nothing");
+  const told = [status("alive", "s1", 1), status("dead", "s1", 5)];
+  assert.deepEqual([4, 5].map((chapter) => shown(told, ["s1", chapter], dates)), [false, true]);
+  assert.equal(shown([...told, status("alive", "s1", 6)], ["s1", 6], dates), true, "one old sheet");
+  assert.equal(shown([...told, status("alive", "s1", 6), status("alive", "s1", 7)], ["s1", 7], dates), false, "the person is back");
+  assert.equal(shown([...told, status("alive", "s2", 1), status("alive", "s2", 2)], ["s2", 2], dates), true, "the next volume begins with old sheets");
+  assert.equal(shown([...told, status("alive", "s2", 1)], ["s2", 1]), false, "perhaps a namesake of the volume before");
+  assert.equal(shown([...told, status("alive", "s1", 6, "reader")], ["s1", 6], dates), false, "the reader says so");
+  assert.equal(shown([status("alive", "s1", 1)], ["s1", 3], [["death_date", "1320", "s1", 2, "reader"]]), true);
+});
+
 test("the revision changes with what is shown, not with each page turned", async () => {
   const before = (await state()).revision;
   await turn({ chapter_pct: 0.6 });

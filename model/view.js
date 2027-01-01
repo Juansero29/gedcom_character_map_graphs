@@ -19,6 +19,7 @@ const ENTITY_COLUMNS = {
   link: ["from_id", "to_id"],
   event_entity: ["entity_id"],
 };
+const DEAD = new Set(["dead", "deceased"]);
 const SEVERAL = new Set(["quote", "first_mention"]); // fields where two values are not a conflict
 const LINK_SAYS = ["nature", "degree", "word_from", "word_to", "word_both", "since", "until", "note", "passage"];
 
@@ -275,6 +276,29 @@ class View {
   factByStory(id, field) {
     const stories = new Set(this.facts(id, field).map((row) => row.known_story));
     return [...stories].map((story) => this.fact(id, field, story)).sort((a, b) => this.comparePlace(b, a));
+  }
+
+  /**
+   * Whether the story has told that somebody is dead. The date of a death proves nothing: the AI knows
+   * it from history, and may give it long before. The same rule as the plugin (xray_person_status.lua):
+   * a death counts unless the person comes back in two or more later chapters of that volume, as the
+   * next volume may begin with an old sheet that still says "alive". What the reader wrote is final.
+   */
+  isToldDead(id) {
+    const last = this.fact(id, "status");
+    if (last && DEAD.has(fold(last.value))) return true;
+    const dated = ["death_date", "death_place"].map((field) => this.fact(id, field)).filter(Boolean);
+    if (dated.some((row) => row.source === "reader")) return true;
+    // Told without a date: the sheet may mix two people of one name
+    if (last?.source === "reader" || !dated.length) return false;
+    const said = [...this.facts(id, "status")].sort((a, b) => this.comparePlace(b, a));
+    const aliveIn = new Map(); // story -> the chapters that say so after the last death told there
+    return said.some((row) => {
+      const chapters = aliveIn.get(row.known_story) || new Set();
+      if (DEAD.has(fold(row.value))) return chapters.size < 2;
+      aliveIn.set(row.known_story, chapters.add(row.known_chapter));
+      return false;
+    });
   }
 
   kindOf(id) {

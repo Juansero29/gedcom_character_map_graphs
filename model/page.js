@@ -8,7 +8,6 @@
 const { compareText, fold } = require("./text");
 const { treeAt } = require("./tree");
 
-const DEAD = new Set(["dead", "deceased"]);
 // The labels that graph.js looks for in the notes of a person, in the language of the files
 const TRAITS = [
   ["physical_traits", "Traits physiques"],
@@ -73,28 +72,13 @@ const oneLine = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
 const quoted = (text) => (oneLine(text) ? `"${oneLine(text).replace(/"/g, "'")}"` : "");
 const evidence = (level, row) => [...tag(level, "NOTE", oneLine(row?.note)), ...tag(level, "QUOT", quoted(row?.passage))];
 
-/** Zero when the text has no year. */
-const yearOf = (date) => Number((String(date ?? "").match(/\d{3,4}/) || [0])[0]);
-
-/** The year the story has come to. Infinity when no event is dated: then nothing can be told apart. */
-function storyYear(view) {
-  return view.once("story year", () => {
-    const { story, chapter } = view.place;
-    const told = view.events(story).filter((event) => event.known_chapter <= chapter);
-    const years = told.map((event) => yearOf(event.start || event.date)).filter(Boolean);
-    return years.length ? years.at(-1) : Infinity;
-  });
-}
-
 function personRecord(view, entity, id) {
   const value = (field) => view.valueOf(entity, field) || "";
   const [name, ...others] = view.names(entity);
   const dated = (tagName, date, place, isKnown = date || place) => (isKnown ? [`1 ${tagName}`, ...tag(2, "DATE", date), ...tag(2, "PLAC", place)] : []);
   const gender = fold(value("gender"));
   const sex = value("sex") || (/^(m|masculin|male|masculino)$/.test(gender) ? "M" : /^(f|f[ée]minin|female|femenino)$/.test(gender) ? "F" : "");
-  // History knows the date of a death long before the story tells it: nothing shows until then
-  const died = value("death_date");
-  const isDead = DEAD.has(value("status")) || ((died || value("death_place")) && !(yearOf(died) > storyYear(view)));
+  const isDead = view.isToldDead(entity);
   const notes = [
     value("description"),
     ...TRAITS.filter(([field]) => value(field)).map(([field, label]) => `${label} : ${oneLine(value(field))}`),
