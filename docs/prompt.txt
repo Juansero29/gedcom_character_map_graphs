@@ -1,0 +1,15 @@
+
+
+Concerning the graph never changing, I think that is a problem if that's still actually the case. 
+
+The Saint Louis/Louis X case was an early development mistake because of the prompts for AI not having enough rules enforced to make it distinguish between people with similar names, but if the whole book was completely scanned from zero today then I think it won't happen again, can you look at the prompts that scan chapters and characters with their relationships and tell me if that would be solved?  I think it would be. Also, does the graph actually change
+
+And thus, the graph and the .lua file, the real database holding the master of all of the characters and their relationships and per chapter info, terms, places, character info gates etc, should only change when manual edits are done by the user or when we explicitly ask to AI to first scan a new chapter that has never been scanned, or when we force a fix/rescan a chapter, or a book or a complete series that has already been scanned.
+
+When doing an AI forced rescan or fix like that, if information on that scanned chapter/book/series exists and actually fixes data inaccuracies or improves data, then yes the master graph data should be modified with that information to automatically fix cases like The Saint Louis X case automatically, instead of manipulating the data like you did this morning.
+
+So yes AI in tehse cases should fix any inaccuracies it finds with solid evidence and fix the wrong relationships, add missing relationship evidence, inaccurate information (aliases, dates etc), merged characters that are supposed to be separate characters, separate characters that are supposed to be a single one (like the Louis de Navarre / Louis X case you saw earlier)  or wrong characters existing when they actually don't exist, or characters missing completly. 
+
+A relationship or chracter should never be created without solid evidence that it actually exists and with certainty, from the book text, that those are actually the characters the book is talking about. Is that the case today or not really? Cause if not then probably yes we do need to implement that. 
+
+Take into account that the code and prompts should be generic, be made to work with most if not all of the books out there and not specifically tailored made to only work with the book I am currently reading. There shouldn't be any specific hard coded string mentioning any of the character cast of this specific books so that it works. Example can work but they should be generic to actually test the rules enforcing correctly.

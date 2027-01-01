@@ -58,6 +58,10 @@ The `index.html` file proposes a website in which one selects a `*.ged` file, an
 
 Have fun!
 
+## How It Works
+
+See [docs/architecture-companion-app.md](docs/architecture-companion-app.md): the files, the exchange with the tablet, and why things are as they are.
+
 ## How To Launch Locally
 
 1. Execute `node server.js` on the root folder
