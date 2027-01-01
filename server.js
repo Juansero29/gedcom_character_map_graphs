@@ -325,15 +325,16 @@ const READ_PEOPLE_MAX = 12;
 /**
  * The people named on the pages read since the current event began, the latest last. They only
  * complete the people of the event: another event or chapter starts again with an empty list.
- * `named` is missing when the tablet has not searched the text, which changes nothing.
+ * `page_people` is missing when the tablet has not searched the text, which changes nothing.
+ * `page_people_gone`: those whose last name on the page the reader has just taken away.
  */
-function readPeople(previous, sidecar, book, chapter, named) {
+function readPeople(previous, sidecar, book, chapter, { page_people: named, page_people_gone: gone }) {
   const event = readingEvent(sidecar, book, chapter);
   const before = previous.read_people?.event === event ? listOf(previous.read_people.ids) : [];
   const page = Array.isArray(named)
     ? named.filter((id) => typeof id === "string" && /^@?[A-Za-z0-9_-]{1,40}@?$/.test(id))
     : [];
-  const ids = [...new Set([...before.filter((id) => !page.includes(id)), ...page])].slice(-READ_PEOPLE_MAX);
+  const ids = [...new Set([...before.filter((id) => !page.includes(id) && !listOf(gone).includes(id)), ...page])].slice(-READ_PEOPLE_MAX);
   return { event, ids };
 }
 
@@ -397,7 +398,7 @@ app.post("/api/live/sync", (req, res) => {
     };
     // The people named start again with each event, as the page shows it
     const shown = tryPageFromRows(dir, slug, state)?.sidecar || current.sidecar;
-    state.read_people = readPeople(previous, shown, bookIndex, chapterIndex, body.page_people);
+    state.read_people = readPeople(previous, shown, bookIndex, chapterIndex, body);
     saveState(dir, state);
     return res.json({ ok: true, mode: "position", state, rows_waiting: hasNews() });
   }
@@ -473,7 +474,7 @@ app.post("/api/live/sync", (req, res) => {
       unchanged ? current.sidecar : next.sidecar,
       Number(body.book_index || 0),
       Number(body.chapter_index ?? 0),
-      body.page_people
+      body
     ),
     tablet_seen_at: seenAt,
     sync_requested_at: null,

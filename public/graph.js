@@ -903,23 +903,23 @@ function resizeNodeLabelBackground(labelGroupSelection) {
   });
 }
 
+/** The year to write for a person. A guessed one only places them on the page: it is never shown. */
+const shownBirthYear = (person) =>
+  person?.birthYear == null || person.birthYearInferred ? "" : String(Math.round(person.birthYear));
+
 function nodeSecondaryLabel(d) {
   const t = window.t || ((k, p) => k);
   if (currentNarrativeTime) {
     const ageInfo = ageAtNarrative(d, currentNarrativeTime);
     const ageText = formatAgeShort(ageInfo, t);
     if (ageText) return ageText;
-    if (d.birthYear != null && ageInfo?.kind !== "dead" && ageInfo?.kind !== "unborn") {
-      const years = currentNarrativeTime.getFullYear() - Math.round(d.birthYear);
-      if (years >= 0 && years < 130) {
-        const mark = d.birthYearInferred ? "~" : "";
-        return `${mark}${t("yearsShort", { age: years })}`;
-      }
+    const born = shownBirthYear(d);
+    if (born && ageInfo?.kind !== "dead" && ageInfo?.kind !== "unborn") {
+      const years = currentNarrativeTime.getFullYear() - Number(born);
+      if (years >= 0 && years < 130) return t("yearsShort", { age: years });
     }
   }
-  if (d.birthYear == null) return "";
-  const mark = d.birthYearInferred ? "~" : "";
-  return `${mark}${Math.round(d.birthYear)}`;
+  return shownBirthYear(d);
 }
 
 function refreshNodeAgeLabels() {
@@ -3223,10 +3223,7 @@ function estimateNodeLabelWidth(node) {
     return Math.max(96, 28 + Math.min(String(node?.name || "").length, 32) * 7.2);
   }
   const name = String(node?.name || "?");
-  const secondary =
-    node?.birthYear != null
-      ? `${node.birthYearInferred ? "~" : ""}${Math.round(node.birthYear)}`
-      : "99 ans";
+  const secondary = shownBirthYear(node) || "99 ans";
   ctx.font = '650 12px "IBM Plex Sans", "Segoe UI", sans-serif';
   const nameW = ctx.measureText(name).width;
   ctx.font = '600 9.5px "IBM Plex Sans", "Segoe UI", sans-serif';
@@ -6748,10 +6745,7 @@ function personNicknamesList(person) {
 function showPersonHoverTooltip(person, tooltip, event) {
   if (!person || !tooltip) return;
   const t = window.t || ((k) => k);
-  const yearLabel =
-    person.birthYear != null
-      ? `${person.birthYearInferred ? "~" : ""}${Math.round(person.birthYear)}`
-      : "?";
+  const yearLabel = shownBirthYear(person) || "?";
   const nicks = personNicknamesList(person);
   const nickHtml = nicks.length
     ? `<div class="tooltip-aka"><span class="tooltip-aka-label">${escapeHtmlGlobal(

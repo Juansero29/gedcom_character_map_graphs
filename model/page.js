@@ -7,6 +7,7 @@
 
 const { compareText, fold } = require("./text");
 const { treeAt } = require("./tree");
+const { shortWords, wordsOf, wordBack, endedBetween, stillTrue } = require("./relation-words");
 
 // The labels that graph.js looks for in the notes of a person, in the language of the files
 const TRAITS = [
@@ -105,14 +106,8 @@ function personRecord(view, entity, id) {
   ];
 }
 
-/** Said in several words over the chapters: all of them, each once. */
-function wordsOf({ link, parts }) {
-  const said = [link.word_from || link.word_both, ...parts.map((part) => part.word_from)].filter(Boolean);
-  return said.filter((word, i) => said.findIndex((other) => fold(other) === fold(word)) === i).join(" / ");
-}
-
 /** The ties of each person of the graph, as lines of their record. */
-function tieLines(ties, ids) {
+function tieLines(view, ties, ids) {
   const lines = new Map();
   const add = (from, to, word, back, link) => {
     const [me, other] = [ids.of(from), ids.of(to)];
@@ -130,10 +125,13 @@ function tieLines(ties, ids) {
   const written = new Set(ties.map(({ link }) => `${link.from_id}|${link.to_id}`));
   ties.forEach((tie) => {
     const { link } = tie;
-    add(link.from_id, link.to_id, wordsOf(tie), link.word_to, link);
+    const words = wordsOf(view, tie);
+    if (!words) return; // the story has ended all of it
+    const back = wordBack(view, tie);
+    add(link.from_id, link.to_id, words, back, link);
     // One row says what both are; the page wants a line on each side
     if (link.word_to && !written.has(`${link.to_id}|${link.from_id}`)) {
-      add(link.to_id, link.from_id, link.word_to, wordsOf(tie), { ...link, said: null });
+      add(link.to_id, link.from_id, back, words, { ...link, said: null });
     }
   });
   return lines;
@@ -189,13 +187,16 @@ function removedLinks(view, ids) {
 /** The words that unite two people, shown on their line. */
 function pairLabels(view, ids) {
   const uniting = new Map();
+  const ended = endedBetween(view);
   view.links("word").forEach((row) => {
+    const text = stillTrue(row.word_both, ended(row.from_id, row.to_id));
+    if (!text) return;
     const pair = pairOf(row.from_id, row.to_id);
-    uniting.set(pair, [...(uniting.get(pair) || []), row.word_both]);
+    uniting.set(pair, [...(uniting.get(pair) || []), { text, row }]);
   });
   return [...uniting].map(([pair, said]) => {
     const [a, b] = pair.split("|").map((id) => ids.of(id));
-    return a && b ? { a: bare(a), b: bare(b), label: said.join(" / ") } : null;
+    return a && b ? { a: bare(a), b: bare(b), label: shortWords(view, said) } : null;
   }).filter(Boolean);
 }
 
@@ -337,7 +338,7 @@ function pageOf(view, { fromTablet = () => ({}) } = {}) {
     .filter(([, id]) => id)
     .sort((a, b) => compareText(a[1], b[1]));
   const { families, ties } = treeAt(view);
-  const lines = tieLines(ties, ids);
+  const lines = tieLines(view, ties, ids);
   const households = familyRecords(view, families, ids);
   const pointers = familyPointers(households);
   const ged = [
@@ -380,4 +381,4 @@ function pageOf(view, { fromTablet = () => ({}) } = {}) {
   };
 }
 
-module.exports = { pageOf, PageIds, wordsOf };
+module.exports = { pageOf, PageIds };

@@ -292,6 +292,80 @@ test("links: made, refused, changed and taken out", (t) => {
   assert.equal(treeAt(at(16)).families.length, 2, "without a couple, the child is with each parent");
 });
 
+test("a link is called by the last words said of it, two at most, each once", (t) => {
+  const { wordsOf } = require("../model/relation-words");
+  const { add, person, at, edit } = library(t);
+  const [ann, eve, tom] = ["Ann", "Eve", "Tom"].map((name) => person(name));
+  const tie = (from, to, whole, parts) => {
+    const id = add("link", { kind: "tie", from_id: from, to_id: to, word_from: whole }, { chapter: 9 });
+    parts.forEach(([word, chapter, nature]) => add("link", { kind: "tie", from_id: from, to_id: to, word_from: word, part_of: id, nature: nature || null }, { chapter }));
+    return id;
+  };
+  const words = (chapter, from) => treeAt(at(chapter)).ties.filter(({ link }) => link.from_id === from).map((one) => wordsOf(at(chapter), one));
+  const both = tie(ann, eve, "Ally / political ally / Enemy / Cousin", [["Ally", 2], ["political ally", 4], ["Enemy", 9], ["Cousin", 9, "undated"]]);
+  assert.deepEqual(words(9, ann), ["Enemy / Cousin"], "family first, then what was said last");
+  tie(tom, eve, "Ally / Rival / Enemy / Heir", [["Ally", 2], ["Rival", 5], ["Enemy", 9], ["Heir", 9, "undated"]]);
+  assert.deepEqual(words(9, tom), ["Rival / Enemy"], "a word nobody can date may tell what comes later");
+  tie(eve, tom, "Ally / Ally, political ally", []);
+  assert.deepEqual(words(9, eve), ["Ally"]);
+  tie(eve, ann, "Lady in waiting of the household of the queen", []);
+  assert.ok(words(9, eve).every((word) => word.length <= 30));
+
+  // Only the reason is changed on the page, which shows the words in short: none is lost
+  const { translator } = require("../model/page-edits");
+  const { link } = treeAt(at(9)).ties.find((one) => one.link.id === both);
+  const view = at(9);
+  view.table("housekeeping").push(...[ann, eve].map((owner, i) => ({ owner, key: "person", value: `I000${i + 1}` })));
+  const ends = { kind: "relation", role: "other", me: "@I0001@", other: "@I0002@" };
+  const [change] = translator().toRows(view, { ...ends, action: "remove", rela: "Enemy / Cousin", otherRela: null }, { ...ends, action: "add", myRole: "Enemy / Cousin", theirRole: "", note: "Since the trial.", quote: "" });
+  assert.deepEqual([change.link, change.myRole], [both, link.word_from]);
+  edit(change, 9);
+  assert.deepEqual(words(9, ann), ["Enemy / Cousin"]);
+  assert.equal(treeAt(at(9)).ties.find((one) => one.link.from_id === ann).link.note, "Since the trial.");
+});
+
+test("a word of a link ends where the story breaks it, and may hold again", (t) => {
+  const { pageOf } = require("../model/page");
+  const { store, add, person, at } = library(t);
+  const [ann, eve] = ["Ann", "Eve"].map((name, i) => {
+    const id = person(name);
+    store.insert({ name: "housekeeping", columns: ["owner", "key", "value"], rows: [[id, "person", `I000${i + 1}`]] });
+    return id;
+  });
+  const tie = (from, to, whole, more = {}) => add("link", { kind: "tie", from_id: from, to_id: to, word_from: whole, ...more }, { chapter: 2 });
+  const part = (of, from, to, word, chapter, nature = null) => add("link", { kind: "tie", from_id: from, to_id: to, word_from: word, part_of: of, nature }, { chapter });
+  const one = tie(ann, eve, "Ally / Cousin", { word_to: "Ally" });
+  part(one, ann, eve, "Ally", 2);
+  part(one, ann, eve, "Cousin", 2, "undated");
+  add("link", { kind: "word", from_id: ann, to_id: eve, word_both: "Allies" }, { chapter: 2 });
+  part(one, ann, eve, "Ally", 6, "ended");
+  const said = (chapter) => {
+    const page = pageOf(at(chapter));
+    return [...[...page.ged.matchAll(/2 RELA (.*)/g)].map((found) => found[1]), page.sidecar.pair_labels[0]?.label ?? null];
+  };
+  assert.deepEqual(said(5), ["Ally / Cousin", "Ally", "Allies"]);
+  assert.deepEqual(said(6), ["Cousin", "Cousin", null], "the word, its plural and the other side; a family tie stays");
+  part(one, ann, eve, "Former ally", 7);
+  assert.deepEqual(said(7), ["Cousin / Former ally", "Cousin / Former ally", null], "not shortened to the word that ended");
+  part(one, ann, eve, "Ally", 9);
+  assert.equal(said(9)[2], "Allies", "allies again");
+  assert.match(said(9)[0], /Ally$/i);
+
+  // All of it ended: nothing is left to say between them. A word the reader chose does not end
+  const [tom, zoe] = ["Tom", "Zoe"].map((name, i) => {
+    const id = person(name);
+    store.insert({ name: "housekeeping", columns: ["owner", "key", "value"], rows: [[id, "person", `I000${i + 3}`]] });
+    return id;
+  });
+  const two = tie(tom, zoe, "Rival");
+  part(two, tom, zoe, "Rival", 2);
+  part(two, tom, zoe, "Rival", 4, "ended");
+  const between = (chapter) => pageOf(at(chapter)).ged.includes("1 ASSO @I0004@");
+  assert.deepEqual([3, 4].map(between), [true, false]);
+  part(two, tom, zoe, "Rival", 2, "kept");
+  assert.equal(between(4), true);
+});
+
 test("conflicts: found by what each device had seen, never by a clock", (t) => {
   const { store, add, person, at, set, edit } = library(t);
   const ann = person("Ann");

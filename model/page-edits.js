@@ -5,7 +5,8 @@
 
 const { fold } = require("./text");
 const { Refused } = require("./store");
-const { PageIds, wordsOf } = require("./page");
+const { PageIds } = require("./page");
+const { wordsOf, wordBack } = require("./relation-words");
 const { treeAt } = require("./tree");
 
 const FAMILY = {
@@ -22,8 +23,8 @@ function rowsOfLink(view, me, other, { role, rela, otherRela }) {
   if (FAMILY[role]) return FAMILY[role](view, me, other);
   const says = (from, to, word) => (tie) =>
     word != null &&
-    ((tie.link.from_id === from && tie.link.to_id === to && isSame(wordsOf(tie), word)) ||
-      (tie.link.from_id === to && tie.link.to_id === from && isSame(tie.link.word_to, word)));
+    ((tie.link.from_id === from && tie.link.to_id === to && isSame(wordsOf(view, tie), word)) ||
+      (tie.link.from_id === to && tie.link.to_id === from && isSame(wordBack(view, tie), word)));
   const { ties } = treeAt(view);
   const found = [...ties.filter(says(me, other, rela)), ...ties.filter(says(other, me, otherRela))];
   return [...new Set(found.map(({ link }) => link))];
@@ -73,9 +74,15 @@ function translator() {
     const [first, ...others] = rows;
     const out = others.map((row) => ({ kind: "relation", action: "remove", link: row.id }));
     if (!added) return [...out, { kind: "relation", action: "remove", link: first.id }];
-    return [...out, { ...added, action: "change", link: first.id, me: entity(view, added.me), other: entity(view, added.other) }];
+    return [...out, { ...added, ...unchangedWords(view, edit, added, first), action: "change", link: first.id, me: entity(view, added.me), other: entity(view, added.other) }];
   }
   return { toRows, made: (edit, id) => fresh.set(edit.person, id) };
+}
+
+/** The page shows a tie in short: words the reader left alone keep all that the library knows of them. */
+function unchangedWords(view, { me, rela }, added, link) {
+  if (added.role !== "other" || link.kind !== "tie" || added.me !== me || !isSame(added.myRole, rela)) return {};
+  return { myRole: link.word_from, ...(link.word_to && isSame(added.theirRole, wordBack(view, { link, parts: view.links("tie").filter((part) => part.part_of === link.id) })) && { theirRole: link.word_to }) };
 }
 
 /** Whether an edit only makes room for the one that follows. */

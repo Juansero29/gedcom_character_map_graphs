@@ -248,11 +248,14 @@
     return Boolean(kinds && term) && [...kinds].some((kind) => family(kind) === family(term.kind));
   }
 
+  /** Whether a word names a family tie, in any of the languages of the page. */
+  const isKinWord = (word) => kindsByWord.has(fold(word));
+
   /** The plain word for one step, as in "brother of". */
   function step(name, sex, lang) {
     const kind = { child: "parent", parent: "child" }[name] || name;
     return pick(WORDS[langOf(lang)][kind] || WORDS[langOf(lang)].distant, sex);
   }
 
-  return { describe, says, step };
+  return { describe, says, step, isKinWord };
 });

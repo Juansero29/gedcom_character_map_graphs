@@ -60,6 +60,17 @@ test("adds up the pages of an event, and starts again with the next one", async 
   assert.deepEqual(await ids(), ["@I4@"]);
 });
 
+test("somebody whose last name the reader takes away leaves at once", async () => {
+  await turn(["@I5@", "@I6@"]);
+  await turn(["@I6@"], { page_people_gone: ["@I5@"] });
+  assert.deepEqual(await ids(), ["@I4@", "@I6@"]);
+  await turn(["@I6@"], { page_people_gone: ["@I6@"] });
+  assert.deepEqual(await ids(), ["@I4@", "@I6@"], "still named on the page");
+  await turn([], { page_people_gone: ["@I6@"] });
+  await turn([], { page_people_gone: "@I4@" });
+  assert.deepEqual(await ids(), ["@I4@"], "anything but a list changes nothing");
+});
+
 test("a tablet that has not searched the text changes nothing, another chapter starts again", async () => {
   await turn(undefined);
   assert.deepEqual(await ids(), ["@I4@"]);
